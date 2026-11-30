@@ -157,6 +157,7 @@ import { renderRadarGif, type RadarMetric } from '@vaporzr/core/images';
 import { parseVibe, vibeIsSteerable, type ParsedVibe } from '@vaporzr/core/vibe';
 import { editionBadge } from '@vaporzr/core/edition';
 import { buildJamInviteCard, type JamInviteInfo } from './jamInvite.js';
+import { streamFailureAdvice } from './streamNotice.js';
 import {
   askAmokRich,
   consumeVoiceBudget,
@@ -1640,8 +1641,8 @@ export class DiscordBot {
       };
       // A stream was refused before its first byte — say why instead of letting
       // the queue skip to the next track as if the song had ended.
-      s.playback.onStreamRefused = (detail, trackName) => {
-        void this.notifyStreamRefused(s.guildId, detail, trackName);
+      s.playback.onStreamRefused = (detail, trackName, source) => {
+        void this.notifyStreamRefused(s.guildId, detail, trackName, source);
       };
       // Auto ducking: 'auto' ducks for any speaker, 'hosts' only for DJ/owner,
       // 'off' (default) disables it. Manual /duck still works either way.
@@ -8246,7 +8247,12 @@ export class DiscordBot {
    * the queue moved on. Throttled per guild so a dead music source can't turn
    * into a wall of identical messages.
    */
-  private async notifyStreamRefused(guildId: string, detail: string, trackName?: string): Promise<void> {
+  private async notifyStreamRefused(
+    guildId: string,
+    detail: string,
+    trackName?: string,
+    source?: string,
+  ): Promise<void> {
     const now = Date.now();
     const last = this.streamRefusalNotices.get(guildId) ?? 0;
     if (now - last < 10 * 60_000) return;
@@ -8263,9 +8269,7 @@ export class DiscordBot {
           new EmbedBuilder()
             .setColor(this.themeColor())
             .setDescription(
-              `⚠️ **Couldn't play ${who}** — the media server refused the audio (${detail}), so the bot could not get a single byte.\n\n` +
-                'The usual cause is an expired YouTube session: export a fresh `cookies.txt` from a signed-in browser and run `/cookie-upload`. ' +
-                'Check `/health` → `youtube` to confirm. The queue is intact — re-queue the track once that reads `ok`.',
+              `⚠️ **Couldn't play ${who}** — the media source failed (${detail}).\n\n` + streamFailureAdvice(source),
             ),
         ],
       });
