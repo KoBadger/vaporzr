@@ -1936,6 +1936,25 @@ export class Bridge {
     };
   }
 
+  /** Current playable stream for the primary session. Only exposed through the
+   *  control-key-gated /api/stream route — signed media URLs must not appear in
+   *  the guest-visible /api/queue payload. Used by the optional Telegram voice
+   *  userbot to mirror the same track into a group call. */
+  currentStream(): { uri: string; name: string; streamUrl: string; positionMs: number } | null {
+    const s = this.sessions.primary ?? this.fallback;
+    const track = s.queue.getCurrentTrack();
+    if (!track) return null;
+    const streamUrl =
+      (track as { streamUrl?: string }).streamUrl ?? s.playback.cachedStream(track.uri)?.streamUrl ?? '';
+    if (!streamUrl) return null;
+    return {
+      uri: track.uri ?? '',
+      name: track.name ?? 'Unknown',
+      streamUrl,
+      positionMs: s.queue.getState().positionMs ?? 0,
+    };
+  }
+
   /**
    * The whole queue, in order, for a shared setlist snapshot.
    *
