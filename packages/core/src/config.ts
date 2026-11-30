@@ -310,6 +310,13 @@ export const config = {
   /** Keep paused queues across restarts instead of dropping them as stale. */
   keepPausedQueue: process.env.KEEP_PAUSED_QUEUE === '1' || process.env.KEEP_PAUSED_QUEUE === 'true',
   /**
+   * Also give kept paused queues a chance to resume after a restart, through
+   * the same freshness/channel guards as a mid-playback queue. Opt-in: by
+   * default a paused queue stays paused, since it is usually stale.
+   */
+  autoResumePausedQueue:
+    process.env.AUTO_RESUME_PAUSED_QUEUE === '1' || process.env.AUTO_RESUME_PAUSED_QUEUE === 'true',
+  /**
    * Optional dead-man's-switch URL (e.g. a healthchecks.io ping URL). The bot
    * GETs it every 5 min so an external service alerts if the whole process dies.
    */
