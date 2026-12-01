@@ -47,6 +47,10 @@ export interface AudioTransport {
   feedPcm(data: Buffer): boolean;
   setStreamDrain(cb: (() => void) | null): void;
   setExpectingPcm(expected: boolean): void;
+  /** Decks mark themselves as owning the PCM sink so queue-side stall recovery
+   *  backs off. Optional: transports without decks can omit both. */
+  setDeckEngaged?(engaged: boolean): void;
+  isDeckEngaged?(): boolean;
   /**
    * Re-arm the stall watchdog as if the feed were brand new, so a retry after a
    * stall gets the short detection window instead of another full outage wait.

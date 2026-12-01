@@ -1950,7 +1950,7 @@ async function handleRoute(
           <p><a href="/login">Link Spotify account</a></p>
           <p>Player status: <span id="s">checking…</span></p>
           <p><a href="/">← Public portal</a></p>
-          <p><a href="/panel">Open the control panel →</a> <a href="/deck">Live decks →</a> <a href="/viz">Visualizer →</a></p>
+          <p><a href="/panel">Open the control panel →</a> <a href="/deck">Live decks →</a> <a href="/rehearsal">Practice room →</a> <a href="/viz">Visualizer →</a></p>
           <script>
             try {
               fetch('/api/token').then(r => r.json()).then(d => {
