@@ -112,6 +112,14 @@ const RESAMPLE_ARGS = (fx: string): string[] => [
   'pipe:1',
 ];
 
+/**
+ * Queue-side stall recovery must never run while a deck set owns the PCM sink:
+ * re-issuing the queue track tears down the very stream the deck mixer feeds.
+ */
+export function stallRecoveryAllowed(deckEngaged: boolean | undefined): boolean {
+  return !deckEngaged;
+}
+
 export class PlaybackController {
   private endTimer: NodeJS.Timeout | null = null;
   /** Track uri the current end timer was scheduled for (guards against double-advance). */
@@ -1828,6 +1836,13 @@ export class PlaybackController {
       });
     }
     this.voice.setStallRecovery(() => {
+      // A deck set owns the sink outright. Re-issuing the queue track here tears
+      // down the very stream the deck mixer is writing into — which produced a
+      // loop of "no chunks → watchdog → decoder killed → no chunks".
+      if (!stallRecoveryAllowed(this.voice.isDeckEngaged?.())) {
+        console.log('[playback] stall recovery skipped — decks own the PCM feed');
+        return;
+      }
       this.librespot?.resumeSocket();
       const r = this.resampler;
       if (r?.stdout && r.stdout.isPaused()) r.stdout.resume();

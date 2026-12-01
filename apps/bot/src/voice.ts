@@ -456,6 +456,17 @@ export class VoiceManager implements AudioTransport {
     return this.connection?.state.status === VoiceConnectionStatus.Ready;
   }
 
+  /** While a deck set owns the PCM sink, the queue's stall recovery must not re-issue a track. */
+  private deckEngaged = false;
+  setDeckEngaged(engaged: boolean): void {
+    this.deckEngaged = engaged;
+  }
+  isDeckEngaged(): boolean {
+    return this.deckEngaged;
+  }
+  /** Rate-limited diagnostic for "deck feeding into a stream that was torn down". */
+  private lastNoStreamWarnAt = 0;
+
   /** Current link state name for logs and /diag ('none' without a connection). */
   connectionStatus(): string {
     return this.connection?.state.status ?? 'none';
@@ -2541,7 +2552,20 @@ export class VoiceManager implements AudioTransport {
 
   /** Write a raw PCM chunk (48 kHz stereo Int16) into the active stream. Returns false when full. */
   feedPcm(data: Buffer): boolean {
-    if (!this.stream || this.paused) return true;
+    if (!this.stream || this.paused) {
+      // Diagnostic: a deck writing into a torn-down stream is exactly the
+      // "playing on the panel, silent in voice" symptom. Warn once per 30s.
+      if (!this.stream && this.expectingPcm) {
+        const now = Date.now();
+        if (now - this.lastNoStreamWarnAt > 30_000) {
+          this.lastNoStreamWarnAt = now;
+          console.warn(
+            '[voice] PCM feed arrived with no active stream — the stream was torn down while audio was expected',
+          );
+        }
+      }
+      return true;
+    }
     if (!this.stream.writableEnded && this.stream.writable) {
       const ok = this.stream.write(data);
       // The deck mixer feeds through here, and `queueSfxPcm` decides between

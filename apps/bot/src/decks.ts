@@ -1179,6 +1179,7 @@ export class DeckController {
     this.mixer.stopAll();
     if (this.engaged) {
       this.engaged = false;
+      this.opts.voice.setDeckEngaged(false);
       try {
         this.opts.voice.stopStream();
       } catch {
@@ -1205,6 +1206,7 @@ export class DeckController {
     }
     this.mixer.stopAll();
     this.engaged = false;
+    this.opts.voice.setDeckEngaged(false);
     for (const file of this.fileCache.values()) fs.rm(file, { force: true }, () => {});
     this.fileCache.clear();
   }
@@ -1225,6 +1227,7 @@ export class DeckController {
     this.opts.voice.setExpectingPcm(true);
     this.opts.voice.setStreamDrain(() => this.mixer.resumeSink());
     this.engaged = true;
+    this.opts.voice.setDeckEngaged(true);
     this.startIdleGuard();
   }
 
