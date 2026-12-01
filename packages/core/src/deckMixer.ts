@@ -1317,7 +1317,12 @@ export class DeckMixer {
     const acc = this.acc;
     const coefs = slot.coefs;
     const [lowC, midC, highC] = coefs as [BiquadCoefs, BiquadCoefs, BiquadCoefs];
-    const anyEq = !isIdentityBiquad(lowC) || !isIdentityBiquad(midC) || !isIdentityBiquad(highC);
+    // Coefficients don't change inside renderSlot, so evaluate identity once
+    // per render instead of once per sample.
+    const eqLow = !isIdentityBiquad(lowC);
+    const eqMid = !isIdentityBiquad(midC);
+    const eqHigh = !isIdentityBiquad(highC);
+    const anyEq = eqLow || eqMid || eqHigh;
     const anyFilter = !isIdentityBiquad(slot.filterCoefs);
     // Ramp gain across the frame so slider moves don't click.
     const start = slot.gainNow;
@@ -1355,15 +1360,15 @@ export class DeckMixer {
         const l0 = slot.eqState[0]!;
         const l1 = slot.eqState[1]!;
         const l2 = slot.eqState[2]!;
-        if (!isIdentityBiquad(lowC)) {
+        if (eqLow) {
           l = applyBiquad(lowC, l0[0]!, l);
           r = applyBiquad(lowC, l0[1]!, r);
         }
-        if (!isIdentityBiquad(midC)) {
+        if (eqMid) {
           l = applyBiquad(midC, l1[0]!, l);
           r = applyBiquad(midC, l1[1]!, r);
         }
-        if (!isIdentityBiquad(highC)) {
+        if (eqHigh) {
           l = applyBiquad(highC, l2[0]!, l);
           r = applyBiquad(highC, l2[1]!, r);
         }
