@@ -123,6 +123,13 @@ export const config = {
    * Increase only if your system has ample virtual memory.
    */
   ffmpegMaxConcurrent: Number(process.env.FFMPEG_MAX_CONCURRENT ?? 3),
+  /**
+   * Maximum concurrent *live* ffmpeg pipelines (the voice stream and the
+   * Spotify resampler). Unlike a transcode job these run for the whole track or
+   * session, so charging them to the 3-slot transcode pool meant three active
+   * guilds left no slot for anything else. Default: 8.
+   */
+  ffmpegLiveMaxConcurrent: Number(process.env.FFMPEG_LIVE_MAX_CONCURRENT ?? 8),
   /** Path to the librespot binary (the server-side Spotify "device"). Empty = disabled. */
   librespotPath:
     process.env.LIBRESPOT_PATH ?? path.join(__dirname, '..', '..', '..', 'vendor', 'librespot', 'librespot'),

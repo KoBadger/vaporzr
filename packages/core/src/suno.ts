@@ -202,9 +202,11 @@ function probePlayable(url: string): Promise<boolean> {
 
 /**
  * Resolve a Suno song (suno.com/song/<uuid>, /s/<slug>, /embed/<uuid>, or a bare
- * uuid). Suno's CDN now uses signed URLs, so the bare cdn1.suno.ai mp3 is dead —
- * instead we read the public clip API, which returns the real playable media URL
- * (a CloudFront m4a) plus title/duration/artwork. No auth or proxy required.
+ * uuid). Suno's CDN now hands out signed URLs: anonymous requests get 403
+ * MissingKey-Pair-Id for cdn1.suno.ai, `/api/forbidden` for audio_url, and the
+ * one public CloudFront m4a is not decodable by ffmpeg (moov atom not found).
+ * A signed-in SUNO_COOKIE is the only path to a playable file, so the clip API
+ * is called with it when configured and the failure explains that.
  */
 export async function resolveSuno(input: string): Promise<ResolvedVideo> {
   const trimmed = input.trim();
@@ -275,8 +277,9 @@ export async function resolveSuno(input: string): Promise<ResolvedVideo> {
     // demuxed gets cached, fails inside ffmpeg, and wedges the whole queue —
     // which is exactly how one Suno clip silenced playback. Say so instead.
     throw new SunoError(
-      'Suno did not offer a playable audio file for this clip (it may be private, ' +
-        'unpublished, or need a signed-in account).',
+      'Suno now requires a signed-in session for audio — its public CDN only serves ' +
+        'signed links now. Set a fresh SUNO_COOKIE on the server, or download the ' +
+        'track and upload the file here instead.',
     );
   }
 

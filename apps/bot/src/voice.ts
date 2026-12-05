@@ -23,18 +23,41 @@ import { tailFadeSeconds } from '@vaporzr/core/crossfade';
 import type { AudioTransport } from '@vaporzr/core/transport';
 import { youtubeProxyHops } from '@vaporzr/core/youtube';
 import { safeFetch } from '@vaporzr/core/net';
-import { ffmpegLimiter, spawnWithLimiter } from '@vaporzr/core/processLimiter';
+import { liveAudioLimiter, spawnWithLimiter } from '@vaporzr/core/processLimiter';
 import { createMusicResource } from './opusStream.js';
 import { normalizeCapturePcm } from './capture.js';
 import { analyzePcmWindow, type PcmWindowStats } from './audioHealth.js';
 
-/** Spawn ffmpeg with slot acquisition and guaranteed cleanup (uses shared limiter). */
+/** How long an ffmpeg-backed stream may produce no audio while the player is
+ *  running before the watchdog treats it as wedged. */
+export const STREAM_IDLE_REAP_MS = 20_000;
+
+/**
+ * Should the watchdog kill this server-side stream?
+ *
+ * A live stream that has produced no PCM for the whole window while the player
+ * is running is wedged on a full stdout pipe: it would hold a live-audio ffmpeg
+ * slot until the 30-minute hard ceiling, and a few of those starve every other
+ * source with "Process queue timeout". Paused streams are excluded — ffmpeg
+ * blocking on backpressure while nobody is listening is expected.
+ */
+export function shouldReapIdleStream(input: {
+  hasStream: boolean;
+  paused: boolean;
+  idleMs: number;
+  limitMs?: number;
+}): boolean {
+  if (!input.hasStream || input.paused) return false;
+  return input.idleMs > (input.limitMs ?? STREAM_IDLE_REAP_MS);
+}
+
+/** Spawn the voice stream's ffmpeg from the live-audio pool (long-lived). */
 async function spawnFfmpeg(
   args: string[],
   options: { windowsHide?: boolean; env?: NodeJS.ProcessEnv; stdio?: any } = {},
 ): Promise<ChildProcess> {
   return spawnWithLimiter(
-    ffmpegLimiter,
+    liveAudioLimiter,
     () =>
       spawn(config.ffmpegPath, args, { windowsHide: true, ...options }) as ChildProcess & {
         on: (event: string, cb: (...args: any[]) => void) => void;
@@ -215,6 +238,9 @@ export class VoiceManager implements AudioTransport {
   private idleTimer: NodeJS.Timeout | null = null;
   private watchdog: NodeJS.Timeout | null = null;
   private lastChunkAt = 0;
+  /** Last time the ffmpeg-backed stream actually delivered stdout bytes. Used by
+   *  the watchdog to spot a child wedged on a full pipe. */
+  private lastStreamChunkAt = 0;
   private chunksSinceLog = 0;
   private bytesSinceLog = 0;
   /** True while the playback feed is expected to push PCM (arm/disarm from playback.ts). */
@@ -870,7 +896,25 @@ export class VoiceManager implements AudioTransport {
           console.log(`[voice] streaming OK (recovered) — ${mb} MB since stall`);
         }
       } else if (this.ffmpeg) {
-        // Server-side stream: silence is normal between tracks; don't warn.
+        // Server-side stream: silence between tracks is normal, so no stall
+        // warning. But a stream that produces NOTHING while the player runs is
+        // wedged on a full stdout pipe — it would hold its live-audio slot until
+        // the 30-minute hard ceiling, and enough of those starve every source
+        // ("Process queue timeout" on Suno, uploads and YouTube alike). Kill it
+        // so the normal exit handler can retry or advance the queue.
+        const idleMs = Date.now() - this.lastStreamChunkAt;
+        if (shouldReapIdleStream({ hasStream: true, paused: this.paused, idleMs })) {
+          console.warn(
+            `[voice] ffmpeg produced no audio for ${Math.round(idleMs / 1000)}s — ` +
+              `killing the wedged child to free its slot`,
+          );
+          this.lastStreamChunkAt = Date.now();
+          try {
+            this.ffmpeg.kill('SIGKILL');
+          } catch {
+            /* already gone; the exit handler still runs */
+          }
+        }
       } else if (this.expectingPcm && Date.now() - this.lastChunkAt > (this.everGotPcm ? 10_000 : 8_000)) {
         // The Spotify FIFO feed has no ffmpeg onEnd and briefly runs dry at
         // track boundaries; a short gap is normal once audio has started, so a
@@ -1753,13 +1797,26 @@ export class VoiceManager implements AudioTransport {
     const ffEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.toLowerCase().endsWith('_proxy')));
     if (useYtProxy) ffEnv.http_proxy = config.youtubeProxy;
     else if (useSunoProxy) ffEnv.http_proxy = config.sunoProxy;
-    const proc = await spawnFfmpeg(args, { windowsHide: true, env: ffEnv });
+    let proc: ChildProcess;
+    try {
+      proc = await spawnFfmpeg(args, { windowsHide: true, env: ffEnv });
+    } catch (err) {
+      // The live pool can still be exhausted (many guilds streaming, or a wedged
+      // child the watchdog has not reaped yet). Never let that surface as an
+      // unhandled rejection: say why and let playback advance.
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(`[voice] could not start stream: ${msg}`);
+      opts.onEnd?.();
+      return;
+    }
     this.ffmpeg = proc;
+    this.lastStreamChunkAt = Date.now();
     this.streamStartTime = Date.now();
     this.pausedPositionMs = requestedSeekMs;
     const stream = this.makeMixStream();
     this.stream = stream;
     proc.stdout?.on('data', (d) => {
+      this.lastStreamChunkAt = Date.now();
       this.chunksSinceLog++;
       this.bytesSinceLog += d.length;
     });
