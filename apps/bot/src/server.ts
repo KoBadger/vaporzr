@@ -7,6 +7,7 @@ import { fileURLToPath, domainToASCII } from 'node:url';
 import { config } from '@vaporzr/core/config';
 import { burst, TTLMap } from '@vaporzr/core/limits';
 import { clientIp, isLoopbackAddress } from './clientIp.js';
+import { ffmpegLimiter, liveAudioLimiter } from '@vaporzr/core/processLimiter';
 import {
   activePlan,
   annualAvailable,
@@ -370,6 +371,14 @@ export function startServer(sessions: SessionManager, perms: PermissionsManager)
         },
         cache: {
           entries: spotifyCacheSize(),
+        },
+        // ffmpeg pool pressure. `active` sitting at `maxConcurrent` with a
+        // non-zero `queued` means playback is waiting for a slot — the state
+        // that produced "Process queue timeout" and made every source look
+        // broken (Suno links, uploads and YouTube all at once).
+        ffmpeg: {
+          transcode: ffmpegLimiter.getMetrics(),
+          live: liveAudioLimiter.getMetrics(),
         },
         // bits/s, and the module that produced them. `module: null` means no
         // stream has started yet since boot.

@@ -3,7 +3,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { QueueManager } from './queue.js';
-import { ffmpegLimiter, spawnWithLimiter } from '@vaporzr/core/processLimiter';
+import { ffmpegLimiter, liveAudioLimiter, spawnWithLimiter, type ProcessLimiter } from '@vaporzr/core/processLimiter';
 import { resolveYoutubeVideo, searchAndResolveYoutube, type ResolvedVideo } from '@vaporzr/core/youtube';
 import { resolveSuno, probeDuration, cachedSunoAudio, cacheSunoAudio } from '@vaporzr/core/suno';
 import { resolveSoundcloudVideo, soundcloudUriToUrl } from '@vaporzr/core/soundcloud';
@@ -32,13 +32,15 @@ import {
   type ResolvedTrack,
 } from '@vaporzr/core/spotify';
 
-/** Spawn ffmpeg with slot acquisition and guaranteed cleanup (uses shared limiter). */
+/** Spawn ffmpeg with slot acquisition and guaranteed cleanup. Transient jobs use
+ *  the small transcode pool by default; long-lived pipelines pass their own. */
 async function spawnFfmpeg(
   args: string[],
   options: { windowsHide?: boolean; env?: NodeJS.ProcessEnv; stdio?: any } = {},
+  limiter: ProcessLimiter = ffmpegLimiter,
 ): Promise<ChildProcess> {
   return spawnWithLimiter(
-    ffmpegLimiter,
+    limiter,
     () =>
       spawn(config.ffmpegPath, args, { windowsHide: true, ...options }) as ChildProcess & {
         on: (event: string, cb: (...args: any[]) => void) => void;
@@ -1786,54 +1788,68 @@ export class PlaybackController {
     if (this.spotifyDeviceId) void spotifySetVolume(this.spotifyDeviceId, vol).catch(() => {});
     let ff = this.resampler;
     if (!ff) {
-      spawnFfmpeg(RESAMPLE_ARGS(this.audioFxFilter()), {
-        windowsHide: true,
-        stdio: ['pipe', 'pipe', 'ignore'],
-      }).then((spawnedFf) => {
-        ff = spawnedFf;
-        this.resampler = ff;
-        const fIn = ff.stdin!;
-        const fOut = ff.stdout!;
-        // ffmpeg can be killed or crash mid-stream (e.g. during a skip); without
-        // error handlers a broken-pipe write here would take down the whole bot.
-        fIn.on('error', (err) => {
-          console.warn(`[playback] resampler stdin error: ${err instanceof Error ? err.message : err}`);
-          if (this.resampler === ff) this.resampler = null;
-          this.librespot?.pauseSocket();
-        });
-        fOut.on('error', (err) => {
-          console.warn(`[playback] resampler stdout error: ${err instanceof Error ? err.message : err}`);
-          if (this.resampler === ff) this.resampler = null;
-          this.librespot?.pauseSocket();
-        });
-        fIn.on('drain', () => this.librespot?.resumeSocket());
-        fOut.on('data', (d) => {
-          const ok = this.voice.feedPcm(d);
-          if (!ok) fOut.pause();
-        });
-        ff.on('error', (err) => console.warn(`[playback] resampler error: ${err.message}`));
-        ff.on('exit', () => {
-          if (this.resampler === ff) this.resampler = null;
-        });
+      spawnFfmpeg(
+        RESAMPLE_ARGS(this.audioFxFilter()),
+        {
+          windowsHide: true,
+          stdio: ['pipe', 'pipe', 'ignore'],
+        },
+        // The resampler is a live pipeline for the whole Spotify session, not a
+        // transcode job: keep it out of the transcode pool.
+        liveAudioLimiter,
+      )
+        .then((spawnedFf) => {
+          ff = spawnedFf;
+          this.resampler = ff;
+          const fIn = ff.stdin!;
+          const fOut = ff.stdout!;
+          // ffmpeg can be killed or crash mid-stream (e.g. during a skip); without
+          // error handlers a broken-pipe write here would take down the whole bot.
+          fIn.on('error', (err) => {
+            console.warn(`[playback] resampler stdin error: ${err instanceof Error ? err.message : err}`);
+            if (this.resampler === ff) this.resampler = null;
+            this.librespot?.pauseSocket();
+          });
+          fOut.on('error', (err) => {
+            console.warn(`[playback] resampler stdout error: ${err instanceof Error ? err.message : err}`);
+            if (this.resampler === ff) this.resampler = null;
+            this.librespot?.pauseSocket();
+          });
+          fIn.on('drain', () => this.librespot?.resumeSocket());
+          fOut.on('data', (d) => {
+            const ok = this.voice.feedPcm(d);
+            if (!ok) fOut.pause();
+          });
+          ff.on('error', (err) => console.warn(`[playback] resampler error: ${err.message}`));
+          ff.on('exit', () => {
+            if (this.resampler === ff) this.resampler = null;
+          });
 
-        // Set up stream drain handler now that ff is available
-        this.voice.setStreamDrain(() => {
-          if (this.resampler === ff && ff!.stdout && ff!.stdout.isPaused()) {
-            ff!.stdout.resume();
-          }
-        });
+          // Set up stream drain handler now that ff is available
+          this.voice.setStreamDrain(() => {
+            if (this.resampler === ff && ff!.stdout && ff!.stdout.isPaused()) {
+              ff!.stdout.resume();
+            }
+          });
 
-        // Set up PCM handler now that ff is available
-        this.librespot!.setPcmHandler((data) => {
-          // A stale handler (resampler replaced/killed during a skip) must not write
-          // into a dead ffmpeg's stdin.
-          const currentFf = this.resampler;
-          if (currentFf !== ff) return true;
-          if (!ff) return true;
-          if (ff.stdin?.destroyed) return true;
-          return ff.stdin?.write(data) ?? true;
+          // Set up PCM handler now that ff is available
+          this.librespot!.setPcmHandler((data) => {
+            // A stale handler (resampler replaced/killed during a skip) must not write
+            // into a dead ffmpeg's stdin.
+            const currentFf = this.resampler;
+            if (currentFf !== ff) return true;
+            if (!ff) return true;
+            if (ff.stdin?.destroyed) return true;
+            return ff.stdin?.write(data) ?? true;
+          });
+        })
+        .catch((err: unknown) => {
+          // A full live pool must not become an unhandled rejection; Spotify will
+          // fall through to its normal stall/re-issue handling.
+          const msg = err instanceof Error ? err.message : String(err);
+          console.warn(`[playback] could not start the Spotify resampler: ${msg}`);
+          this.resampler = null;
         });
-      });
     }
     this.voice.setStallRecovery(() => {
       // A deck set owns the sink outright. Re-issuing the queue track here tears

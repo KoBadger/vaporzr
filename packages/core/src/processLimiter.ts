@@ -190,6 +190,23 @@ export const ffmpegLimiter = new ProcessLimiter({
 });
 
 /**
+ * Live audio pipelines — the voice stream's ffmpeg and the Spotify resampler.
+ *
+ * These are NOT transcode jobs: they run for the whole track (or the whole
+ * Spotify session) and hold their slot the entire time. Charging them to the
+ * 3-slot `ffmpegLimiter` meant three active guilds could exhaust it on their
+ * own, after which a Suno probe, an uploaded file or a new YouTube track waited
+ * 30 s and died with "Process queue timeout" — indistinguishable from a broken
+ * source. They get their own, larger pool; the small pool stays reserved for
+ * short, bursty jobs (probes, stem separation, duration scans).
+ */
+export const liveAudioLimiter = new ProcessLimiter({
+  maxConcurrent: Math.max(1, config.ffmpegLiveMaxConcurrent ?? 8),
+  queueLimit: 20,
+  queueTimeoutMs: 15_000,
+});
+
+/**
  * Wrapper function to spawn a process with automatic slot management.
  * Handles acquire/release and error cleanup.
  *
