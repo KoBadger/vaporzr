@@ -1893,6 +1893,7 @@ export class VoiceManager implements AudioTransport {
                 if (token !== this.streamToken) return;
                 this.ffmpeg = null;
                 if (refusedAtStart) this.reportStreamRefusal(refusal.detail);
+                else this.reportStreamRefusal(`could not refresh the stream: ${msg}`);
                 if (opts.onEnd) opts.onEnd();
               });
           }, 1500);
@@ -1900,6 +1901,14 @@ export class VoiceManager implements AudioTransport {
           return;
         }
         if (refusedAtStart) this.reportStreamRefusal(refusal.detail);
+        // Retries are exhausted (or there was no refresh URL). A stream that
+        // died after audio started is just as silent to a Discord user as a
+        // byte-0 refusal, so report it through the same throttled notice.
+        else {
+          this.reportStreamRefusal(
+            `stream stopped after ${Math.round(ranForMs / 1000)}s (ffmpeg exit ${code}${signal ? `, ${signal}` : ''})`,
+          );
+        }
       }
       this.ffmpeg = null;
       if (opts.onEnd) opts.onEnd();

@@ -266,7 +266,7 @@ export class PlaybackController {
     this.voice.setOnStreamRefused((detail) => {
       const track = this.queue.getCurrentTrack();
       console.warn(`[playback] stream refused for "${track?.name ?? 'unknown track'}" (${detail})`);
-      if (this.onStreamRefused) this.onStreamRefused(detail, track?.name);
+      if (this.onStreamRefused) this.onStreamRefused(detail, track?.name, track?.source);
     });
     if (typeof this.voice.setOnAudioBad === 'function') {
       this.voice.setOnAudioBad((detail, trackName) => {
@@ -414,10 +414,11 @@ export class PlaybackController {
    *  to start, or because a repeat loop was abandoned. Optional detail lets the
    *  notice say which. */
   onPlaybackStalled: ((detail?: string) => void) | null = null;
-  /** Callback fired when a stream is refused before its first byte (the CDN
-   *  answered 401/403). Distinct from a stall: the queue and the bot are fine —
-   *  the media session is not authorized (stale YouTube cookies / PO token). */
-  onStreamRefused: ((detail: string, trackName?: string) => void) | null = null;
+  /** Callback fired when a stream is refused before its first byte or dies after
+   *  retries are exhausted. Distinct from a stall: the queue and bot are fine —
+   *  the media source is the problem. `source` lets the notice give source-specific
+   *  advice (Suno cookie/proxy vs YouTube cookies/PO token). */
+  onStreamRefused: ((detail: string, trackName?: string, source?: string) => void) | null = null;
   /** Callback fired when the outgoing PCM stream looks like sustained broadband
    *  noise instead of decoded audio (e.g. a bad decode or an encryption mismatch). */
   onAudioBad: ((detail: string, trackName?: string) => void) | null = null;
