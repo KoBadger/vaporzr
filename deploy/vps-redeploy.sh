@@ -12,8 +12,9 @@
 #   bash vps-redeploy.sh <git-sha>    # deploy a specific commit image
 #   IMAGE=ghcr.io/you/fork-bot bash vps-redeploy.sh <tag>
 #
-# If the GHCR package is private, log in first (or export GHCR_TOKEN):
-#   echo "$GHCR_TOKEN" | docker login ghcr.io -u <user> --password-stdin
+# If the GHCR package is private, put GHCR_TOKEN (a PAT with read:packages) and
+# optionally GHCR_USER in /opt/vaporzr/.env; this script logs in for you. An
+# exported GHCR_TOKEN still wins over the file.
 #
 # Requires /opt/vaporzr/.env (see vps-setup.sh). Mounts /opt/vaporzr/cookies.txt
 # read-only when present.
@@ -33,8 +34,14 @@ if [ ! -f "$APP_DIR/.env" ]; then
   exit 1
 fi
 
+# A manual redeploy has no GitHub Actions token, so fall back to the credential
+# stored beside the container's other settings. Exported env wins over the file.
+if [ -z "${GHCR_TOKEN:-}" ] && [ -f "$APP_DIR/.env" ]; then
+  GHCR_TOKEN=$(sed -n 's/^GHCR_TOKEN=//p' "$APP_DIR/.env" | head -n 1)
+  GHCR_USER=$(sed -n 's/^GHCR_USER=//p' "$APP_DIR/.env" | head -n 1)
+fi
 if [ -n "${GHCR_TOKEN:-}" ]; then
-  echo "==> Logging in to ghcr.io"
+  echo "==> Logging in to ghcr.io as ${GHCR_USER:-github}"
   echo "$GHCR_TOKEN" | docker login ghcr.io -u "${GHCR_USER:-github}" --password-stdin
 fi
 

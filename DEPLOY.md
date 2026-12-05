@@ -31,6 +31,17 @@ The `.env` on the VPS stays at `/opt/vaporzr/.env`; the workflow only swaps the
 image. Add a `:production` GitHub *environment* if you want an approval gate
 before deploys.
 
+**Manual redeploys** (`bash /opt/vps-redeploy.sh`) run outside GitHub Actions,
+so they have no CI token. For a **private** GHCR package, add a Personal Access
+Token with `read:packages` to `/opt/vaporzr/.env`:
+```env
+GHCR_TOKEN=ghp_...
+GHCR_USER=<your-github-username>   # optional; defaults to "github"
+```
+Without it the pull is denied and the script falls back to the image already on
+the box — harmless, but you won't pick up newer builds. An exported
+`GHCR_TOKEN` in the shell takes precedence over the file.
+
 ## Quick provider pick
 
 For a personal bot, the cheapest reliable option is **Hetzner Cloud CX11**
@@ -279,6 +290,7 @@ it rotates the residential session onto a fresh exit and re-probes in 30s.
 | Env | Effect |
 |---|---|
 | `SPOTIFY_PREFER_YOUTUBE=1` | Play Spotify requests via YouTube (no Spotify device needed). Default here is `0` (native go-librespot). |
+| `GHCR_TOKEN` / `GHCR_USER` | Credentials for manual `vps-redeploy.sh` pulls of a private GHCR image. PAT needs `read:packages`; `GHCR_USER` defaults to `github`. |
 | `SPOTIFY_BACKEND` | `soloist` (go-librespot) — the default. |
 | `SPOTIFY_ANON_SEARCH=1` | Re-enable the (now dead) quota-free web-player search. Default off — OAuth `/search` is used. |
 | `AUDIO_NORM_FILTER` | ffmpeg normalize stage (default `alimiter=limit=0.95`; e.g. `loudnorm=I=-14:TP=-1.5:LRA=14`). |
