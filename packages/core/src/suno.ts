@@ -5,6 +5,7 @@ import { config } from '@vaporzr/core/config';
 import { ffmpegLimiter, spawnWithLimiter } from '@vaporzr/core/processLimiter';
 import type { ResolvedVideo } from './youtube.js';
 import { safeFetch } from './net.js';
+import { downloadSunoClip } from './sunoDrm.js';
 
 /** Spawn ffmpeg with slot acquisition and guaranteed cleanup (uses shared limiter). */
 async function spawnFfmpeg(
@@ -144,6 +145,12 @@ export async function cachedSunoAudio(uuid: string): Promise<string | null> {
 
 /** Download a Suno clip into the local cache (see cachedSunoAudio). */
 export async function cacheSunoAudio(uuid: string, url: string): Promise<string> {
+  // The DRM path already produced a decrypted local file; a local path is not
+  // fetchable, so keep it as long as it actually decodes.
+  if (!/^https?:/i.test(url)) {
+    if (await probePlayable(url)) return url;
+    throw new Error('decrypted clip is not decodable');
+  }
   const dir = path.join(config.dataDir, 'suno');
   await fs.mkdir(dir, { recursive: true });
   const existing = await cachedSunoAudio(uuid);
@@ -202,11 +209,10 @@ function probePlayable(url: string): Promise<boolean> {
 
 /**
  * Resolve a Suno song (suno.com/song/<uuid>, /s/<slug>, /embed/<uuid>, or a bare
- * uuid). Suno's CDN now hands out signed URLs: anonymous requests get 403
- * MissingKey-Pair-Id for cdn1.suno.ai, `/api/forbidden` for audio_url, and the
- * one public CloudFront m4a is not decodable by ffmpeg (moov atom not found).
- * A signed-in SUNO_COOKIE is the only path to a playable file, so the clip API
- * is called with it when configured and the failure explains that.
+ * uuid). Suno encrypts its media and the clip API answers audio_url=/api/forbidden
+ * for every clip, so the audio is decrypted through the public rights endpoint
+ * (see sunoDrm.ts). No account, cookie or proxy is required; metadata still
+ * comes from the public clip API.
  */
 export async function resolveSuno(input: string): Promise<ResolvedVideo> {
   const trimmed = input.trim();
@@ -249,6 +255,19 @@ export async function resolveSuno(input: string): Promise<ResolvedVideo> {
   }
 
   const media = clip?.media_urls ?? [];
+  // Newer clips are encrypted ("mango" DRM): the media URL still returns bytes,
+  // but they are AES-CTR and the clip API reports audio_url=/api/forbidden.
+  // Decrypt through the public rights endpoint; this yields a real local m4a.
+  let streamUrl = '';
+  try {
+    streamUrl = await downloadSunoClip(uuid, {
+      mediaUrl: media[0]?.url,
+      fetchImpl: proxyFetch,
+    });
+  } catch (err) {
+    console.warn(`[suno] DRM decrypt failed: ${err instanceof Error ? err.message : err}`);
+  }
+
   // Candidate media URLs, most-preferred first, then verified with ffprobe.
   // Order matters more than it used to. Suno now answers the public clip API
   // with audio_url=/api/forbidden for EVERY clip, and the "m4a-opus"
@@ -264,22 +283,24 @@ export async function resolveSuno(input: string): Promise<ResolvedVideo> {
   push(clip?.audio_url);
   push(`https://cdn1.suno.ai/${uuid}.mp3`); // legacy fallback
 
-  let streamUrl = '';
-  for (const c of candidates) {
-    if (await probePlayable(c)) {
-      streamUrl = c;
-      break;
+  // A decrypted local file needs no probing or candidate walk.
+  if (!streamUrl) {
+    for (const c of candidates) {
+      if (await probePlayable(c)) {
+        streamUrl = c;
+        break;
+      }
+      console.warn(`[suno] media URL not playable — trying the next source: ${c}`);
     }
-    console.warn(`[suno] media URL not playable — trying the next source: ${c}`);
   }
   if (!streamUrl) {
     // Never hand an unverified URL to the downloader. A body that cannot be
     // demuxed gets cached, fails inside ffmpeg, and wedges the whole queue —
     // which is exactly how one Suno clip silenced playback. Say so instead.
     throw new SunoError(
-      'Suno now requires a signed-in session for audio — its public CDN only serves ' +
-        'signed links now. Set a fresh SUNO_COOKIE on the server, or download the ' +
-        'track and upload the file here instead.',
+      'Suno did not return usable audio for this clip — the DRM rights request or ' +
+        'the decrypted download failed. It may be private, unpublished or ' +
+        'region-locked; downloading the track and uploading the file also works.',
     );
   }
 
