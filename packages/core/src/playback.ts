@@ -992,6 +992,12 @@ export class PlaybackController {
       if (this.spotifyFallback) {
         this.spotifyFallback = false;
       }
+      // Panel/playlist actions can move the queue cursor without moving the
+      // audible track. Advancing from that stale cursor can run straight off
+      // the tail and strand every track that followed the one actually playing.
+      // Match the timer and Spotify natural-end paths: the audible track is
+      // authoritative at the handoff.
+      this.resyncCursorToPlaying();
       const repeatTrack = this.queue.getCurrentTrack();
       if (this.queue.getState().repeat && repeatTrack) {
         this.replayCurrent(Date.now() - this.lastPlayStartedAt, repeatTrack.durationMs ?? 0);

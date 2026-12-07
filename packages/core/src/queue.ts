@@ -250,6 +250,12 @@ export class QueueManager {
       const items = tracks.map((t) => ({ ...t, addedBy: requestedBy, addedAt: Date.now() }));
       this.tracks.splice(at, 0, ...items);
       if (this.currentIndex === -1) this.currentIndex = 0;
+      // The shuffle branch must honour the same cold-start/finished-queue rule
+      // as the append branch below. Otherwise a playlist loaded after the queue
+      // finished leaves the cursor on old track 0 instead of the fresh batch.
+      if ((wasEmpty || wasFinished) && !isBackground) {
+        this.advanceToAdded(at, this.tracks.length);
+      }
       this.totalEnqueued += items.length;
       this.emitQueue();
     } else {

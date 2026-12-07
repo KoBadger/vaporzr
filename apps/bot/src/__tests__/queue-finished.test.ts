@@ -39,6 +39,21 @@ describe('playedThrough distinguishes a finished queue from an idle one', () => 
     expect(q.isPlayedThrough()).toBe(false); // queue is playable again
   });
 
+  it('a finished shuffled queue starts a new playlist at its first fresh track', () => {
+    const q = mk();
+    q.enqueueMany([track('u:a', 'A'), track('u:b', 'B')], 'user');
+    q.setState({ shuffle: true });
+    q.next();
+    q.markPlayedThrough();
+
+    q.enqueueMany([track('u:c', 'C'), track('u:d', 'D'), track('u:e', 'E')], 'user');
+
+    const snap = q.getSnapshot();
+    expect(snap.tracks.map((t) => t.uri)).toEqual(['u:a', 'u:b', 'u:c', 'u:d', 'u:e']);
+    expect(snap.currentIndex).toBe(2);
+    expect(snap.tracks.slice(snap.currentIndex).map((t) => t.uri)).toEqual(['u:c', 'u:d', 'u:e']);
+  });
+
   it('adding to an IDLE (unfinished) queue does not reorder it', () => {
     const q = mk();
     q.enqueue(track('u:a', 'A'), 'user');
