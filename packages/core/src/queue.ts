@@ -126,6 +126,13 @@ export class QueueManager {
     return this.playedThrough;
   }
 
+  /** Repeat is a deliberate listening mode, not something a new add should
+   *  inherit: a user adding songs means they want to move on, and a stuck repeat
+   *  replayed the same track for an hour. Background refills keep it. */
+  private disarmRepeat(): void {
+    if (this.state.repeat) this.setState({ repeat: false });
+  }
+
   /** Clear the finished marker — called when a new track is queued or the cursor
    *  is moved back to something playable. */
   private clearPlayedThrough(): void {
@@ -179,6 +186,7 @@ export class QueueManager {
     // of them: the wave tops up repeatedly while shuffle is on, so scattering
     // each refill is what made a shuffled queue look jumbled.
     const isBackground = opts?.background === true || requestedBy === 'endless-wave';
+    if (!isBackground) this.disarmRepeat();
     if (this.state.shuffle && this.tracks.length > 0 && !isBackground) {
       // Shuffle is on, but a track the user explicitly asked for must not be
       // scattered at a random point in the shuffled run: the order you add songs
@@ -233,6 +241,7 @@ export class QueueManager {
     this.clearPlayedThrough();
     const addedIndex = this.tracks.length;
     const isBackground = requestedBy === 'endless-wave';
+    if (!isBackground) this.disarmRepeat();
     if (this.state.shuffle && this.tracks.length > 0 && !isBackground) {
       // Same placement as a single user add (and insertUserBatch): after the
       // current track and any already-queued user tracks, but ahead of the first
