@@ -342,13 +342,13 @@ function showNamedPreset(name: string, blend: number): boolean {
   const i = findPresetIndex(name);
   if (i < 0) {
     // The bridge named a visual this build does not have (its library can be
-    // newer than the bundled packs). It clearly wants a change, so turn the
-    // page locally instead of leaving the old scene up until the fallback timer.
-    if (presetNames.length) {
-      window.setTimeout(() => {
-        if (!presetLocked) nextPreset(blend);
-      }, 900);
-    }
+    // newer than the bundled packs). It still wants a change, so turn the page
+    // locally — ONCE. This used to schedule an extra advance while the local
+    // fallback timer was also running, which made every bridge beat advance
+    // twice and the pace feel nothing like the setting.
+    lastBridgePresetAt = Date.now();
+    startPresetCycle();
+    if (presetNames.length) nextPreset(blend);
     return false;
   }
   lastBridgePresetAt = Date.now();
@@ -379,21 +379,14 @@ function startPresetCycle(): void {
   }, intervalMs);
 }
 
-/** A pace chosen from THIS window wins over the bridge's global relay, the same
- *  way the web visualizer's pace override does. Without it, picking a pace here
- *  was snapped back by the next snapshot/broadcast and looked broken. */
-let paceOverride = false;
-
-/** Panel-driven dwell time — the same global setting the web visualizer uses. */
+/** Panel-driven dwell time — the same global setting the web visualizer uses.
+ *  The panel is the source of truth: a local pace chosen with the button is
+ *  remembered as a starting value, but a live panel change always applies.
+ *  (The old "local override wins" rule made the panel's 15s/30s/45s look
+ *  ignored on a player that had ever picked a pace itself.) */
 function setPresetCycle(secs: number, persist = true): void {
-  // A deliberate local choice beats the bridge's global default.
-  if (!persist && paceOverride) {
-    updateVisualButtons();
-    return;
-  }
   presetCycleSec = Math.max(0, Math.min(600, Math.round(secs || 0)));
   if (persist) {
-    paceOverride = true;
     try {
       localStorage.setItem('vaporzr.presetCycle', String(presetCycleSec));
     } catch {}
@@ -1854,6 +1847,15 @@ function persistBlacklist(): void {
 
 function blacklistPreset(name: string): void {
   if (!name || presetBlacklist.has(name)) return;
+  // A runaway watchdog must not eat the show. Cap the list at a quarter of the
+  // pool (minimum 8): once that many visuals have been condemned, stop
+  // condemning — the library is the problem, not every preset in it.
+  const total = Object.keys(presets).length;
+  const cap = Math.max(8, Math.floor(total * 0.25));
+  if (total > 0 && presetBlacklist.size >= cap) {
+    log(`Visual blacklist full (${presetBlacklist.size}/${total}) — keeping ${name}`);
+    return;
+  }
   presetBlacklist.add(name);
   persistBlacklist();
   log(`Skipped dead visual: ${name}`);
@@ -1864,6 +1866,20 @@ function clearBlacklist(): void {
   presetBlacklist.clear();
   persistBlacklist();
   log(`Cleared ${n} skipped visual${n === 1 ? '' : 's'}`);
+}
+
+/** A persisted blacklist from an old run can leave only a handful of visuals
+ *  playable — the show then loops the same 3-4 scenes forever. Clear it when the
+ *  library is large but almost everything in it is marked dead. */
+function healBlacklistIfTiny(): void {
+  const all = Object.keys(presets);
+  if (all.length < 50) return;
+  let playable = 0;
+  for (const n of all) if (!presetBlacklist.has(n)) playable++;
+  if (playable >= 12) return;
+  log(`Only ${playable} of ${all.length} visuals playable — clearing the persisted skip list`);
+  presetBlacklist.clear();
+  persistBlacklist();
 }
 
 /** Recently shown presets, so shuffle doesn't immediately repeat itself. */
@@ -1908,9 +1924,19 @@ function presetCurated(name: string): boolean {
  *  the on-screen visual selected by NAME because indices shift as chunks land. */
 function refreshPresetNames(): void {
   const cur = presetNames[currentPresetIndex];
-  presetNames = Object.keys(presets)
-    .filter((n) => presetCurated(n) && presetAvailable(n))
-    .sort();
+  const available = Object.keys(presets);
+  const playable = (): string[] => available.filter((n) => presetCurated(n) && presetAvailable(n)).sort();
+  let next = playable();
+  // Self-heal a runaway blacklist: if it has left only a handful of visuals out
+  // of a library this size, clear it rather than loop through the same 3-4
+  // scenes forever. (A persisted blacklist from an old run did exactly that.)
+  if (next.length < 12 && available.length > 50 && presetBlacklist.size > 0) {
+    log(`Only ${next.length} visuals playable with ${presetBlacklist.size} skipped — clearing the skip list`);
+    presetBlacklist.clear();
+    persistBlacklist();
+    next = playable();
+  }
+  presetNames = next;
   const i = cur ? presetNames.indexOf(cur) : -1;
   currentPresetIndex = i >= 0 ? i : presetNames.length ? 0 : -1;
   // The visit stack is index-based, so it cannot survive a re-sort.
@@ -2491,6 +2517,7 @@ function loadBaronPack(): Promise<void> {
         const got = P && typeof P.getPresets === 'function' ? P.getPresets() : {};
         const cur = presetNames[currentPresetIndex];
         for (const k of Object.keys(got)) presets[`Baron #${k}`] = got[k];
+        healBlacklistIfTiny();
         presetNames = Object.keys(presets).sort();
         const i = cur ? presetNames.indexOf(cur) : -1;
         currentPresetIndex = i >= 0 ? i : presetNames.length ? 0 : -1;
@@ -2514,6 +2541,7 @@ function init(): void {
     ...butterchurnPresetsExtra.getPresets(),
     ...butterchurnPresetsExtra2.getPresets(),
   };
+  healBlacklistIfTiny();
   presetNames = Object.keys(presets).sort();
   log(`Loaded ${presetNames.length} presets`);
   // The bot also serves the "baron" pack (762 Cream-of-the-Crop presets). Fetch
@@ -2621,8 +2649,6 @@ function init(): void {
       const pc = localStorage.getItem('vaporzr.presetCycle');
       if (pc != null) {
         presetCycleSec = Math.max(0, Math.min(600, Number(pc) || 0));
-        // A pace chosen here survives the bridge's global relay.
-        paceOverride = true;
       }
     } catch {}
     try {
