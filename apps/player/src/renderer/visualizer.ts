@@ -45,6 +45,7 @@ const pipClose = document.getElementById('pip-close') as HTMLButtonElement;
 const pipVideo = document.getElementById('pip-video') as HTMLVideoElement;
 const pipVideoB = document.getElementById('pip-video-b') as HTMLVideoElement;
 const pipArt = document.getElementById('pip-art') as HTMLImageElement;
+const pipMv = document.getElementById('pip-video-mv') as HTMLVideoElement;
 const pipBadge = document.getElementById('pip-badge') as HTMLSpanElement;
 
 // Compact corner "now playing" chip (title + artist + progress).
@@ -729,6 +730,9 @@ function updateControls(): void {
   btnPrev.classList.toggle('disabled', !track);
   btnNext.classList.toggle('disabled', !track);
   paintNowPlaying(st);
+  // Drift-correct the muted music video from the same 500ms tick as the seek
+  // bar, so it stays with the audio even when no state broadcast arrives.
+  syncMusicVideo(st);
 }
 
 // ---- Compact corner now-playing chip ----
@@ -1354,6 +1358,7 @@ const vaporzrWindow = window as unknown as {
     minimizeWindow?: () => void;
     closeWindow?: () => void;
     toggleFullscreen?: () => void;
+    videoStatus?: (id: string, token?: string) => Promise<{ status?: string } | null>;
     setOverlayPassthrough?: (pass: boolean) => void;
     onOverlayPassthrough?: (cb: (pass: boolean) => void) => void;
     hideOverlay?: () => void;
@@ -1412,6 +1417,7 @@ function setPipVideo(v: HTMLVideoElement): void {
   pipArt.classList.remove('visible');
   pipVideo.classList.remove('visible');
   pipVideoB.classList.remove('visible');
+  pipMv.classList.remove('visible');
   v.classList.add('visible');
   pipBadge.textContent = '▶️ YOUTUBE';
 }
@@ -1419,6 +1425,7 @@ function setPipVideo(v: HTMLVideoElement): void {
 function setPipArt(title: string, image: string, badge = '🎵 SPOTIFY'): void {
   pipVideo.classList.remove('visible');
   pipVideoB.classList.remove('visible');
+  pipMv.classList.remove('visible');
   pipTitle.textContent = title;
   if (image) {
     pipArt.src = image;
@@ -1434,6 +1441,147 @@ function setPipTitle(title: string): void {
   pipTitle.textContent = title;
 }
 
+/** Badge label for a track's source, so Suno/SoundCloud/etc. stop claiming to
+ *  be Spotify. */
+function sourceBadge(source?: string): string {
+  switch (source) {
+    case 'youtube':
+      return '▶️ YOUTUBE';
+    case 'spotify':
+      return '🎵 SPOTIFY';
+    case 'suno':
+      return '🎵 SUNO';
+    case 'soundcloud':
+      return '🎵 SOUNDCLOUD';
+    case 'apple':
+      return '🎵 APPLE MUSIC';
+    case 'local':
+    case 'direct':
+      return '🎵 LOCAL';
+    default:
+      return '🎵 PLAYING';
+  }
+}
+
+// ---- Top-right music video (the Activity's video panel, on the desktop) ----
+//
+// The bot downloads the current track's official video and serves it from
+// /api/video. Poll for readiness, then play it MUTED (the audio comes from the
+// bot) and keep it within 2.5s of the track. Anything that cannot play — no
+// lookup, download failed, CORS, a local YouTube PIP already owning the panel —
+// quietly leaves the album art in place.
+
+interface MusicVideoState {
+  id: string | null;
+  src: string;
+  startedAt: number;
+  offset: number;
+  timer: number | null;
+  tries: number;
+}
+let mv: MusicVideoState = { id: null, src: '', startedAt: 0, offset: 0, timer: null, tries: 0 };
+
+function hideMusicVideo(): void {
+  if (mv.timer) window.clearTimeout(mv.timer);
+  mv = { id: null, src: '', startedAt: 0, offset: 0, timer: null, tries: 0 };
+  pipMv.classList.remove('visible');
+  if (pipMv.hasAttribute('src')) {
+    pipMv.pause();
+    pipMv.removeAttribute('src');
+    pipMv.load();
+  }
+}
+
+/** Readiness of /api/video/<id>. The main process performs the request because
+ *  the renderer's file:// origin is not on the bot's CORS allowlist; a browser
+ *  preview without the preload bridge falls back to a same-origin fetch. */
+async function videoStatus(id: string, token?: string): Promise<{ status?: string }> {
+  const viaMain = vaporzrWindow.vaporzr?.videoStatus;
+  if (viaMain) {
+    try {
+      return (await viaMain(id, token)) ?? { status: 'preparing' };
+    } catch {
+      return { status: 'preparing' };
+    }
+  }
+  try {
+    const grant = token ? `&t=${encodeURIComponent(token)}` : '';
+    const r = await fetch(`${ASSET_BASE}/api/video/${encodeURIComponent(id)}?check=1${grant}`);
+    return (await r.json()) as { status?: string };
+  } catch {
+    return { status: 'preparing' };
+  }
+}
+
+function syncMusicVideo(state: PlaybackState): void {
+  const trackVideo = (state.track as { videoId?: string } | undefined)?.videoId;
+  const id = (state as { videoId?: string }).videoId ?? trackVideo;
+  const token = (state as { videoToken?: string }).videoToken;
+  const t = state.track;
+  if (!id || !state.playing || !t) {
+    hideMusicVideo();
+    return;
+  }
+  const target = Math.max(0, (state.positionMs || 0) / 1000);
+  if (mv.id !== id) {
+    if (mv.timer) window.clearTimeout(mv.timer);
+    mv = { id, src: '', startedAt: 0, offset: 0, timer: null, tries: 0 };
+    pipMv.classList.remove('visible');
+    pipMv.pause();
+    pipMv.removeAttribute('src');
+    pipMv.load();
+    pipMv.poster = `https://i.ytimg.com/vi/${encodeURIComponent(id)}/hqdefault.jpg`;
+    const poll = (): void => {
+      if (mv.id !== id) return;
+      void videoStatus(id, token).then((d) => {
+        if (mv.id !== id) return;
+        if (d.status === 'ready') {
+          mv.src = `${ASSET_BASE}/api/video/${encodeURIComponent(id)}?t=${encodeURIComponent(token ?? '')}`;
+          mv.startedAt = Date.now();
+          mv.offset = target;
+          pipMv.src = mv.src;
+          try {
+            pipMv.currentTime = target;
+          } catch {
+            /* seek before metadata — harmless */
+          }
+          pipArt.classList.remove('visible');
+          pipVideo.classList.remove('visible');
+          pipVideoB.classList.remove('visible');
+          pipMv.classList.add('visible');
+          pipBadge.textContent = '🎬 VIDEO';
+          void pipMv.play().catch(() => {});
+          return;
+        }
+        if (d.status === 'failed' || d.status === 'forbidden') {
+          hideMusicVideo();
+          return;
+        }
+        if (++mv.tries > 120) return;
+        mv.timer = window.setTimeout(poll, 2000);
+      });
+    };
+    poll();
+    return;
+  }
+  if (!mv.src) return;
+  if (!state.playing) {
+    pipMv.pause();
+    return;
+  }
+  const clock = mv.startedAt ? (Date.now() - mv.startedAt) / 1000 + mv.offset : 0;
+  if (Math.abs(clock - target) > 2.5) {
+    try {
+      pipMv.currentTime = target;
+    } catch {
+      /* not seekable yet */
+    }
+    mv.startedAt = Date.now();
+    mv.offset = target;
+  }
+  if (pipMv.paused) void pipMv.play().catch(() => {});
+}
+
 function handleState(state: PlaybackState): void {
   latestState = state;
   latestStateAt = Date.now();
@@ -1444,23 +1592,27 @@ function handleState(state: PlaybackState): void {
   const v = document.getElementById('idle-video') as HTMLVideoElement;
   if (idle) void v.play().catch(() => {});
   else if (!v.paused) v.pause();
-  if (ytUri) return; // an active YouTube video owns the PIP
-  const src = state.track?.source;
-  if (src === 'spotify' && state.track?.image) {
-    setPipArt(state.track.name, state.track.image);
-    showPip();
-  } else if (src === 'spotify') {
-    setPipArt(state.track?.name ?? 'Spotify', '');
-    showPip();
-  } else if (src === 'youtube' && state.track?.image) {
-    // Audio is server-side now; show the thumbnail instead of a black <video>.
-    setPipArt(state.track.name, state.track.image, '▶️ YOUTUBE');
-    showPip();
-  } else if (state.playing) {
-    showPip();
-  } else {
-    hidePip();
+  if (ytUri) {
+    // An active local YouTube PIP owns the panel; a proxied video must not
+    // fight the element that is actually producing audio.
+    hideMusicVideo();
+    return;
   }
+  const t = state.track;
+  if (!t) {
+    hideMusicVideo();
+    if (state.playing) showPip();
+    else hidePip();
+    return;
+  }
+  // Album art is the fallback for every source (this is what left a Suno track
+  // showing the previous Spotify cover). A ready music video replaces it.
+  const vid = (state as { videoId?: string }).videoId ?? (state.track as { videoId?: string } | undefined)?.videoId;
+  if (!(vid && mv.id === vid && pipMv.classList.contains('visible'))) {
+    setPipArt(t.name ?? 'Now playing', t.image ?? '', sourceBadge(t.source));
+  }
+  showPip();
+  syncMusicVideo(state);
 }
 
 function otherVideo(v: HTMLVideoElement): HTMLVideoElement {

@@ -51,6 +51,17 @@ const WS_TARGET = (() => {
     return base;
   }
 })();
+/** HTTP origin of the bot. Main-process requests (video status) must not go
+ *  through the renderer's file:// origin, which the server's CORS allowlist
+ *  rejects. */
+const BOT_ORIGIN = (() => {
+  try {
+    const u = new URL(WS_TARGET);
+    return `${u.protocol === 'wss:' ? 'https:' : 'http:'}//${u.host}`;
+  } catch {
+    return `http://127.0.0.1:${BOT_PORT}`;
+  }
+})();
 /** Socket URL with the key masked, so it is safe to log. */
 const redactWs = (u: string): string => u.replace(/key=[^&]*/, 'key=***');
 /** Broadcast window size (WxH) — keep it fixed so an OBS capture never shifts. */
@@ -76,6 +87,22 @@ ipcMain.on('win:fullscreen', () => {
   // Broadcast mode pins an exact size for OBS; fullscreen would move the capture.
   if (BROADCAST || !activeWindow) return;
   activeWindow.setFullScreen(!activeWindow.isFullScreen());
+});
+/** Readiness of the current track's proxied music video. Done in the main
+ *  process because the renderer is a file:// page and the bot's CORS allowlist
+ *  does not include that origin. */
+ipcMain.handle('video:status', async (_event, payload: { id?: string; token?: string }) => {
+  const id = String(payload?.id ?? '');
+  if (!/^[A-Za-z0-9_-]{11}$/.test(id)) return { status: 'failed' };
+  try {
+    const url = new URL(`/api/video/${encodeURIComponent(id)}?check=1`, BOT_ORIGIN);
+    if (payload?.token) url.searchParams.set('t', payload.token);
+    const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
+    return (await res.json()) as { status?: string };
+  } catch {
+    // A transient network blip is not a failed video: let the renderer retry.
+    return { status: 'preparing' };
+  }
 });
 ipcMain.on('overlay:setPassthrough', (_event, pass: boolean) => {
   if (!overlayWindow) return;
@@ -211,7 +238,9 @@ function createOverlayWindow(screensaver: boolean): void {
 async function enableLoopbackCapture(): Promise<void> {
   // visualizer.html loads via file://, so Chromium sends Origin: file:// on the
   // WebSocket handshake. Rewrite that to the target server's origin so strict
-  // same-origin WebSocket guards accept the desktop visualizer.
+  // same-origin WebSocket guards accept the desktop visualizer. (HTTP requests
+  // to the bot, such as the video-status poll, go through the main process
+  // instead — see the video:status IPC handler — so they never hit CORS.)
   session.defaultSession.webRequest.onBeforeSendHeaders({ urls: ['ws://*/*', 'wss://*/*'] }, (details, callback) => {
     const headers = { ...details.requestHeaders };
     if (!headers.Origin || /^file:\/\//i.test(headers.Origin)) {
