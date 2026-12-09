@@ -12,6 +12,11 @@ export interface AudioTransport {
   // ---- lifecycle / state ----
   /** A listener destination is attached (Discord: in a voice channel; Telegram: a Mini App subscribed). */
   isJoined(): boolean;
+  /** True only when the link can carry audio right now (Discord: Ready). A
+   *  Disconnected/Connecting link still passes isJoined() — see VoiceManager.
+   *  Optional: transports without a link can omit it; the engine then treats
+   *  start failures as track problems, as before. */
+  isConnectionReady?(): boolean;
   /** The feed has stalled and a restart/recovery is warranted. */
   isStalled(): boolean;
   /** Audio is arriving via the raw PCM feed (Spotify/librespot path). */

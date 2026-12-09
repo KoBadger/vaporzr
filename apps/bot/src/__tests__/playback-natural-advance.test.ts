@@ -18,6 +18,61 @@ const track = (uri: string): Omit<TrackInfo, 'addedBy' | 'addedAt'> => ({
   filePath: `C:/media/${uri}.flac`,
 });
 
+describe('start failures while the voice link is down', () => {
+  let tmpDir: string;
+  const originalDataDir = config.dataDir;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vaporzr-safeplay-'));
+    config.dataDir = tmpDir;
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    config.dataDir = originalDataDir;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('pauses on the current track instead of skipping the playlist', async () => {
+    // Regression: a UDP flap failed every start, each failure counted toward the
+    // 5-consecutive-skips breaker, and a freshly added playlist skipped itself
+    // to the end and stopped. A not-Ready link is not a bad track.
+    vi.spyOn(PlaybackController.prototype, 'play').mockRejectedValue(new Error('The voice link is still connecting'));
+    const queue = new QueueManager();
+    queue.enqueueMany([track('a'), track('b'), track('c')], 'tester');
+    const current = queue.getCurrentTrack()!;
+    queue.setState({ playing: true, track: current, positionMs: 1000, durationMs: 180_000 });
+
+    const voice = {
+      setOnVoiceReconnect: () => {},
+      setFeatureTap: () => {},
+      setOnStreamRefused: () => {},
+      setStallRecovery: () => {},
+      setSpectrumTap: () => {},
+      setStreamDrain: () => {},
+      setExpectingPcm: () => {},
+      stopStream: () => {},
+      getPositionMs: () => 1000,
+      isStalled: () => false,
+      isJoined: () => true,
+      isConnectionReady: () => false,
+    } as unknown as AudioTransport;
+    const controller = new PlaybackController(queue, () => {}, voice);
+    const nextSpy = vi.spyOn(queue, 'next');
+    const stalled = vi.fn();
+    controller.onPlaybackStalled = stalled;
+
+    (controller as unknown as { safePlay(): void }).safePlay();
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(nextSpy).not.toHaveBeenCalled();
+    expect(queue.getState().track?.uri).toBe('a');
+    expect(queue.getState().playing).toBe(false);
+    expect(queue.getSnapshot().currentIndex).toBe(0);
+    expect(stalled).toHaveBeenCalledWith(expect.stringMatching(/queue is paused/i));
+  });
+});
+
 describe('natural server-stream advance', () => {
   let tmpDir: string;
   const originalDataDir = config.dataDir;

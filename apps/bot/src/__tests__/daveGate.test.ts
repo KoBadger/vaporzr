@@ -25,6 +25,15 @@ describe('daveSendSafe (per-packet, last-step guard)', () => {
     expect(daveSendSafe({ encryptionOn: true, session: { ready: false, protocolVersion: 1 } })).toBe(false);
   });
 
+  it('withholds packets while a committed transition never executed', () => {
+    // ready stays true on a missed execute, so readiness alone cannot catch the
+    // stale-epoch desync — the bot keeps encrypting with the previous group key
+    // while every listener has moved on, which reads as static.
+    expect(
+      daveSendSafe({ encryptionOn: true, session: { ready: true, protocolVersion: 1, staleTransition: true } }),
+    ).toBe(false);
+  });
+
   it('withholds packets when no session exists', () => {
     expect(daveSendSafe({ encryptionOn: true, session: null })).toBe(false);
   });
@@ -70,6 +79,17 @@ describe('daveGateVerdict', () => {
         encryptionOn: true,
         session: { ready: false, protocolVersion: 1 },
         elapsedMs: 5_000,
+        heldBytes: 0,
+      }),
+    ).toBe('hold');
+  });
+
+  it('holds a stale pending transition even though the session reports ready', () => {
+    expect(
+      daveGateVerdict({
+        encryptionOn: true,
+        session: { ready: true, protocolVersion: 1, staleTransition: true },
+        elapsedMs: 0,
         heldBytes: 0,
       }),
     ).toBe('hold');

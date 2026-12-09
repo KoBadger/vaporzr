@@ -1235,12 +1235,41 @@ export class PlaybackController {
   private safePlay(): void {
     void this.play().catch((err) => {
       const msg = err instanceof Error ? err.message : String(err);
+      // A voice link that is not Ready cannot carry audio for ANY track — not
+      // even the one that just failed. Counting that as start failures skipped
+      // through whole playlists during a UDP flap ("the queue skips itself to
+      // the end and stops"), and the not-joined branch then wiped the
+      // now-playing card. Pause instead: the supervisor re-arms the link and a
+      // play press resumes from the cursor.
+      const linkReady = typeof this.voice.isConnectionReady === 'function' ? this.voice.isConnectionReady() : true;
+      if (!linkReady) {
+        this.playFailures = 0;
+        this.consecutiveSkips = 0;
+        this.clearStartRetry();
+        console.warn(`[playback] voice link not Ready — pausing instead of skipping (${msg})`);
+        this.clearEndTimer();
+        this.clearPreloadTimer();
+        this.clearCrossfadeTimer();
+        this.stopPositionTracker();
+        this.clearSpotifyRetry();
+        this.pauseSpotifyAny();
+        this.queue.setState({ playing: false });
+        this.voice.stopStream();
+        this.sendVisualizer({ type: 'cmd', command: 'stop' });
+        if (this.onPlaybackStalled)
+          this.onPlaybackStalled('The voice link dropped — the queue is paused. Press play to resume.');
+        return;
+      }
       this.playFailures++;
       console.warn(`[playback] track failed to start (${this.playFailures} in a row): ${msg}`);
       if (!this.voice.isJoined()) {
-        // Not a track problem — leave the queue untouched for when we join.
+        // Not a track problem — leave the queue untouched for when we join, but
+        // keep the current track: wiping it made the queue look cleared and the
+        // resume-after-reconnect path had nothing to resume.
         this.stopAll();
-        this.queue.setState({ playing: false, track: undefined, positionMs: 0, durationMs: 0, source: undefined });
+        this.queue.setState({ playing: false });
+        if (this.onPlaybackStalled)
+          this.onPlaybackStalled('Left the voice channel — the queue is intact. Press play to resume.');
         return;
       }
       // A transient hiccup (Spotify device re-registering, a slow DAVE handshake,
@@ -1261,13 +1290,28 @@ export class PlaybackController {
         this.startRetryTimer.unref?.();
         return;
       }
-      // Three strikes on one track: skip it — but stop the whole queue only when
-      // every track in a row is unplayable (a dead backend, not one bad song).
+      // Three strikes on one track: skip it. A bad RUN (five in a row) used to
+      // stop the whole queue, which is exactly what "the playlist stops on its
+      // own" looked like: one unplayable cluster near the top and the rest of a
+      // perfectly good playlist never played. Skip the bad run instead; pause
+      // only when the run reaches the end of the queue.
       this.playFailures = 0;
       this.consecutiveSkips++;
       if (this.consecutiveSkips >= 5) {
         this.consecutiveSkips = 0;
-        console.warn('[playback] 5 consecutive tracks failed to start — stopping instead of skipping the rest');
+        const snap = this.queue.getSnapshot();
+        if (snap.currentIndex < snap.tracks.length - 1) {
+          console.warn('[playback] 5 consecutive tracks failed to start — skipping past the bad run');
+          this.clearStartRetry();
+          this.startRetryTimer = setTimeout(() => {
+            this.startRetryTimer = null;
+            this.lastPlayUri = null;
+            this.next();
+          }, 1500);
+          this.startRetryTimer.unref?.();
+          return;
+        }
+        console.warn('[playback] the last tracks failed to start — pausing instead of stopping');
         this.stopAll();
         this.queue.setState({ playing: false });
         if (this.onPlaybackStalled) this.onPlaybackStalled();

@@ -21,6 +21,8 @@ export interface DaveSessionLike {
   ready: boolean;
   /** 0 means DAVE negotiated as off for this channel, so plain frames are correct. */
   protocolVersion: number;
+  /** A commit is awaiting execution. Set once it has been pending for too long. */
+  staleTransition?: boolean;
 }
 
 export type DaveGateVerdict = 'open' | 'hold' | 'overflow';
@@ -43,6 +45,17 @@ export const DAVE_HOLD_MAX_MS = 8_000;
 
 /** Minimum gap between DAVE recovery reconnects. */
 export const DAVE_RECONNECT_COOLDOWN_MS = 5 * 60_000;
+
+/**
+ * How long a pending MLS transition may sit before the bot stops trusting its
+ * send key. A commit normally executes within a second (one voice-server round
+ * trip). When the execute message is lost, the bot keeps encrypting with the
+ * PREVIOUS group key while every listener has moved on — the exact desync that
+ * reads as static while `ready` stays true, so no readiness check can see it.
+ * A transition pending this long is treated as unsafe: the gate holds audio
+ * (silence) and, once it overflows, the recovery rejoin requests a fresh group.
+ */
+export const DAVE_STALE_TRANSITION_MS = 5_000;
 
 /**
  * Whether a stalled handshake justifies asking for a new voice session.
@@ -77,7 +90,9 @@ export const DAVE_BYTES_PER_MS = 48_000 * 2 * 2;
 export function daveSendSafe(args: { encryptionOn: boolean; session: DaveSessionLike | null }): boolean {
   if (!args.encryptionOn) return true;
   const { session } = args;
-  return !!session && (session.protocolVersion === 0 || session.ready);
+  if (!session) return false;
+  if (session.staleTransition === true) return false;
+  return session.protocolVersion === 0 || session.ready;
 }
 
 export function daveGateVerdict(args: {

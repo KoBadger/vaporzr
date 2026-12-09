@@ -734,6 +734,12 @@ export class Bridge {
    *  panel (or a hijacked socket) from flooding the bot with commands. */
   private cmdBudget = new Map<WebSocket, { tokens: number; last: number; warnedAt: number }>();
 
+  /** Commands the bucket does not spend. These are idempotent, latest-wins
+   *  settings the UIs emit on every slider pixel: budgeting them let one drag
+   *  drain the whole burst allowance, and the next play/pause was then dropped
+   *  with "Slow down a moment." — heard as "the controls stopped working". */
+  private static readonly UNBUDGETED_COMMANDS = new Set(['volume', 'sensitivity']);
+
   /** Guests may nudge the preset — a visual-only action on the shared canvas —
    *  because the Activity (always a guest) is where the prev/next/shuffle
    *  buttons live. Every other command still requires the key. */
@@ -741,7 +747,10 @@ export class Bridge {
     return msg.command === 'preset' && typeof msg.presetAction === 'string' && typeof msg.presetCycle !== 'number';
   }
 
-  private allowCommand(socket: WebSocket): boolean {
+  private allowCommand(socket: WebSocket, command?: string): boolean {
+    // Volume/reactivity sliders fire dozens of commands per drag; they are
+    // cheap and last-wins, so they must not starve the transport commands.
+    if (command && Bridge.UNBUDGETED_COMMANDS.has(command)) return true;
     const now = Date.now();
     const CAP = 30;
     const REFILL_PER_MS = 3 / 1000;
@@ -810,7 +819,7 @@ export class Bridge {
           });
           return;
         }
-        if (!this.allowCommand(socket)) return;
+        if (!this.allowCommand(socket, msg.command)) return;
         this.handlePanelCommand(socket, msg, this.clientGuildId(socket));
         break;
       default:
@@ -867,7 +876,7 @@ export class Bridge {
           });
           return;
         }
-        if (!this.allowCommand(socket)) return;
+        if (!this.allowCommand(socket, msg.command)) return;
         this.handlePanelCommand(socket, msg, this.clientGuildId(socket));
         break;
       case 'state:request':
@@ -2554,10 +2563,19 @@ export class Bridge {
     this.broadcastPresence();
   }
 
+  /** ~1.5 MB of queued frames is already seconds of stale video on a phone. */
+  private static readonly SOCKET_BACKLOG_LIMIT = 1_500_000;
+
   sendToSocket(socket: WebSocket, msg: OutboundMessage | (InboundMessage & { type: 'cmd' })): void {
-    if (socket.readyState === WebSocket.OPEN) {
-      socket.send(JSON.stringify(msg));
-    }
+    if (socket.readyState !== WebSocket.OPEN) return;
+    // A slow client on the tunnel used to accumulate rendered frames ahead of
+    // its own play/pause replies, so the panel felt seconds behind and
+    // "sometimes not reactive at all". Frames, bars and raw PCM are lossy —
+    // stale ones are worthless — so drop them while the socket is backed up.
+    // Everything else is small and ordered, and still sends.
+    const lossy = msg.type === 'visuals:frame' || msg.type === 'visuals:bars' || msg.type === 'audio:pcm';
+    if (lossy && socket.bufferedAmount > Bridge.SOCKET_BACKLOG_LIMIT) return;
+    socket.send(JSON.stringify(msg));
   }
 
   broadcastPermission(guildId: string): void {
