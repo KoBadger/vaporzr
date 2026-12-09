@@ -95,8 +95,8 @@
   }
   #pip-close:hover { color: #fda4af; background: rgba(255,255,255,.08); }
   #pip-body { position: relative; width: 100%; aspect-ratio: 16 / 9; background: #000; }
-  #pip-video, #pip-video-b, #pip-art { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: none; }
-  #pip-video.visible, #pip-video-b.visible, #pip-art.visible { display: block; }
+  #pip-video, #pip-video-b, #pip-video-mv, #pip-art { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: none; }
+  #pip-video.visible, #pip-video-b.visible, #pip-video-mv.visible, #pip-art.visible { display: block; }
   #pip-badge {
     position: absolute; top: 6px; left: 6px; font-size: 10px; letter-spacing: 1px;
     color: #c7d2fe; background: rgba(10,15,30,.6); border: 1px solid rgba(140,160,255,.3);
@@ -452,6 +452,7 @@
     <div id="pip-body">
       <video id="pip-video" autoplay playsinline></video>
       <video id="pip-video-b" autoplay playsinline></video>
+      <video id="pip-video-mv" muted playsinline preload="metadata"></video>
       <img id="pip-art" alt="" />
       <span id="pip-badge">▶️ YOUTUBE</span>
     </div>

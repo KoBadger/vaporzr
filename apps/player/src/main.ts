@@ -209,21 +209,40 @@ function createOverlayWindow(screensaver: boolean): void {
 }
 
 async function enableLoopbackCapture(): Promise<void> {
+  // The bot's HTTP origin (the video proxy lives here). Derived from the socket
+  // target so a self-hosted bot works too.
+  const botOrigins = new Set<string>();
+  try {
+    const u = new URL(WS_TARGET);
+    botOrigins.add(`${u.protocol === 'wss:' ? 'https:' : 'http:'}//${u.host}`);
+    botOrigins.add(`https://${u.host}`);
+    botOrigins.add(`http://${u.host}`);
+  } catch {
+    /* malformed target — only the WebSocket rewrite below applies */
+  }
   // visualizer.html loads via file://, so Chromium sends Origin: file:// on the
   // WebSocket handshake. Rewrite that to the target server's origin so strict
-  // same-origin WebSocket guards accept the desktop visualizer.
-  session.defaultSession.webRequest.onBeforeSendHeaders({ urls: ['ws://*/*', 'wss://*/*'] }, (details, callback) => {
-    const headers = { ...details.requestHeaders };
-    if (!headers.Origin || /^file:\/\//i.test(headers.Origin)) {
-      try {
-        const u = new URL(details.url);
-        headers.Origin = `${u.protocol === 'wss:' ? 'https:' : 'http:'}//${u.host}`;
-      } catch {
-        /* leave untouched */
+  // same-origin WebSocket guards accept the desktop visualizer. The same rewrite
+  // is needed for the bot's HTTP routes (/api/video) called from this page: a
+  // file:// Origin is not on the server's CORS allowlist, so the music-video
+  // readiness poll would fail. Third-party hosts are left untouched.
+  session.defaultSession.webRequest.onBeforeSendHeaders(
+    { urls: ['ws://*/*', 'wss://*/*', 'http://*/*', 'https://*/*'] },
+    (details, callback) => {
+      const headers = { ...details.requestHeaders };
+      if (!headers.Origin || /^file:\/\//i.test(headers.Origin)) {
+        try {
+          const u = new URL(details.url);
+          const ws = u.protocol === 'ws:' || u.protocol === 'wss:';
+          const origin = `${u.protocol === 'wss:' || u.protocol === 'https:' ? 'https:' : 'http:'}//${u.host}`;
+          if (ws || botOrigins.has(origin)) headers.Origin = origin;
+        } catch {
+          /* leave untouched */
+        }
       }
-    }
-    callback({ requestHeaders: headers });
-  });
+      callback({ requestHeaders: headers });
+    },
+  );
 
   session.defaultSession.setDisplayMediaRequestHandler(
     (_request, callback) => {
