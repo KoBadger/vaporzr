@@ -2038,6 +2038,7 @@ function loadPresetAt(index: number, blend: number, pushHistory = true): void {
   if (index < 0 || index >= presetNames.length) return;
   currentPresetIndex = index;
   const name = presetNames[index];
+  console.log('[vaporzr-visualizer] preset →', name);
   try {
     visualizer.loadPreset(presets[name], blend);
   } catch (e) {

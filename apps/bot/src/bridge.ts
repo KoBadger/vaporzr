@@ -2248,8 +2248,13 @@ export class Bridge {
       return;
     }
     if (this.presetIdx < 0) this.presetIdx = 0;
-    else if (action === 'shuffle') this.presetIdx = Math.floor(Math.random() * names.length);
-    else if (action === 'prev') this.presetIdx = (this.presetIdx - 1 + names.length) % names.length;
+    else if (action === 'shuffle') {
+      // Avoid picking the same visual twice in a row: a random index can land
+      // on the current one, which reads as "it is stuck on this preset".
+      let next = Math.floor(Math.random() * names.length);
+      if (names.length > 1 && next === this.presetIdx) next = (next + 1) % names.length;
+      this.presetIdx = next;
+    } else if (action === 'prev') this.presetIdx = (this.presetIdx - 1 + names.length) % names.length;
     else this.presetIdx = (this.presetIdx + 1) % names.length;
     const name = names[this.presetIdx];
     this.broadcast({
@@ -2268,7 +2273,10 @@ export class Bridge {
     if (this.presetCycleSec <= 0) return;
     this.presetTimer = setInterval(() => {
       if (this.visualizers.size === 0) return;
-      this.showPreset('next');
+      // Shuffle rather than walk the list: the packs are clustered (an ORB run,
+      // a Geiss run), and a sequential walk made consecutive visuals look like
+      // the same scene on repeat. Manual next/prev still step in order.
+      this.showPreset('shuffle');
     }, this.presetCycleSec * 1000);
   }
 
