@@ -1358,6 +1358,7 @@ const vaporzrWindow = window as unknown as {
     minimizeWindow?: () => void;
     closeWindow?: () => void;
     toggleFullscreen?: () => void;
+    videoStatus?: (id: string, token?: string) => Promise<{ status?: string } | null>;
     setOverlayPassthrough?: (pass: boolean) => void;
     onOverlayPassthrough?: (cb: (pass: boolean) => void) => void;
     hideOverlay?: () => void;
@@ -1491,6 +1492,27 @@ function hideMusicVideo(): void {
   }
 }
 
+/** Readiness of /api/video/<id>. The main process performs the request because
+ *  the renderer's file:// origin is not on the bot's CORS allowlist; a browser
+ *  preview without the preload bridge falls back to a same-origin fetch. */
+async function videoStatus(id: string, token?: string): Promise<{ status?: string }> {
+  const viaMain = vaporzrWindow.vaporzr?.videoStatus;
+  if (viaMain) {
+    try {
+      return (await viaMain(id, token)) ?? { status: 'preparing' };
+    } catch {
+      return { status: 'preparing' };
+    }
+  }
+  try {
+    const grant = token ? `&t=${encodeURIComponent(token)}` : '';
+    const r = await fetch(`${ASSET_BASE}/api/video/${encodeURIComponent(id)}?check=1${grant}`);
+    return (await r.json()) as { status?: string };
+  } catch {
+    return { status: 'preparing' };
+  }
+}
+
 function syncMusicVideo(state: PlaybackState): void {
   const trackVideo = (state.track as { videoId?: string } | undefined)?.videoId;
   const id = (state as { videoId?: string }).videoId ?? trackVideo;
@@ -1509,42 +1531,35 @@ function syncMusicVideo(state: PlaybackState): void {
     pipMv.removeAttribute('src');
     pipMv.load();
     pipMv.poster = `https://i.ytimg.com/vi/${encodeURIComponent(id)}/hqdefault.jpg`;
-    const grant = token ? `&t=${encodeURIComponent(token)}` : '';
     const poll = (): void => {
       if (mv.id !== id) return;
-      fetch(`${ASSET_BASE}/api/video/${encodeURIComponent(id)}?check=1${grant}`)
-        .then((r) => r.json() as Promise<{ status?: string }>)
-        .then((d) => {
-          if (mv.id !== id) return;
-          if (d.status === 'ready') {
-            mv.src = `${ASSET_BASE}/api/video/${encodeURIComponent(id)}?t=${encodeURIComponent(token ?? '')}`;
-            mv.startedAt = Date.now();
-            mv.offset = target;
-            pipMv.src = mv.src;
-            try {
-              pipMv.currentTime = target;
-            } catch {
-              /* seek before metadata — harmless */
-            }
-            pipArt.classList.remove('visible');
-            pipVideo.classList.remove('visible');
-            pipVideoB.classList.remove('visible');
-            pipMv.classList.add('visible');
-            pipBadge.textContent = '🎬 VIDEO';
-            void pipMv.play().catch(() => {});
-            return;
+      void videoStatus(id, token).then((d) => {
+        if (mv.id !== id) return;
+        if (d.status === 'ready') {
+          mv.src = `${ASSET_BASE}/api/video/${encodeURIComponent(id)}?t=${encodeURIComponent(token ?? '')}`;
+          mv.startedAt = Date.now();
+          mv.offset = target;
+          pipMv.src = mv.src;
+          try {
+            pipMv.currentTime = target;
+          } catch {
+            /* seek before metadata — harmless */
           }
-          if (d.status === 'failed' || d.status === 'forbidden') {
-            hideMusicVideo();
-            return;
-          }
-          if (++mv.tries > 120) return;
-          mv.timer = window.setTimeout(poll, 2000);
-        })
-        .catch(() => {
-          if (++mv.tries > 120) return;
-          mv.timer = window.setTimeout(poll, 3000);
-        });
+          pipArt.classList.remove('visible');
+          pipVideo.classList.remove('visible');
+          pipVideoB.classList.remove('visible');
+          pipMv.classList.add('visible');
+          pipBadge.textContent = '🎬 VIDEO';
+          void pipMv.play().catch(() => {});
+          return;
+        }
+        if (d.status === 'failed' || d.status === 'forbidden') {
+          hideMusicVideo();
+          return;
+        }
+        if (++mv.tries > 120) return;
+        mv.timer = window.setTimeout(poll, 2000);
+      });
     };
     poll();
     return;

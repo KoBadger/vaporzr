@@ -9,6 +9,10 @@ contextBridge.exposeInMainWorld('vaporzr', {
   closeWindow: (): void => ipcRenderer.send('win:close'),
   /** Toggle fullscreen (F / F11). Broadcast mode ignores it so OBS stays fixed. */
   toggleFullscreen: (): void => ipcRenderer.send('win:fullscreen'),
+  /** Readiness of the current track's proxied music video (main-process fetch,
+   *  so the file:// renderer never has to satisfy the bot's CORS allowlist). */
+  videoStatus: (id: string, token?: string): Promise<{ status?: string }> =>
+    ipcRenderer.invoke('video:status', { id, token }),
   /** Overlay: toggle click-through passthrough (true = mouse goes through the window). */
   setOverlayPassthrough: (pass: boolean): void => ipcRenderer.send('overlay:setPassthrough', pass),
   /** Overlay: hide the window (bring it back with Ctrl+Shift+O). */
