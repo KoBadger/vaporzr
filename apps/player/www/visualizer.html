@@ -241,6 +241,67 @@
      with the music the way the web visualizer's does. */
   body.mood #theme-tint { opacity: .8; }
 
+  /* ---- Compact corner now-playing chip ----
+     Deliberately NOT part of the auto-hiding chrome: this is the small,
+     always-there readout of what is playing (title, artist, source, progress),
+     and it is useful in an OBS capture. Long titles marquee instead of being
+     cut to an ellipsis. */
+  #now-playing {
+    position: fixed; top: 12px; left: 12px; z-index: 14;
+    display: flex; align-items: center; gap: 9px;
+    max-width: min(360px, 46vw);
+    padding: 7px 13px 9px;
+    border-radius: 12px; overflow: hidden;
+    background: linear-gradient(120deg, rgba(10,15,30,.8), rgba(10,15,30,.55));
+    border: 1px solid color-mix(in srgb, var(--vz-accent) 35%, transparent);
+    box-shadow: 0 6px 26px rgba(0,0,0,.5), 0 0 20px var(--vz-glow);
+    backdrop-filter: blur(14px);
+    font-family: system-ui, sans-serif;
+    cursor: pointer; user-select: none;
+    transition: opacity .3s, transform .3s;
+  }
+  #now-playing:hover { border-color: color-mix(in srgb, var(--vz-accent) 65%, transparent); }
+  #now-playing.hidden { opacity: 0; transform: translateY(-6px); pointer-events: none; }
+  body.np-off #now-playing, body.idle #now-playing, body.overlay #now-playing { display: none; }
+  #np-dot {
+    flex: none; width: 8px; height: 8px; border-radius: 50%;
+    background: var(--vz-accent2); box-shadow: 0 0 9px var(--vz-accent2);
+    animation: np-pulse 2.4s ease-in-out infinite;
+  }
+  #np-dot.yt { background: #ff4d4d; box-shadow: 0 0 9px #ff4d4d; }
+  #np-lines { min-width: 0; flex: 1; }
+  .np-line { display: block; overflow: hidden; }
+  #np-title {
+    display: inline-block; color: #f1f5f9; font-size: 12px; font-weight: 650;
+    letter-spacing: .2px; white-space: nowrap;
+  }
+  #np-meta {
+    display: block; color: #93a3bd; font-size: 10.5px; letter-spacing: .15px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  #np-fill {
+    position: absolute; left: 0; bottom: 0; height: 2px; width: 0;
+    background: linear-gradient(90deg, var(--vz-accent), var(--vz-accent2));
+    box-shadow: 0 0 8px var(--vz-glow);
+    transition: width .5s linear;
+  }
+  #now-playing.marquee #np-title {
+    padding-right: 2.5em;
+    animation: np-marquee var(--np-dur, 9s) linear infinite;
+  }
+  @keyframes np-marquee {
+    0%, 10% { transform: translateX(0); }
+    90%, 100% { transform: translateX(var(--np-shift, 0px)); }
+  }
+  @keyframes np-pulse {
+    0%, 100% { opacity: .55; transform: scale(.85); }
+    50% { opacity: 1; transform: scale(1.15); }
+  }
+  #sens-val {
+    color: #94a3b8; font-size: 10px; font-variant-numeric: tabular-nums;
+    min-width: 34px; text-align: right;
+  }
+
   #win-pass { display: none; }
 
   /* ---- Overlay mode (transparent, click-through) ---- */
@@ -340,7 +401,7 @@
 
   /* ---- Guild switcher (only when the bot serves more than one server) ---- */
   #guild-bar {
-    position: fixed; top: 38px; left: 12px; z-index: 15; display: none;
+    position: fixed; top: 66px; left: 12px; z-index: 15; display: none;
     gap: 6px; flex-wrap: wrap; max-width: min(60vw, 520px);
     transition: opacity .25s;
   }
@@ -363,6 +424,15 @@
   <video id="ew-video" loop muted playsinline preload="auto" crossorigin="anonymous"></video>
   <canvas id="ew"></canvas>
   <div id="theme-tint"></div>
+
+  <div id="now-playing" class="hidden" title="Click to show/hide the mini player (N)">
+    <span id="np-dot" aria-hidden="true"></span>
+    <span id="np-lines">
+      <span class="np-line"><span id="np-title"></span></span>
+      <span class="np-line"><span id="np-meta"></span></span>
+    </span>
+    <span id="np-fill"></span>
+  </div>
 
   <video id="idle-video" src="./idle.mp4" muted loop autoplay playsinline preload="auto" aria-hidden="true"></video>
   <div id="idle-logo"><img src="./logo.gif" alt="Vaporzr" aria-hidden="true" /></div>
@@ -426,7 +496,7 @@
     <div id="ctrl-visual">
       <span id="ctrl-visual-label">VISUAL</span>
       <span id="swatches"></span>
-      <span id="ctrl-sens"><span>🎚</span><input id="sens" type="range" min="0.5" max="1.5" step="0.05" value="1" /></span>
+      <span id="ctrl-sens"><span>🎚</span><input id="sens" type="range" min="0.5" max="1.5" step="0.05" value="1" /><span id="sens-val">1.00×</span></span>
       <button class="ctrl-btn" id="btn-pace" title="Preset pace — how long each visual stays (this viewer)">⏱</button>
       <button class="ctrl-btn" id="btn-calm" title="Calm mode — gentler brightness, stricter flash guard">🌙</button>
       <button class="ctrl-btn" id="btn-lock" title="Lock the current visual">🔓</button>
@@ -445,7 +515,7 @@
       <button class="ctrl-btn" id="btn-sfx-applause" title="Applause">👏</button>
       <button class="ctrl-btn" id="btn-sfx-countdown" title="Countdown">🔟</button>
     </div>
-    <div id="ctrl-hint">Space play/pause · S shuffle tracks · P next visual · R shuffle visual · B back · E synthwave · ↑↓ volume · ←→ seek · Alt+←→ track · / add song · ⏎ add · ⇧⏎ play · Esc hide · H chrome</div>
+    <div id="ctrl-hint">Space play/pause · S shuffle tracks · P next visual · R shuffle visual · B back · L lock · T theme · E synthwave · ↑↓ volume · ←→ seek · Alt+←→ track · [ ] reactivity · M mute · F fullscreen · N now-playing · / add song · ⏎ add · ⇧⏎ play · Esc hide · H chrome</div>
   </div>
   <button id="controls-toggle" title="Toggle controls (C)">🎛</button>
 

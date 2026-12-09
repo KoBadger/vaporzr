@@ -47,6 +47,13 @@ const pipVideoB = document.getElementById('pip-video-b') as HTMLVideoElement;
 const pipArt = document.getElementById('pip-art') as HTMLImageElement;
 const pipBadge = document.getElementById('pip-badge') as HTMLSpanElement;
 
+// Compact corner "now playing" chip (title + artist + progress).
+const nowPlaying = document.getElementById('now-playing') as HTMLDivElement;
+const npDot = document.getElementById('np-dot') as HTMLSpanElement;
+const npTitle = document.getElementById('np-title') as HTMLSpanElement;
+const npMeta = document.getElementById('np-meta') as HTMLSpanElement;
+const npFill = document.getElementById('np-fill') as HTMLSpanElement;
+
 const controls = document.getElementById('controls') as HTMLDivElement;
 const controlsToggle = document.getElementById('controls-toggle') as HTMLButtonElement;
 const ctrlTitle = document.getElementById('ctrl-title') as HTMLSpanElement;
@@ -86,6 +93,7 @@ const btnPresets = document.getElementById('btn-presets') as HTMLButtonElement;
 const btnBars = document.getElementById('btn-bars') as HTMLButtonElement;
 const btnJamQr = document.getElementById('btn-jamqr') as HTMLButtonElement;
 const sensSlider = document.getElementById('sens') as HTMLInputElement;
+const sensVal = document.getElementById('sens-val') as HTMLSpanElement | null;
 const swatchBar = document.getElementById('swatches') as HTMLSpanElement;
 const guildBar = document.getElementById('guild-bar') as HTMLDivElement;
 const presetPicker = document.getElementById('preset-picker') as HTMLDivElement;
@@ -231,7 +239,7 @@ const client = new WsClient({
       // The bridge named the preset: everyone loads this exact one.
       showNamedPreset(msg.name, 2.5);
     } else if (msg.type === 'preset:cycle') {
-      setPresetCycle(msg.seconds);
+      setPresetCycle(msg.seconds, false);
     } else if (msg.type === 'jam:presence') {
       if (msg.joinPath) jamJoinPath = msg.joinPath;
       jamJoinUrl = msg.joinUrl || '';
@@ -269,27 +277,33 @@ function setDjEnabled(enabled: boolean): void {
 
 // The player keeps a smoother analyser than the web visualizer on purpose: it
 // drives a full-window scene on a desktop GPU, where a lower smoothing constant
-// reads as jitter rather than energy. An earlier change lowered this to match
-// the web visualizer and made the player visibly choppier, so the original
-// curve is restored — parity should flow from the player to the web, not the
-// other way round.
-const SENSITIVITY_CURVE: Record<number, number> = {
-  1.0: 0.82,
-  1.1: 0.78,
-  1.15: 0.74,
-  1.25: 0.7,
-  1.5: 0.6,
-};
+// reads as jitter rather than energy.
+//
+// Reactivity is a plain pre-gain (0.5x-1.5x). It used to run through a hard
+// limiter (-12 dB, 6:1) that squashed almost the whole slider range: 0.5x and
+// 1.5x landed within ~1 dB of each other on the analyser, so dragging the
+// slider looked like it did nothing. The limiter is now a gentle soft-knee
+// stage that only catches the last few dB, so the slider is audible again
+// without pinning every band at 255.
+function sensitivityGainFor(multiplier: number): number {
+  return multiplier * 0.9;
+}
+
+function smoothingFor(multiplier: number): number {
+  // More reactivity => less smoothing, within a range that still reads as
+  // energy rather than jitter on a full-window scene.
+  return Math.min(0.9, Math.max(0.55, 0.88 - (multiplier - 0.5) * 0.2));
+}
 
 function applySensitivity(multiplier: number): void {
-  const m = Math.max(0.25, Math.min(4, Number.isFinite(multiplier) ? multiplier : 1));
+  const m = Math.max(0.5, Math.min(1.5, Number.isFinite(multiplier) ? multiplier : 1));
   currentSensitivity = m;
-  if (sensitivityGain) sensitivityGain.gain.value = m;
-  // Boosted sensitivity used to pin the analyser at 255 across the spectrum —
-  // the scene looked LESS reactive the higher it went. The compressor between
-  // the gain and the analyser keeps the peaks inside the byte range so a lift
-  // adds detail instead of flattening the bars.
-  const smoothing = Math.min(0.92, Math.max(0.55, SENSITIVITY_CURVE[m] ?? 0.82 - (m - 1) * 0.2));
+  if (sensitivityGain) {
+    const target = sensitivityGainFor(m);
+    if (audioContext) sensitivityGain.gain.setTargetAtTime(target, audioContext.currentTime, 0.03);
+    else sensitivityGain.gain.value = target;
+  }
+  const smoothing = smoothingFor(m);
   if (analyser) analyser.smoothingTimeConstant = smoothing;
   try {
     localStorage.setItem('vaporzr.sensitivity', String(m));
@@ -297,48 +311,89 @@ function applySensitivity(multiplier: number): void {
   // Keep the slider honest when the value arrives from the bot (snapshot) or
   // another panel, not just from this window's own drag.
   if (sensSlider) sensSlider.value = String(m);
-  log(`Sensitivity set to ${m.toFixed(2)}x (smoothing ${smoothing.toFixed(2)})`);
+  if (sensVal) sensVal.textContent = `${m.toFixed(2)}×`;
+  log(`Reactivity set to ${m.toFixed(2)}x (smoothing ${smoothing.toFixed(2)})`);
 }
 
 /** Lock the current visual: the carousel stops advancing (this viewer only). */
 let presetLocked = false;
 
-/** True once the bridge has named a preset: it owns the choice and the pace, so
- *  this viewer's own carousel stops — otherwise it drifts off the others. */
-let bridgeDriven = false;
+/** Last time the bridge successfully named a preset. While it is fresh the
+ *  bridge owns the pace, so the local carousel stays quiet; when the bridge goes
+ *  quiet the local carousel takes over again. The old code flipped a permanent
+ *  `bridgeDriven` flag instead, so one bridge-named preset disabled local
+ *  auto-advance forever — if the bridge then stalled, or named a preset this
+ *  build did not have, the visuals sat on one scene indefinitely. */
+let lastBridgePresetAt = 0;
+
+/** Resolve a preset name, tolerating case/whitespace drift between builds. */
+function findPresetIndex(name: string): number {
+  const i = presetNames.indexOf(name);
+  if (i >= 0) return i;
+  const want = name.trim().toLowerCase();
+  if (!want) return -1;
+  return presetNames.findIndex((n) => n.trim().toLowerCase() === want);
+}
 
 /** Load the exact preset the bridge named, so every surface shows the same
  *  visual. A viewer who locked one keeps it — a deliberate local choice. */
 function showNamedPreset(name: string, blend: number): boolean {
   if (presetLocked) return false;
-  const i = presetNames.indexOf(name);
-  if (i < 0) return false;
-  bridgeDriven = true;
-  if (presetCycle) {
-    window.clearInterval(presetCycle);
-    presetCycle = null;
+  const i = findPresetIndex(name);
+  if (i < 0) {
+    // The bridge named a visual this build does not have (its library can be
+    // newer than the bundled packs). It clearly wants a change, so turn the
+    // page locally instead of leaving the old scene up until the fallback timer.
+    if (presetNames.length) {
+      window.setTimeout(() => {
+        if (!presetLocked) nextPreset(blend);
+      }, 900);
+    }
+    return false;
   }
+  lastBridgePresetAt = Date.now();
+  // Restart the fallback clock on every bridge beat, so the local timer only
+  // fires after a full silent beat (see startPresetCycle).
+  startPresetCycle();
   loadPresetAt(i, blend);
   return true;
 }
 
-/** (Re)start the preset carousel at the configured pace. 0 = manual. */
+/** (Re)start the preset carousel at the configured pace. 0 = manual.
+ *
+ *  The bridge normally advances every surface together; this local timer is a
+ *  fallback that stays quiet while bridge `preset:show` messages keep arriving.
+ *  It fires only after the bridge has been silent for a full interval plus a
+ *  grace margin, which keeps a dead/desynced bridge from freezing the show
+ *  without double-advancing while the bridge is healthy. */
 function startPresetCycle(): void {
   if (presetCycle) window.clearInterval(presetCycle);
   presetCycle = null;
-  // The bridge drives the pace once it owns the preset.
-  if (bridgeDriven) return;
   if (presetCycleSec <= 0) return;
+  const intervalMs = Math.max(4000, presetCycleSec * 1000);
   presetCycle = window.setInterval(() => {
     // A locked visual stays put — the same rule the web visualizer uses.
-    if (!presetLocked) nextPreset(2.5);
-  }, presetCycleSec * 1000);
+    if (presetLocked) return;
+    if (lastBridgePresetAt && Date.now() - lastBridgePresetAt < intervalMs * 1.6) return;
+    nextPreset(2.5);
+  }, intervalMs);
 }
+
+/** A pace chosen from THIS window wins over the bridge's global relay, the same
+ *  way the web visualizer's pace override does. Without it, picking a pace here
+ *  was snapped back by the next snapshot/broadcast and looked broken. */
+let paceOverride = false;
 
 /** Panel-driven dwell time — the same global setting the web visualizer uses. */
 function setPresetCycle(secs: number, persist = true): void {
+  // A deliberate local choice beats the bridge's global default.
+  if (!persist && paceOverride) {
+    updateVisualButtons();
+    return;
+  }
   presetCycleSec = Math.max(0, Math.min(600, Math.round(secs || 0)));
   if (persist) {
+    paceOverride = true;
     try {
       localStorage.setItem('vaporzr.presetCycle', String(presetCycleSec));
     } catch {}
@@ -582,9 +637,66 @@ function updateNextLine(): void {
 }
 let controlsVisible = true;
 let controlsTimer: number | null = null;
+/** Last non-zero volume, so M can mute and restore. */
+let lastVolume = 50;
+
+/** Nudge reactivity by one step (the [ and ] shortcuts). */
+function stepSensitivity(delta: number): void {
+  const cur = sensOverride ?? currentSensitivity;
+  const next = Math.max(0.5, Math.min(1.5, Math.round((cur + delta) * 100) / 100));
+  sensOverride = next;
+  applySensitivity(next);
+  sendCmd('sensitivity', { sensitivity: next });
+}
 
 function sendCmd(command: CommandMessage['command'], extra: Partial<CommandMessage> = {}): void {
   client.send({ type: 'cmd', command, ...extra });
+}
+
+/**
+ * Trailing-edge throttle for slider commands. The bridge rate-limits commands
+ * per socket, and one full drag used to spend the whole burst allowance — the
+ * next play/pause was then dropped for seconds ("the controls stopped working").
+ * Local feedback stays instant; only the network send is coalesced.
+ */
+function throttled(fn: (value: number) => void, ms = 120): { send: (v: number) => void; flush: () => void } {
+  let last = 0;
+  let pending: number | null = null;
+  let timer: number | null = null;
+  return {
+    send(v: number): void {
+      pending = v;
+      const now = Date.now();
+      if (now - last < ms) {
+        if (timer == null) {
+          timer = window.setTimeout(
+            () => {
+              timer = null;
+              if (pending != null) fn(pending);
+              pending = null;
+              last = Date.now();
+            },
+            ms - (now - last),
+          );
+        }
+        return;
+      }
+      last = now;
+      pending = null;
+      fn(v);
+    },
+    flush(): void {
+      if (timer != null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+      if (pending != null) {
+        fn(pending);
+        pending = null;
+        last = Date.now();
+      }
+    },
+  };
 }
 
 function fmtTime(ms: number): string {
@@ -616,11 +728,73 @@ function updateControls(): void {
   }
   ctrlTime.textContent = `${fmtTime(Number(ctrlSeek.value) * 1000)} / ${fmtTime(durMs)}`;
   ctrlSeek.max = String(max);
-  if (document.activeElement !== ctrlVol) ctrlVol.value = String(st.volume ?? 50);
+  const vol = st.volume ?? 50;
+  if (vol > 0) lastVolume = vol;
+  if (document.activeElement !== ctrlVol) ctrlVol.value = String(vol);
   btnShuffle.classList.toggle('disabled', !track);
   btnPlay.classList.toggle('disabled', !track);
   btnPrev.classList.toggle('disabled', !track);
   btnNext.classList.toggle('disabled', !track);
+  paintNowPlaying(st);
+}
+
+// ---- Compact corner now-playing chip ----
+//
+// The PIP card is great when you want artwork, but it is a big top-right panel
+// and it hides its own artist line. This chip is the always-there answer: a
+// small glass pill in the top-left with the title, artist, source dot and a
+// hairline progress bar. Long titles marquee instead of truncating to nothing,
+// and clicking the chip shows/hides the PIP artwork.
+
+let npEnabled = true;
+let npKey = '';
+
+function setNowPlayingEnabled(on: boolean): void {
+  npEnabled = on;
+  document.body.classList.toggle('np-off', !on);
+  try {
+    localStorage.setItem('vaporzr.nowPlaying', on ? '1' : '0');
+  } catch {
+    /* storage unavailable */
+  }
+  log(on ? 'Now-playing chip shown' : 'Now-playing chip hidden (N to restore)');
+}
+
+function paintNowPlaying(st: PlaybackState): void {
+  const t = st.track;
+  if (!t) {
+    nowPlaying.classList.add('hidden');
+    npKey = '';
+    return;
+  }
+  nowPlaying.classList.remove('hidden');
+  const key = `${t.uri}|${t.name}|${(t.artists || []).join(',')}|${t.source}|${t.album ?? ''}`;
+  if (key !== npKey) {
+    npKey = key;
+    npTitle.textContent = t.name || 'Unknown track';
+    const artist = (t.artists || []).join(', ');
+    npMeta.textContent = [artist || 'Unknown artist', t.album].filter(Boolean).join(' · ');
+    npDot.classList.toggle('yt', t.source === 'youtube');
+  }
+  // Measure while the chip is actually laid out. It is display:none when idle,
+  // in overlay mode, or toggled off — a measurement then would read zero width,
+  // so skip and let the next tick catch up once it is visible.
+  if (nowPlaying.getClientRects().length > 0) {
+    // The clipping box is the .np-line wrapper, not the inline title itself.
+    const box = npTitle.parentElement;
+    const overflow = npTitle.scrollWidth - (box?.clientWidth ?? 0);
+    const on = overflow > 2;
+    if (on) {
+      // Scale the speed to the overflow so a long title does not crawl forever.
+      nowPlaying.style.setProperty('--np-shift', `-${overflow}px`);
+      nowPlaying.style.setProperty('--np-dur', `${Math.max(6, overflow / 26).toFixed(1)}s`);
+    }
+    nowPlaying.classList.toggle('marquee', on);
+  }
+  const dur = st.durationMs || t.durationMs || 0;
+  let pos = st.positionMs || 0;
+  if (st.playing) pos += Math.max(0, Date.now() - (latestStateAt || Date.now()));
+  npFill.style.width = dur > 0 ? `${Math.min(100, (pos / dur) * 100).toFixed(1)}%` : '0%';
 }
 
 // ---- Visual controls (theme, reactivity, pace, calm, lock, browser) ----
@@ -749,8 +923,63 @@ function togglePresetPicker(force?: boolean): void {
   }
 }
 
+/** Stream-safe server codenames. The player is the surface that ends up on
+ *  stream/OBS, so it never renders a real Discord server name: each guild id
+ *  maps deterministically to a creative "Neon Lounge"-style label. The local
+ *  panel still shows the real names; only the broadcast surface is anonymised. */
+const CODENAME_ADJ = [
+  'Neon',
+  'Midnight',
+  'Velvet',
+  'Chrome',
+  'Electric',
+  'Lunar',
+  'Crimson',
+  'Turbo',
+  'Cosmic',
+  'Glass',
+  'Retro',
+  'Cobalt',
+  'Sunset',
+  'Static',
+  'Astral',
+  'Magnetic',
+];
+const CODENAME_NOUN = [
+  'Lounge',
+  'Arcade',
+  'Drive',
+  'Station',
+  'Club',
+  'Atrium',
+  'Garage',
+  'Signal',
+  'Orbit',
+  'Garden',
+  'Theatre',
+  'Terminal',
+  'Palace',
+  'Rooftop',
+  'Cabin',
+  'Circuit',
+];
+
+function guildCodename(id: string): string {
+  // FNV-1a: stable across reloads and machines, so a server keeps its label.
+  let h = 2166136261;
+  for (let i = 0; i < id.length; i++) {
+    h ^= id.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  const u = h >>> 0;
+  const adj = CODENAME_ADJ[u % CODENAME_ADJ.length];
+  const noun = CODENAME_NOUN[(u >>> 8) % CODENAME_NOUN.length];
+  return `${adj} ${noun}`;
+}
+
 /** Guild switcher: shown only when the bot actually serves more than one server
- *  (a guest is told just "Server", so this stays hidden for anonymous viewers). */
+ *  (a guest is told just "Server", so this stays hidden for anonymous viewers).
+ *  Labels are anonymised codenames — real server names never reach the stream. */
 function setGuilds(list: Array<{ id: string; name: string }>, primaryId?: string): void {
   guildBar.innerHTML = '';
   if (list.length < 2) {
@@ -758,9 +987,16 @@ function setGuilds(list: Array<{ id: string; name: string }>, primaryId?: string
     return;
   }
   guildBar.classList.add('visible');
+  const used = new Map<string, number>();
   for (const g of list) {
+    let label = guildCodename(g.id);
+    // Two servers can hash to the same pair — disambiguate without leaking names.
+    const seen = used.get(label) ?? 0;
+    used.set(label, seen + 1);
+    if (seen > 0) label = `${label} ${seen + 1}`;
     const b = document.createElement('button');
-    b.textContent = g.name;
+    b.textContent = label;
+    b.title = 'Switch server — names are anonymised on stream';
     b.classList.toggle('active', g.id === primaryId);
     b.onclick = () => sendCmd('switchGuild', { guildId: g.id });
     guildBar.appendChild(b);
@@ -893,9 +1129,11 @@ function wireControls(): void {
     sendCmd('seek', { positionMs: Number(ctrlSeek.value) * 1000 });
   });
 
+  const sendVolume = throttled((v) => sendCmd('volume', { volume: v }));
   ctrlVol.addEventListener('input', () => {
-    if (latestState.track) sendCmd('volume', { volume: Number(ctrlVol.value) });
+    if (latestState.track) sendVolume.send(Number(ctrlVol.value));
   });
+  ctrlVol.addEventListener('change', () => sendVolume.flush());
 
   // ---- Add a song — the same resolver as the panel search and the jam page ----
   const doAdd = (playNow: boolean): void => {
@@ -940,13 +1178,16 @@ function wireControls(): void {
   });
   // The slider must act locally: a guest player's `cmd sensitivity` is dropped
   // by the bridge (only `preset` is let through), so relying on the echo meant
-  // the analyser gain/smoothing never changed and the toggle did nothing.
+  // the analyser gain/smoothing never changed and the toggle did nothing. The
+  // send is throttled so a drag cannot flood the bridge's command budget.
+  const sendSensitivity = throttled((v) => sendCmd('sensitivity', { sensitivity: v }));
   sensSlider.addEventListener('input', () => {
     const v = Number(sensSlider.value);
     sensOverride = v;
     applySensitivity(v);
-    sendCmd('sensitivity', { sensitivity: v });
+    sendSensitivity.send(v);
   });
+  sensSlider.addEventListener('change', () => sendSensitivity.flush());
   presetSearch.addEventListener('input', () => renderPresetList(presetSearch.value));
   // Click-away closes the browser (but not a click on its own toggle).
   document.addEventListener('click', (e) => {
@@ -971,12 +1212,35 @@ function wireControls(): void {
   } catch {
     /* storage unavailable */
   }
+  try {
+    if (localStorage.getItem('vaporzr.nowPlaying') === '0') setNowPlayingEnabled(false);
+  } catch {
+    /* storage unavailable */
+  }
   buildSwatches();
   updateVisualButtons();
 
   window.addEventListener('keydown', (e) => {
-    if (!controlsVisible && e.key !== 'c' && e.key !== 'C' && e.key !== 'h' && e.key !== 'H') return;
-    if (e.target instanceof HTMLInputElement) return;
+    // Never hijack OS/browser chords (Ctrl+S, Cmd+R, ...). Alt is still allowed
+    // because Alt+←/→ are the advertised track shortcuts.
+    if (e.ctrlKey || e.metaKey) return;
+    // Typing belongs to the field, not the transport. Sliders/buttons are not
+    // text entry: a focused seek bar used to swallow every hotkey until the user
+    // clicked elsewhere, which read as "the shortcuts stopped working".
+    const el = e.target as HTMLElement | null;
+    const tag = el?.tagName;
+    const typing =
+      tag === 'TEXTAREA' ||
+      el?.isContentEditable === true ||
+      (tag === 'INPUT' &&
+        !['range', 'checkbox', 'radio', 'button', 'submit', 'reset'].includes((el as HTMLInputElement).type));
+    if (typing) {
+      if (e.key === 'Escape') el?.blur();
+      return;
+    }
+    // Hotkeys used to be gated on the controls panel being visible, so hiding it
+    // with C silently disabled Space/P/R/B/E/arrows until it came back. The
+    // transport works whether or not the panel is on screen.
     switch (e.key) {
       case ' ':
         e.preventDefault();
@@ -1001,6 +1265,54 @@ function wireControls(): void {
       case 'e':
       case 'E':
         setSynthActive(!synthActive);
+        break;
+      case 'l':
+      case 'L':
+        presetLocked = !presetLocked;
+        updateVisualButtons();
+        log(presetLocked ? 'Visual locked — auto-advance paused' : 'Visual unlocked — auto-advance resumed');
+        break;
+      case 't':
+      case 'T': {
+        const i = THEMES.findIndex((t) => t.id === activeThemeId);
+        const next = THEMES[(i + 1) % THEMES.length];
+        sendCmd('theme', { themeId: next.id });
+        log(`Theme: ${next.name}`);
+        break;
+      }
+      case 'm':
+      case 'M': {
+        const cur = latestState.volume ?? 50;
+        if (cur > 0) {
+          lastVolume = cur;
+          sendCmd('volume', { volume: 0 });
+          log('Muted');
+        } else {
+          sendCmd('volume', { volume: lastVolume || 50 });
+          log(`Volume ${lastVolume || 50}%`);
+        }
+        break;
+      }
+      case 'n':
+      case 'N':
+        setNowPlayingEnabled(!npEnabled);
+        break;
+      case '[':
+        stepSensitivity(-0.05);
+        break;
+      case ']':
+        stepSensitivity(0.05);
+        break;
+      case 'f':
+      case 'F':
+      case 'F11':
+        e.preventDefault();
+        vaporzrWindow.vaporzr?.toggleFullscreen?.();
+        break;
+      case '?':
+        log(
+          'Space play · S shuffle · P/R/B visuals · L lock · T theme · M mute · [ ] reactivity · F fullscreen · N now-playing',
+        );
         break;
       case '/':
         // Same reflex as the control panel: slash jumps to the add box.
@@ -1048,6 +1360,7 @@ const vaporzrWindow = window as unknown as {
   vaporzr?: {
     minimizeWindow?: () => void;
     closeWindow?: () => void;
+    toggleFullscreen?: () => void;
     setOverlayPassthrough?: (pass: boolean) => void;
     onOverlayPassthrough?: (cb: (pass: boolean) => void) => void;
     hideOverlay?: () => void;
@@ -1355,15 +1668,16 @@ async function initAudio(): Promise<boolean> {
   analyser.smoothingTimeConstant = 0.82;
 
   sensitivityGain = audioContext.createGain();
-  sensitivityGain.gain.value = currentSensitivity;
-  // Soft limiter: sensitivity boosts stay inside the analyser's byte range so
-  // raising it reveals detail instead of clipping every band to 255.
+  sensitivityGain.gain.value = sensitivityGainFor(currentSensitivity);
+  // Gentle soft limiter. The old -12 dB / 6:1 setting flattened the whole
+  // reactivity slider into one level; this only catches the last few dB so a
+  // boost lifts the detail instead of pinning every band at 255.
   const limiter = audioContext.createDynamicsCompressor();
-  limiter.threshold.value = -12;
-  limiter.knee.value = 12;
-  limiter.ratio.value = 6;
+  limiter.threshold.value = -3;
+  limiter.knee.value = 6;
+  limiter.ratio.value = 3;
   limiter.attack.value = 0.003;
-  limiter.release.value = 0.18;
+  limiter.release.value = 0.25;
   sensitivityGain.connect(limiter);
   limiter.connect(analyser);
   // Keep analyser in the active pull graph even when loopback is silent/muted.
@@ -1967,6 +2281,13 @@ function setBarMode(on: boolean): void {
 }
 
 function renderLoop(): void {
+  // Hidden/minimized: skip the frame instead of burning GPU/CPU on a scene
+  // nobody can see. The loop keeps ticking, so it resumes instantly when the
+  // window is shown again.
+  if (document.hidden) {
+    requestAnimationFrame(renderLoop);
+    return;
+  }
   const lv = sampleLevels();
   const now = Date.now();
   if (synthActive && synthOverlay) {
@@ -2227,6 +2548,12 @@ function init(): void {
     // Close hides the mini player; the audio keeps playing.
     hidePip();
   });
+  // The corner chip is also the PIP's toggle — one small target that does not
+  // need its own control row.
+  nowPlaying.addEventListener('click', () => {
+    if (pipVisible) hidePip();
+    else showPip();
+  });
 
   winMin.addEventListener('click', () => vaporzrWindow.vaporzr?.minimizeWindow?.());
   winClose.addEventListener('click', () => vaporzrWindow.vaporzr?.closeWindow?.());
@@ -2292,7 +2619,11 @@ function init(): void {
     } catch {}
     try {
       const pc = localStorage.getItem('vaporzr.presetCycle');
-      if (pc != null) presetCycleSec = Math.max(0, Math.min(600, Number(pc) || 0));
+      if (pc != null) {
+        presetCycleSec = Math.max(0, Math.min(600, Number(pc) || 0));
+        // A pace chosen here survives the bridge's global relay.
+        paceOverride = true;
+      }
     } catch {}
     try {
       const dpr = Math.min(2, window.devicePixelRatio || 1);

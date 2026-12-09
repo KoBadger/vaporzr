@@ -72,6 +72,11 @@ ipcMain.on('win:minimize', () => {
 ipcMain.on('win:close', () => {
   activeWindow?.close();
 });
+ipcMain.on('win:fullscreen', () => {
+  // Broadcast mode pins an exact size for OBS; fullscreen would move the capture.
+  if (BROADCAST || !activeWindow) return;
+  activeWindow.setFullScreen(!activeWindow.isFullScreen());
+});
 ipcMain.on('overlay:setPassthrough', (_event, pass: boolean) => {
   if (!overlayWindow) return;
   overlayPassthrough = Boolean(pass);
