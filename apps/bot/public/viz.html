@@ -1390,11 +1390,25 @@ body.mini #preset-lib,body.mini .sens-wrap{display:none}
       ws.send(JSON.stringify({type:'cmd',command:'sensitivity',sensitivity:v}));
     }
   }
+  /* The drag itself updates only locally; the command goes out on a trailing
+     debounce so one full drag cannot flood the bridge's command budget —
+     budgeting these made the next play/pause drop with "Slow down a moment.". */
+  var sensSendTimer=null,sensPending=null;
   sensSlider.addEventListener('input',function(){
     var _v=Number(sensSlider.value)/100;
     sensOverride=_v;
     try{localStorage.setItem('vzSens',String(_v))}catch(e){}
-    setSensitivity(_v,true);
+    setSensitivity(_v,false);
+    sensPending=_v;
+    if(sensSendTimer)clearTimeout(sensSendTimer);
+    sensSendTimer=setTimeout(function(){
+      sensSendTimer=null;
+      if(sensPending==null)return;
+      if(ws&&ws.readyState===WebSocket.OPEN){
+        ws.send(JSON.stringify({type:'cmd',command:'sensitivity',sensitivity:sensPending}));
+      }
+      sensPending=null;
+    },150);
   });
 
   /* ---------- themes UI ---------- */
@@ -2838,12 +2852,30 @@ body.mini #preset-lib,body.mini .sens-wrap{display:none}
     art.style.visibility='';
     art.src=location.origin+'/art?u='+encodeURIComponent(src);
   }
+  /* Stream-safe server codenames. The visualizer ends up on stream, so a real
+     Discord server name is never rendered here: each guild id maps to a stable
+     creative label ("Neon Lounge"). The control panel still shows real names —
+     only the broadcast surface is anonymised. */
+  var CODENAME_ADJ=['Neon','Midnight','Velvet','Chrome','Electric','Lunar','Crimson','Turbo','Cosmic','Glass','Retro','Cobalt','Sunset','Static','Astral','Magnetic'];
+  var CODENAME_NOUN=['Lounge','Arcade','Drive','Station','Club','Atrium','Garage','Signal','Orbit','Garden','Theatre','Terminal','Palace','Rooftop','Cabin','Circuit'];
+  function guildCodename(id){
+    var h=2166136261,s=String(id||'');
+    for(var i=0;i<s.length;i++){h^=s.charCodeAt(i);h=Math.imul(h,16777619)}
+    var u=h>>>0;
+    return CODENAME_ADJ[u%CODENAME_ADJ.length]+' '+CODENAME_NOUN[(u>>>8)%CODENAME_NOUN.length];
+  }
   function renderGuilds(){
     guildBar.innerHTML='';
+    var used={};
     guilds.forEach(function(g){
       var b=document.createElement('button');
       b.className='guild-btn'+(g.id===primaryGuildId?' active':'');
-      b.textContent=g.name||g.id;
+      // Two servers can hash to the same pair — disambiguate without leaking names.
+      var label=guildCodename(g.id);
+      used[label]=(used[label]||0)+1;
+      if(used[label]>1)label+=' '+used[label];
+      b.textContent=label;
+      b.title='Server — names are anonymised on stream';
       b.onclick=function(){
         if(ws&&ws.readyState===WebSocket.OPEN){
           ws.send(JSON.stringify({type:'cmd',command:'switchGuild',guildId:g.id}));

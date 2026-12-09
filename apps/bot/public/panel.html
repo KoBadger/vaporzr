@@ -3329,8 +3329,19 @@
           el['sens-val'].textContent = v.toFixed(2) + '×';
           if (fromUser) cmd('sensitivity', { sensitivity: v });
         }
+        /* The drag updates locally and the command goes out on a trailing
+           debounce: budgeting these per drag starved the transport commands. */
+        var sensPending = null,
+          sensSendTimer = null;
         el.sens.addEventListener('input', function () {
-          setSens(Number(el.sens.value) / 100, true);
+          setSens(Number(el.sens.value) / 100, false);
+          sensPending = Number(el.sens.value) / 100;
+          if (sensSendTimer) clearTimeout(sensSendTimer);
+          sensSendTimer = setTimeout(function () {
+            sensSendTimer = null;
+            if (sensPending != null) cmd('sensitivity', { sensitivity: sensPending });
+            sensPending = null;
+          }, 150);
         });
 
         /* ---------- visual preset pace ---------- */

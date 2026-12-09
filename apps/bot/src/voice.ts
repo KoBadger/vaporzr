@@ -18,13 +18,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { config } from '@vaporzr/core/config';
-import { DaveOutputGate, daveSendSafe, shouldReconnectDave } from './daveGate.js';
+import { DAVE_STALE_TRANSITION_MS, DaveOutputGate, daveSendSafe, shouldReconnectDave } from './daveGate.js';
 import { tailFadeSeconds } from '@vaporzr/core/crossfade';
 import type { AudioTransport } from '@vaporzr/core/transport';
 import { youtubeProxyHops } from '@vaporzr/core/youtube';
 import { safeFetch } from '@vaporzr/core/net';
 import { liveAudioLimiter, spawnWithLimiter } from '@vaporzr/core/processLimiter';
-import { createMusicResource } from './opusStream.js';
+import { createMusicResource, type LoadNative } from './opusStream.js';
 import { normalizeCapturePcm } from './capture.js';
 import { analyzePcmWindow, type PcmWindowStats } from './audioHealth.js';
 
@@ -325,6 +325,14 @@ export class VoiceManager implements AudioTransport {
   /** When the voice link was last re-signalled to restart a stalled DAVE handshake. */
   private lastDaveReconnectAt = 0;
   /**
+   * First sighting of an un-executed MLS transition. A commit normally executes
+   * within a second; a pending window this long means the execute message was
+   * lost and the bot is encrypting with a group key the listeners have moved off
+   * — the stale-epoch desync that reads as static while `ready` stays true.
+   * `null` while no transition is pending.
+   */
+  private pendingTransitionSince: number | null = null;
+  /**
    * Last few voice-link lifecycle events, newest last, surfaced on /health.
    *
    * A failed join used to be completely opaque from outside the host: the
@@ -552,6 +560,8 @@ export class VoiceManager implements AudioTransport {
     this.leave();
     this.daveEncryption = config.voiceDaveEnabled;
     this.daveConfirmedOff = false;
+    // A transition pending on the OLD connection says nothing about the new one.
+    this.pendingTransitionSince = null;
     this.lastVoiceCloseCode = null;
     // Negotiate the bitrate BEFORE connecting: the encoder is built when the
     // first track starts, and a channel raised afterwards would only take effect
@@ -1083,6 +1093,15 @@ export class VoiceManager implements AudioTransport {
   }
 
   /**
+   * Test seam: overrides where `makeResource` gets its Opus encoder. Null (the
+   * default) means the normal native-module probe, so production is untouched.
+   */
+  private opusLoader: LoadNative | null = null;
+  setOpusLoader(load: LoadNative | null): void {
+    this.opusLoader = load;
+  }
+
+  /**
    * Wrap a PCM stream in an audio resource.
    *
    * Preferred path: encode Opus here at the negotiated bitrate and hand
@@ -1092,7 +1111,11 @@ export class VoiceManager implements AudioTransport {
    */
   private makeResource(pcm: Readable): AudioResource {
     if (config.voiceOpusEncoder !== 'off') {
-      const encoded = createMusicResource(pcm, { bitrate: this.opusBitrate, fec: config.voiceOpusFec });
+      const encoded = createMusicResource(pcm, {
+        bitrate: this.opusBitrate,
+        fec: config.voiceOpusFec,
+        loadNative: this.opusLoader ?? undefined,
+      });
       if (encoded) return encoded;
       if (!this.opusFallbackWarned) {
         this.opusFallbackWarned = true;
@@ -1372,6 +1395,10 @@ export class VoiceManager implements AudioTransport {
     reinitializing: boolean;
     privacyCode: boolean;
     lastTransitionId: number | null;
+    /** True once a committed MLS transition has sat un-executed too long. */
+    staleTransition: boolean;
+    /** Transitions committed but not yet executed (0 = group key is current). */
+    pendingTransitions: number;
   } | null {
     // /health calls this for a guild session that may not be in a voice
     // channel at all, so `connection` can be null. Dereferencing it threw, and
@@ -1389,6 +1416,8 @@ export class VoiceManager implements AudioTransport {
               reinitializing?: boolean;
               voicePrivacyCode?: string | null;
               lastTransitionId?: number;
+              /** Wrapper only: commits received but not yet executed. */
+              pendingTransitions?: { size?: number };
               session?: { ready?: boolean; protocolVersion?: number };
             };
           };
@@ -1397,12 +1426,25 @@ export class VoiceManager implements AudioTransport {
     };
     const dave = link.state?.networking?.state?.dave;
     if (!dave) return null;
+    // A commit that never executes means the group moved on without this bot:
+    // frames encrypted with the previous key decode as static. Track how long
+    // the transition has been pending and flag it once it is stale.
+    const pendingCount = Number(dave.pendingTransitions?.size ?? 0);
+    let staleTransition = false;
+    if (pendingCount > 0) {
+      if (this.pendingTransitionSince == null) this.pendingTransitionSince = Date.now();
+      staleTransition = Date.now() - this.pendingTransitionSince >= DAVE_STALE_TRANSITION_MS;
+    } else {
+      this.pendingTransitionSince = null;
+    }
     return {
       protocolVersion: dave.protocolVersion ?? dave.session?.protocolVersion ?? 0,
       ready: dave.session?.ready === true || dave.ready === true,
       reinitializing: dave.reinitializing === true,
       privacyCode: typeof dave.voicePrivacyCode === 'string' && dave.voicePrivacyCode.length > 0,
       lastTransitionId: typeof dave.lastTransitionId === 'number' ? dave.lastTransitionId : null,
+      staleTransition,
+      pendingTransitions: pendingCount,
     };
   }
 
@@ -1422,6 +1464,8 @@ export class VoiceManager implements AudioTransport {
     reinitializing: boolean | null;
     privacyCode: boolean | null;
     lastTransitionId: number | null;
+    pendingTransitions: number | null;
+    staleTransition: boolean | null;
   } {
     const dave = this.daveSessionState();
     return {
@@ -1431,6 +1475,8 @@ export class VoiceManager implements AudioTransport {
       reinitializing: dave?.reinitializing ?? null,
       privacyCode: dave?.privacyCode ?? null,
       lastTransitionId: dave?.lastTransitionId ?? null,
+      pendingTransitions: dave?.pendingTransitions ?? null,
+      staleTransition: dave?.staleTransition ?? null,
     };
   }
 
@@ -1571,6 +1617,9 @@ export class VoiceManager implements AudioTransport {
         chunk.copy(out, mixSamples * 2, mixSamples * 2);
       }
     }
+    // allocUnsafe leaves any byte the loops above did not touch as garbage; an
+    // odd trailing byte shipped to the encoder is an audible click. Copy it.
+    if (chunk.length % 2 !== 0) out[chunk.length - 1] = chunk[chunk.length - 1];
     this.sfxBuffer = sfx.length > mixSamples * 2 ? sfx.subarray(mixSamples * 2) : null;
     if (!this.sfxBuffer) this.applyVolumeToResource();
     return out;
@@ -1648,7 +1697,12 @@ export class VoiceManager implements AudioTransport {
     const stream: Transform = new Transform({
       highWaterMark: VoiceManager.STREAM_HIGH_WATER_MARK,
       transform: (chunk, _enc, cb) => {
-        if (stream.writableEnded || stream.destroyed) return;
+        if (stream.writableEnded || stream.destroyed) {
+          // The stream is gone; releasing the callback lets the pipe drain
+          // instead of wedging an upstream write forever.
+          cb();
+          return;
+        }
         const out = gate.push(chunk as Buffer);
         if (out.length === 0) {
           armGate();

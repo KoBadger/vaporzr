@@ -1,5 +1,7 @@
+import { PassThrough } from 'node:stream';
 import { describe, expect, it } from 'vitest';
 import { VoiceManager } from '../voice.js';
+import { opusPlan, type NativeOpusModule } from '../opusStream.js';
 
 /** VoiceManager with only the connection field the join gates read. */
 function voiceWithConnection(status: string | null): VoiceManager {
@@ -104,6 +106,34 @@ describe('VoiceManager.daveSessionStatus (live E2EE telemetry)', () => {
     expect(s.reinitializing).toBeNull();
   });
 
+  it('flags a transition that was committed but never executed', () => {
+    // The static case the readiness checks cannot see: ready is true, but the
+    // group moved on without this bot. pendingTransitions is the wrapper's map.
+    const v = voiceWithDave({
+      protocolVersion: 1,
+      session: { ready: true },
+      pendingTransitions: new Map([[12, 1]]),
+    });
+    const raw = v as unknown as Record<string, unknown>;
+    raw.pendingTransitionSince = Date.now() - 10_000;
+    const s = v.daveSessionStatus();
+    expect(s.pendingTransitions).toBe(1);
+    expect(s.staleTransition).toBe(true);
+  });
+
+  it('clears the stale flag once the transition executes', () => {
+    const v = voiceWithDave({
+      protocolVersion: 1,
+      session: { ready: true },
+      pendingTransitions: new Map(),
+    });
+    const raw = v as unknown as Record<string, unknown>;
+    raw.pendingTransitionSince = Date.now() - 10_000;
+    const s = v.daveSessionStatus();
+    expect(s.pendingTransitions).toBe(0);
+    expect(s.staleTransition).toBe(false);
+  });
+
   it('reports whether this manager believes the link is encrypted', () => {
     const v = voiceWithDave({ protocolVersion: 0 });
     const raw = v as unknown as Record<string, unknown>;
@@ -127,6 +157,26 @@ describe('VoiceManager.daveSessionStatus (live E2EE telemetry)', () => {
     // DAVE is on by default and must stay on: Discord rejects protocol 0 with
     // close code 4017, so "enabled: false" means "cannot join", not "plaintext".
     expect(s.enabled).toBe(true);
+  });
+});
+
+describe('VoiceManager.makeResource (encoder injection)', () => {
+  it('encodes through the injected Opus loader, so the send path stays covered', () => {
+    const v = new VoiceManager();
+    const encoder = { encode: () => Buffer.alloc(4), applyEncoderCTL: () => {} };
+    v.setOpusLoader(
+      () =>
+        ({
+          OpusEncoder: function OpusEncoder() {
+            return encoder;
+          },
+        }) as unknown as NativeOpusModule,
+    );
+    const pcm = new PassThrough();
+    const res = (v as unknown as { makeResource(stream: PassThrough): unknown }).makeResource(pcm);
+    expect(res).toBeTruthy();
+    expect(opusPlan()?.module).toBe('@discordjs/opus');
+    pcm.destroy();
   });
 });
 
