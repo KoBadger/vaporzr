@@ -274,6 +274,28 @@ IPv6 `ip=` even when the resolve forced IPv4. The health canary probes each rout
 its own (so a failure is attributed to the route that broke), and on an `auth` alert
 it rotates the residential session onto a fresh exit and re-probes in 30s.
 
+### Suno (datacenter IP wall)
+
+`suno.com` and its CDN (`cdn1.suno.ai`) **403 datacenter IPs**, so a Suno link on a
+VPS fails with `Could not find the track id in that Suno page` even though the page
+is fine from a home connection: the page fetch comes back walled (no canonical link
+to read the real track UUID from), so resolution never reaches the clip API. Route
+just Suno through a non-datacenter egress with `SUNO_PROXY` (format
+`http://[user:pass@]host:port`):
+
+- **Cheapest — reuse the WARP proxy** already running for YouTube (the bot is
+  `--network host`, so it reaches the host's loopback):
+  ```env
+  SUNO_PROXY=http://127.0.0.1:40000
+  ```
+- **Most reliable — a residential proxy** (`SUNO_PROXY=http://user:pass@host:port`),
+  if WARP's Cloudflare egress is still walled.
+
+Restricted/private clips additionally need a logged-in `SUNO_COOKIE` (the
+`__client`/session pair from `studio.suno.com`); public clips resolve without it.
+After editing `/opt/vaporzr/.env`, recreate the container — `docker restart` will
+**not** pick up new env (see the runbook above): `bash /opt/vps-redeploy.sh`.
+
 ### Optional env knobs
 
 | Env | Effect |
@@ -289,6 +311,8 @@ it rotates the residential session onto a fresh exit and re-probes in 30s.
 | `HEALTHCHECK_PING_URL` | Dead-man's-switch ping every 5 min (healthchecks.io, Uptime Kuma…). |
 | `PUSH_CONTACT` | VAPID subject for Web Push (default `mailto:admin@vaporzr.local`). |
 | `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` | Optional fixed Web Push keys (else generated + persisted in the data volume). |
+| `SUNO_PROXY` | HTTP proxy for Suno (`suno.com` page + `cdn1.suno.ai` stream) so a datacenter VPS IP isn't 403'd. Format `http://[user:pass@]host:port`; empty = direct. See "Suno (datacenter IP wall)". |
+| `SUNO_COOKIE` | Logged-in `studio.suno.com` session cookie; required only for restricted/private clips (public clips resolve without it). Sent to the clip API only, never the CDN. |
 
 **Web Push:** open the panel and click the 🔔 button to subscribe. `/health` shows
 a `push` subscriber count; the YouTube canary pushes an alert (expired cookies /
