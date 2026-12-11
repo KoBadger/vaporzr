@@ -1,5 +1,5 @@
 import { PassThrough } from 'node:stream';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { VoiceManager } from '../voice.js';
 import { opusPlan, type NativeOpusModule } from '../opusStream.js';
 
@@ -203,5 +203,54 @@ describe('VoiceManager.voiceDiagnostics (why a join never reached Ready)', () =>
     expect(d.networkingCode).toBe(1);
     expect(d.lastCloseCode).toBe(4017);
     expect(d.log.at(-1)?.event).toContain('E2EE/DAVE required');
+  });
+});
+
+describe('VoiceManager.automatic rejoin (a dropped link must not silence the room)', () => {
+  afterEach(() => vi.useRealTimers());
+
+  it('rejoins the last channel a couple of seconds after the drop', async () => {
+    vi.useFakeTimers();
+    const v = new VoiceManager();
+    const raw = v as unknown as Record<string, unknown>;
+    raw.lastGuildId = 'g1';
+    raw.lastChannelId = 'c1';
+    raw.lastAdapterCreator = () => ({});
+    const join = vi.spyOn(v, 'join').mockResolvedValue(true);
+
+    (v as unknown as { scheduleRejoin(): void }).scheduleRejoin();
+    expect(join).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(join).toHaveBeenCalledWith('g1', 'c1', expect.any(Function), undefined);
+  });
+
+  it('keeps backing off when the rejoin fails', async () => {
+    vi.useFakeTimers();
+    const v = new VoiceManager();
+    const raw = v as unknown as Record<string, unknown>;
+    raw.lastGuildId = 'g1';
+    raw.lastChannelId = 'c1';
+    raw.lastAdapterCreator = () => ({});
+    const join = vi.spyOn(v, 'join').mockRejectedValue(new Error('no route'));
+
+    (v as unknown as { scheduleRejoin(): void }).scheduleRejoin();
+    await vi.advanceTimersByTimeAsync(2_000); // attempt 1
+    await vi.advanceTimersByTimeAsync(4_000); // attempt 2 (backed off past 2s)
+    expect(join).toHaveBeenCalledTimes(2);
+  });
+
+  it('cancels a pending rejoin on an explicit leave', async () => {
+    vi.useFakeTimers();
+    const v = new VoiceManager();
+    const raw = v as unknown as Record<string, unknown>;
+    raw.lastGuildId = 'g1';
+    raw.lastChannelId = 'c1';
+    raw.lastAdapterCreator = () => ({});
+    const join = vi.spyOn(v, 'join').mockResolvedValue(true);
+
+    (v as unknown as { scheduleRejoin(): void }).scheduleRejoin();
+    v.leave();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(join).not.toHaveBeenCalled();
   });
 });
