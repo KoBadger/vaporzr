@@ -234,6 +234,15 @@ export class VoiceManager implements AudioTransport {
    *  rebuild the link without the caller having to supply them again. */
   private lastGuildId: string | null = null;
   private lastAdapterCreator: DiscordGatewayAdapterCreator | null = null;
+  /** Channel of the last join. Kept through an unexpected drop so the bot can
+   *  rejoin on its own; cleared by an explicit leave. */
+  private lastChannelId: string | null = null;
+  /** The channel object from the original join, so a rejoin can re-negotiate the
+   *  same bitrate (without it the encoder falls back to 96k, not the channel's). */
+  private lastChannelTarget: VoiceChannelTarget | undefined;
+  /** Pending auto-rejoin after a dropped link. */
+  private rejoinTimer: NodeJS.Timeout | null = null;
+  private rejoinAttempts = 0;
   private paused = false;
   private idleTimer: NodeJS.Timeout | null = null;
   private watchdog: NodeJS.Timeout | null = null;
@@ -557,7 +566,16 @@ export class VoiceManager implements AudioTransport {
     adapterCreator: DiscordGatewayAdapterCreator,
     channel?: VoiceChannelTarget,
   ): Promise<boolean> {
+    // A scheduled rejoin sets rejoinAttempts; capture it before leave() clears
+    // the timer state so the success path can tell playback to resume and a
+    // failed attempt keeps backing off instead of retrying every 2s.
+    const recovering = this.voiceLinkDown || this.rejoinAttempts > 0;
+    const attemptCount = this.rejoinAttempts;
+    this.clearRejoin();
     this.leave();
+    this.rejoinAttempts = attemptCount;
+    this.lastChannelId = channelId;
+    this.lastChannelTarget = channel;
     this.daveEncryption = config.voiceDaveEnabled;
     this.daveConfirmedOff = false;
     // A transition pending on the OLD connection says nothing about the new one.
@@ -665,6 +683,14 @@ export class VoiceManager implements AudioTransport {
     this.startWatchdog();
     await this.waitForAudioReady();
     this.armReconnectSupervisor(guildId, channelId, adapterCreator);
+    if (recovering) {
+      // The link died mid-track and this is the automatic rejoin. Tell playback
+      // to re-arm the source so the queue picks up where it left off instead of
+      // waiting for someone to press play (the 15-minute silence).
+      this.voiceLinkDown = false;
+      console.log('[voice] link recovered — resuming the current track');
+      this.onVoiceReconnect?.();
+    }
     return true;
   }
 
@@ -724,14 +750,16 @@ export class VoiceManager implements AudioTransport {
   async forceReconnect(): Promise<boolean> {
     const guildId = this.lastGuildId;
     const adapter = this.lastAdapterCreator;
-    const channelId = this.channelId;
+    // After an unexpected drop `channelId` is cleared but `lastChannelId` is
+    // kept; Audio Fix must work from either.
+    const channelId = this.channelId ?? this.lastChannelId;
     if (!guildId || !adapter || !channelId) {
       console.warn('[voice] audio fix requested, but there is no channel to rejoin');
       return false;
     }
     console.log(`[voice] audio fix requested — rebuilding the voice link in ${channelId}`);
     // join() tears the old link down itself and re-negotiates from scratch.
-    const ok = await this.join(guildId, channelId, adapter);
+    const ok = await this.join(guildId, channelId, adapter, this.lastChannelTarget);
     // Buffered audio died with the old link; re-issue so the room is not left
     // silent. The re-issue path is debounced, so a double-tap is harmless.
     this.onStallRecovery?.();
@@ -801,15 +829,20 @@ export class VoiceManager implements AudioTransport {
             entersState(connection, VoiceConnectionStatus.Connecting, 5_000),
           ]);
         } catch {
-          console.warn('[voice] voice connection dropped — cleaning up');
+          console.warn('[voice] voice connection dropped — reconnecting');
           connection.destroy();
           if (this.connection === connection) {
+            // Keep lastChannelId (only an explicit leave clears it): the bot
+            // must rejoin on its own. The old code stopped right here, which is
+            // why a dropped link left the room silent until someone pressed
+            // play minutes later.
             this.connection = null;
-            this.channelId = null;
+            this.voiceLinkDown = true;
             this.stopStream();
             this.player?.stop();
             this.clearIdleTimer();
             this.stopReconnectSupervisor();
+            this.scheduleRejoin();
           }
         }
       })();
@@ -835,7 +868,12 @@ export class VoiceManager implements AudioTransport {
     this.reconnectTimer = setInterval(() => {
       const c = this.connection;
       if (!c || c.state.status === VoiceConnectionStatus.Destroyed) {
+        // The link was torn down (a drop the library could not ride out). Do not
+        // just stop watching: rejoin the channel and let the success path tell
+        // playback to resume. An explicit leave clears lastChannelId, so this is
+        // a no-op then.
         this.stopReconnectSupervisor();
+        this.scheduleRejoin();
         return;
       }
       const st = c.state.status;
@@ -881,6 +919,54 @@ export class VoiceManager implements AudioTransport {
 
   private stopReconnectSupervisor(): void {
     this.clearReconnectChecks();
+  }
+
+  /**
+   * Rejoin the last channel after the link was torn down. Backs off 2s → 60s
+   * and keeps trying for as long as the queue has a channel, so a transient
+   * voice-server failure cannot leave the room silent until someone presses
+   * play. An explicit `leave()` cancels this and clears the channel.
+   */
+  private scheduleRejoin(): void {
+    if (this.rejoinTimer) return;
+    // If a live connection is still trying (Signalling/Connecting), that is the
+    // supervisor's job — creating a second voice session would fight it.
+    if (this.connection && this.connection.state.status !== VoiceConnectionStatus.Destroyed) return;
+    const guildId = this.lastGuildId;
+    const adapter = this.lastAdapterCreator;
+    const channelId = this.lastChannelId;
+    if (!guildId || !adapter || !channelId) return;
+    this.voiceLinkDown = true;
+    const attempt = this.rejoinAttempts++;
+    const delay = Math.min(60_000, 2_000 * 2 ** Math.min(attempt, 5));
+    console.warn(
+      `[voice] link down — rejoining channel ${channelId} in ${Math.round(delay / 1000)}s (attempt ${attempt + 1})`,
+    );
+    this.rejoinTimer = setTimeout(() => {
+      this.rejoinTimer = null;
+      if (this.isConnectionReady()) {
+        this.rejoinAttempts = 0;
+        return;
+      }
+      if (this.connection && this.connection.state.status !== VoiceConnectionStatus.Destroyed) return;
+      void this.join(guildId, channelId, adapter, this.lastChannelTarget)
+        .then(() => {
+          this.rejoinAttempts = 0;
+        })
+        .catch((err) => {
+          console.warn(`[voice] rejoin failed: ${err instanceof Error ? err.message : err}`);
+          this.scheduleRejoin();
+        });
+    }, delay);
+    this.rejoinTimer.unref?.();
+  }
+
+  private clearRejoin(): void {
+    if (this.rejoinTimer) {
+      clearTimeout(this.rejoinTimer);
+      this.rejoinTimer = null;
+    }
+    this.rejoinAttempts = 0;
   }
 
   private clearReconnectChecks(): void {
@@ -984,6 +1070,8 @@ export class VoiceManager implements AudioTransport {
     this.clearIdleTimer();
     this.clearWatchdog();
     this.stopReconnectSupervisor();
+    // An explicit leave must stop any pending automatic rejoin.
+    this.clearRejoin();
     this.voiceLinkDown = false;
     // Speaker 'end' events are delivered by the connection; once it is gone a
     // missed one would leave the next join ducked forever.
@@ -1003,6 +1091,8 @@ export class VoiceManager implements AudioTransport {
       this.connection = null;
     }
     this.channelId = null;
+    this.lastChannelId = null;
+    this.lastChannelTarget = undefined;
     const caller = new Error().stack?.split('\n').slice(2, 4).join(' | ').trim() ?? 'unknown';
     console.log(`[voice] left voice channel (via: ${caller})`);
   }

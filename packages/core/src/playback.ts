@@ -139,6 +139,9 @@ export class PlaybackController {
   private playFailures = 0;
   /** Tracks skipped in a row because they could not start (backend down). */
   private consecutiveSkips = 0;
+  /** A start failed because the voice link was not Ready. The automatic rejoin
+   *  must resume the track even though the failure path paused the queue. */
+  private resumeOnReconnect = false;
   /** Pending retry of a track that failed to start. */
   private startRetryTimer: NodeJS.Timeout | null = null;
   /** True while advancing because a stream ended on its own (keeps the xfade seek). */
@@ -277,25 +280,28 @@ export class PlaybackController {
   }
 
   /**
-   * Called by VoiceManager once the voice link recovers. If a server-side
-   * stream died while the link was down, re-play the current track from the
-   * last known position. Bounded: only acts when no stream is actively flowing
-   * and the track isn't about to finish anyway.
+   * Called by VoiceManager once the voice link recovers (including the
+   * automatic rejoin after a dropped link). Re-arm the source so the queue
+   * picks up where it left off instead of waiting for a play press: the
+   * Spotify feed is restarted, a server stream is re-issued and seeked, all
+   * through reattachAfterRejoin().
    */
   private async resumeAfterReconnect(): Promise<void> {
     const state = this.queue.getState();
-    if (!state.playing) return;
+    const pending = this.resumeOnReconnect;
+    if (!state.playing && !pending) return;
     const track = state.track;
     if (!track) return;
-    if (!this.usingServerStream()) return;
-    if (!this.voice.isStalled()) return;
     const pos = state.positionMs ?? 0;
     if (track.durationMs && pos >= track.durationMs - 1500) return;
+    this.resumeOnReconnect = false;
     console.log(`[playback] voice link recovered — resuming "${track.name}" from ${Math.round(pos / 1000)}s`);
+    if (!state.playing) this.queue.setState({ playing: true });
     this.sendVisualizer({ type: 'cmd', command: 'stop' });
     try {
-      await this.play();
-      if (pos > 0) this.seek(pos);
+      // Rebuilds the feed for whichever source is current (Spotify PCM or the
+      // ffmpeg stream) and seeks back to the audible position.
+      await this.reattachAfterRejoin();
     } catch (err) {
       console.warn(`[playback] resume after reconnect failed: ${err instanceof Error ? err.message : err}`);
     }
@@ -1011,6 +1017,8 @@ export class PlaybackController {
   }
 
   async play(): Promise<void> {
+    // A deliberate start (user or recovery) supersedes any pending auto-resume.
+    this.resumeOnReconnect = false;
     const current = this.queue.getCurrentTrack();
     if (!current) return;
     // Duplicate-start guard: an end-timer racing a stream-end (or a resume) can
@@ -1246,6 +1254,9 @@ export class PlaybackController {
         this.playFailures = 0;
         this.consecutiveSkips = 0;
         this.clearStartRetry();
+        // Remember that this pause was the link, not the user: the automatic
+        // rejoin resumes the same track instead of waiting for a play press.
+        this.resumeOnReconnect = true;
         console.warn(`[playback] voice link not Ready — pausing instead of skipping (${msg})`);
         this.clearEndTimer();
         this.clearPreloadTimer();
@@ -2282,6 +2293,7 @@ export class PlaybackController {
   private stallRestartCount = 0;
 
   playAt(index: number): boolean {
+    this.resumeOnReconnect = false;
     this.clearCrossfadeTimer();
     this.pendingXfadeSeekMs = 0;
     const tracks = this.queue.getSnapshot().tracks;
@@ -2295,6 +2307,7 @@ export class PlaybackController {
   }
 
   next(keepXfade = false): void {
+    this.resumeOnReconnect = false;
     this.flushLocalFeatures();
     this.playGeneration++;
     this.clearPreloadTimer();
@@ -2370,6 +2383,7 @@ export class PlaybackController {
   }
 
   previous(): void {
+    this.resumeOnReconnect = false;
     this.flushLocalFeatures();
     this.playGeneration++;
     this.clearPreloadTimer();
@@ -2383,6 +2397,8 @@ export class PlaybackController {
   }
 
   pause(): void {
+    // A user pause must never be undone by a later voice reconnect.
+    this.resumeOnReconnect = false;
     this.clearEndTimer();
     this.clearPreloadTimer();
     this.clearCrossfadeTimer();
@@ -2593,6 +2609,7 @@ export class PlaybackController {
 
   /** Stop everything (queue cleared). */
   stopAll(): void {
+    this.resumeOnReconnect = false;
     this.flushLocalFeatures();
     this.playGeneration++;
     this.clearEndTimer();
