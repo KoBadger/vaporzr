@@ -2657,6 +2657,20 @@
         </div>
       </div>
 
+      <div class="card collapsible" id="cookie-card" data-tab="more">
+        <div class="section-label">🍪 YOUTUBE COOKIES</div>
+        <div class="sub" id="cookie-status">Checking cookie status…</div>
+        <div class="mrow" style="margin-top: 8px; gap: 8px; flex-wrap: wrap">
+          <input id="cookie-file" type="file" accept=".txt,text/plain" style="max-width: 100%" />
+          <button id="cookie-upload" class="primary" data-tip="Save this cookies.txt to the bot">Upload cookies</button>
+        </div>
+        <div class="sub" style="font-size: 11px; opacity: 0.7; margin-top: 8px; line-height: 1.5">
+          In a browser signed in to youtube.com, export a Netscape <code>cookies.txt</code>
+          (“Get cookies.txt LOCALLY”), then choose it here — or drop the file on this card. No Discord or SSH needed. A
+          valid jar contains SID / HSID / SAPISID.
+        </div>
+      </div>
+
       <!-- Footer -->
       <div class="card footer-card">
         <div class="shortcuts">
@@ -2795,6 +2809,10 @@
           'mini-play',
           'mini-next',
           'btn-push',
+          'cookie-card',
+          'cookie-file',
+          'cookie-upload',
+          'cookie-status',
           'btn-key',
           'btn-share',
           'key-modal',
@@ -5894,6 +5912,94 @@
           document.getElementById('deck-strip-text').textContent = loaded.join('  |  ') + '  |  ' + xf + '%' + lock;
           last = Date.now();
         };
+
+        /* ---------- YouTube cookies (owner: upload a fresh jar) ----------
+           This is the no-Discord, no-SSH path: the panel posts the chosen
+           Netscape file to /api/youtube/cookies, the bot validates it (a
+           logged-out jar is rejected with the reason) and writes it to the
+           live path. The status line reads /health afterwards. */
+        (function () {
+          var fileEl = el['cookie-file'];
+          var uploadEl = el['cookie-upload'];
+          var statusEl = el['cookie-status'];
+          var cardEl = el['cookie-card'];
+          if (!fileEl || !uploadEl || !statusEl) return;
+
+          function paintCookieStatus() {
+            fetch('/health', { cache: 'no-store' })
+              .then(function (r) {
+                return r.ok ? r.json() : null;
+              })
+              .then(function (d) {
+                if (!d) return;
+                var age = d.cookieAgeDays;
+                var yt = d.youtube || '?';
+                var txt = 'YouTube: ' + yt + (age == null ? ' · cookies missing' : ' · cookies ' + age + 'd old');
+                if (d.poToken) txt += ' · PO token ' + d.poToken;
+                statusEl.textContent = txt;
+                statusEl.style.color = yt === 'ok' && (age == null || age <= 21) ? '' : '#f87171';
+              })
+              .catch(function () {});
+          }
+
+          function uploadCookieFile(file) {
+            if (!file) {
+              toast('error', 'Choose a cookies.txt first.');
+              return;
+            }
+            if (file.size > 512 * 1024) {
+              toast('error', 'That file is too large (max 512 KB).');
+              return;
+            }
+            file
+              .text()
+              .then(function (text) {
+                return fetch('/api/youtube/cookies', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                  body: text,
+                });
+              })
+              .then(function (r) {
+                return r
+                  .json()
+                  .catch(function () {
+                    return {};
+                  })
+                  .then(function (j) {
+                    return { ok: r.ok, j: j };
+                  });
+              })
+              .then(function (res) {
+                if (res.ok && res.j && res.j.ok) {
+                  toast('success', 'YouTube cookies saved (' + res.j.lines + ' lines).');
+                  paintCookieStatus();
+                } else {
+                  toast('error', (res.j && res.j.error) || 'Upload failed.');
+                }
+              })
+              .catch(function (e) {
+                toast('error', 'Upload failed: ' + (e && e.message ? e.message : e));
+              });
+          }
+
+          uploadEl.addEventListener('click', function () {
+            uploadCookieFile(fileEl.files && fileEl.files[0]);
+          });
+          if (cardEl) {
+            cardEl.addEventListener('dragover', function (e) {
+              e.preventDefault();
+            });
+            cardEl.addEventListener('drop', function (e) {
+              e.preventDefault();
+              uploadCookieFile(e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]);
+            });
+          }
+          paintCookieStatus();
+          document.addEventListener('visibilitychange', function () {
+            if (document.visibilityState === 'visible') paintCookieStatus();
+          });
+        })();
       })();
     </script>
     <script>

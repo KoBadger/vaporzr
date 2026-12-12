@@ -231,7 +231,14 @@ async function serveArtwork(url: URL, res: http.ServerResponse): Promise<void> {
   }
 }
 import { playlistStore } from '@vaporzr/core/playlists';
-import { cookieAgeDays, probeYtDlpVersion, probeYoutube, ytDlpVersion, youtubeHealth } from '@vaporzr/core/youtube';
+import {
+  cookieAgeDays,
+  probeYtDlpVersion,
+  probeYoutube,
+  saveYoutubeCookies,
+  ytDlpVersion,
+  youtubeHealth,
+} from '@vaporzr/core/youtube';
 import { addPushSubscription, pushPublicKey, pushSubscriptionCount, removePushSubscription } from './push.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -980,7 +987,7 @@ async function readRawBody(req: http.IncomingMessage, limit = 256 * 1024): Promi
   });
 }
 
-async function readJsonBody(req: http.IncomingMessage, limit = 64 * 1024): Promise<unknown> {
+async function readTextBody(req: http.IncomingMessage, limit = 64 * 1024): Promise<string | null> {
   return new Promise((resolve) => {
     const chunks: Buffer[] = [];
     let bytes = 0;
@@ -1004,14 +1011,20 @@ async function readJsonBody(req: http.IncomingMessage, limit = 64 * 1024): Promi
     });
     req.on('end', () => {
       if (aborted) return;
-      try {
-        resolve(bytes ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {});
-      } catch {
-        resolve(null);
-      }
+      resolve(Buffer.concat(chunks).toString('utf8'));
     });
     req.on('error', () => resolve(null));
   });
+}
+
+async function readJsonBody(req: http.IncomingMessage, limit = 64 * 1024): Promise<unknown> {
+  const text = await readTextBody(req, limit);
+  if (text == null) return null;
+  try {
+    return text ? JSON.parse(text) : {};
+  } catch {
+    return null;
+  }
 }
 
 /** Binary request body with a hard cap, for small audio uploads. */
@@ -3470,6 +3483,42 @@ a.ghost{background:rgba(148,163,184,.1);border:1px solid rgba(140,160,255,.22);c
             : { ok: bot?.denyJamRequest(id) ?? false };
         res.writeHead(result?.ok ? 200 : 400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
         res.end(JSON.stringify(result ?? { error: 'bot offline' }));
+        break;
+      }
+
+      case '/api/youtube/cookies': {
+        if (req.method !== 'POST') {
+          res.writeHead(405);
+          res.end();
+          return;
+        }
+        if (!hasShareAccess(req, url, 'control')) {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'unauthorized' }));
+          return;
+        }
+        const raw = await readTextBody(req, 512 * 1024);
+        if (raw == null) {
+          res.writeHead(413, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'cookies.txt is too large (max 512 KB)' }));
+          return;
+        }
+        // The panel posts the file verbatim as text/plain; accept JSON too so a
+        // script can send { cookies: "..." } without a separate route.
+        let text = raw;
+        if (String(req.headers['content-type'] ?? '').includes('application/json')) {
+          try {
+            const body = JSON.parse(raw) as { cookies?: string; text?: string };
+            text = String(body?.cookies ?? body?.text ?? '');
+          } catch {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'invalid JSON body' }));
+            return;
+          }
+        }
+        const result = await saveYoutubeCookies(text);
+        res.writeHead(result.ok ? 200 : 400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify(result));
         break;
       }
 
