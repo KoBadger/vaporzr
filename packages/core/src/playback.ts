@@ -144,6 +144,9 @@ export class PlaybackController {
   private resumeOnReconnect = false;
   /** Pending retry of a track that failed to start. */
   private startRetryTimer: NodeJS.Timeout | null = null;
+  /** A start that neither played nor errored (a superseded/blocked play) must
+   *  not leave the room silent forever; re-issue it once after this long. */
+  private startWatchdog: NodeJS.Timeout | null = null;
   /** True while advancing because a stream ended on its own (keeps the xfade seek). */
   private fromNaturalEnd = false;
   private spotifyProgress: NodeJS.Timeout | null = null;
@@ -1021,6 +1024,9 @@ export class PlaybackController {
     this.resumeOnReconnect = false;
     const current = this.queue.getCurrentTrack();
     if (!current) return;
+    // Watch this start even if the duplicate guard below ignores it: a start
+    // that is silently dropped leaves the queue paused with nobody to retry.
+    this.armStartWatchdog(current.uri);
     // Duplicate-start guard: an end-timer racing a stream-end (or a resume) can
     // call play() twice for the same track within a few milliseconds. Two
     // concurrent starts tear down each other's Spotify PCM feed, leaving ~30s of
@@ -1336,6 +1342,35 @@ export class PlaybackController {
     if (this.startRetryTimer) {
       clearTimeout(this.startRetryTimer);
       this.startRetryTimer = null;
+    }
+  }
+
+  /**
+   * Watch a track start. If the queue says this track is current but neither
+   * `playing` nor an error arrived after 25s, the start was superseded or
+   * blocked somewhere and nothing else will retry it. Re-issue it (with the
+   * duplicate-start marker cleared) so the queue keeps moving. A real pause
+   * clears the watchdog, so this can never undo a deliberate stop.
+   */
+  private armStartWatchdog(uri: string): void {
+    this.clearStartWatchdog();
+    this.startWatchdog = setTimeout(() => {
+      this.startWatchdog = null;
+      const st = this.queue.getState();
+      if (st.playing || !st.track || st.track.uri !== uri) return;
+      // A retry that started a moment ago owns the track; let it finish.
+      if (Date.now() - this.lastPlayStartedAt < 10_000) return;
+      console.warn(`[playback] "${st.track.name}" did not start after 25s — retrying`);
+      this.lastPlayUri = null;
+      this.safePlay();
+    }, 25_000);
+    this.startWatchdog.unref?.();
+  }
+
+  private clearStartWatchdog(): void {
+    if (this.startWatchdog) {
+      clearTimeout(this.startWatchdog);
+      this.startWatchdog = null;
     }
   }
 
@@ -2397,8 +2432,9 @@ export class PlaybackController {
   }
 
   pause(): void {
-    // A user pause must never be undone by a later voice reconnect.
+    // A user pause must never be undone by a later voice reconnect or watchdog.
     this.resumeOnReconnect = false;
+    this.clearStartWatchdog();
     this.clearEndTimer();
     this.clearPreloadTimer();
     this.clearCrossfadeTimer();
@@ -2610,6 +2646,7 @@ export class PlaybackController {
   /** Stop everything (queue cleared). */
   stopAll(): void {
     this.resumeOnReconnect = false;
+    this.clearStartWatchdog();
     this.flushLocalFeatures();
     this.playGeneration++;
     this.clearEndTimer();

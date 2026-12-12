@@ -538,6 +538,10 @@ export class Bridge {
       };
       const onStateChanged = (state: PlaybackState): void => {
         const enriched = this.withVideo(state);
+        // Keep the bridge's copy current: setTrackVideo() broadcasts lastState
+        // when the video lookup lands, and a snapshot from connect time would
+        // paint an old position over the live one.
+        if (gid === this.sessions.guildId) this.lastState = state;
         this.broadcastPanels({ type: 'state:update', state: enriched, guildId: gid }, gid);
         this.pushLyrics(gid, state);
         if (gid === this.sessions.guildId) this.broadcastVisualizers({ type: 'state:update', state: enriched });

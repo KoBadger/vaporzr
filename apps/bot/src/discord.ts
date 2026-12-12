@@ -1082,6 +1082,11 @@ export class DiscordBot {
   private videoCardPosted = new Map<string, string>();
   /** `${guildId}:${uri}` currently being looked up — stops a duplicate post. */
   private videoCardInFlight = new Set<string>();
+  /** guildId -> track uri already resolved (match or not). Without this, a guild
+   *  where the card could not be posted re-ran the whole lookup on every state
+   *  tick (every 2s), and each `setTrackVideo` re-broadcast a stale playback
+   *  state to every panel/visualizer — the progress bar jumping backwards. */
+  private videoChecked = new Map<string, string>();
   /** guildId -> the card currently in the channel, so the next one can replace it. */
   private videoCardMessage = new Map<string, { channelId: string; messageId: string }>();
   /** guildId -> AMOK 9000 live voice-channel ear enabled (`v@h listen on`). */
@@ -14056,13 +14061,28 @@ export class DiscordBot {
    * never fills up with them. The lookup is independent of the card toggle:
    * silencing the Discord post should not blank the visualizer.
    */
+  /** Remember that this guild's current track has been resolved, so the
+   *  per-state-tick caller cannot repeat it. */
+  private markVideoChecked(gid: string, uri: string): void {
+    this.videoChecked.set(gid, uri);
+    if (this.videoChecked.size > 400) {
+      const oldest = this.videoChecked.keys().next().value;
+      if (oldest !== undefined) this.videoChecked.delete(oldest);
+    }
+  }
+
   private async maybeAttachVideo(s: Session, track: TrackInfo): Promise<void> {
     const gid = s.guildId;
     if (!gid) return;
     // The lookup takes seconds; two triggers for the same track used to both
     // get past the "already posted" check and post twice.
     const dedupe = `${gid}:${track.uri}`;
-    if (this.videoCardPosted.get(gid) === track.uri || this.videoCardInFlight.has(dedupe)) return;
+    if (
+      this.videoCardPosted.get(gid) === track.uri ||
+      this.videoCardInFlight.has(dedupe) ||
+      this.videoChecked.get(gid) === track.uri
+    )
+      return;
     this.videoCardInFlight.add(dedupe);
     try {
       const artists = (track.artists ?? []).filter(Boolean);
@@ -14076,9 +14096,16 @@ export class DiscordBot {
           if (oldest !== undefined) this.videoCardIds.delete(oldest);
         }
       }
-      if (!match) return;
+      if (!match) {
+        this.markVideoChecked(gid, track.uri);
+        return;
+      }
       // A late lookup must not paint the previous track's video over the new one.
       if (s.queue.getCurrentTrack()?.uri !== track.uri) return;
+      // Mark before touching Discord: a guild where the card cannot be posted
+      // used to repeat this whole path on every state tick, and each
+      // setTrackVideo re-broadcast a frozen state (progress jumping backwards).
+      this.markVideoChecked(gid, track.uri);
       this.bridge.setTrackVideo(track.uri, match.id, match.official);
       // Chat gets the real thing only. A lyric upload or a background loop is
       // still fine on the visualizer, but it is not worth a post.
