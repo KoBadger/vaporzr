@@ -12,11 +12,13 @@ describe('restart resume hook (restored mid-playback queues)', () => {
   let tmpDir: string;
   const originalDataDir = config.dataDir;
   const originalKeepPaused = config.keepPausedQueue;
+  const originalAutoResumePaused = config.autoResumePausedQueue;
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vaporzr-restart-test-'));
     config.dataDir = tmpDir;
     config.keepPausedQueue = false;
+    config.autoResumePausedQueue = false;
     // Stream prefetch resolves URLs in the background — keep it out of tests.
     vi.spyOn(PlaybackController.prototype, 'prefetchStream').mockImplementation(() => {});
   });
@@ -24,6 +26,7 @@ describe('restart resume hook (restored mid-playback queues)', () => {
   afterEach(() => {
     config.dataDir = originalDataDir;
     config.keepPausedQueue = originalKeepPaused;
+    config.autoResumePausedQueue = originalAutoResumePaused;
     fs.rmSync(tmpDir, { recursive: true, force: true });
     vi.restoreAllMocks();
   });
@@ -79,5 +82,31 @@ describe('restart resume hook (restored mid-playback queues)', () => {
     const s = sessions.get('333');
     expect(fired).toBe(0);
     expect(s.queue.getSnapshot().tracks).toHaveLength(0);
+  });
+
+  it('does not fire for a kept paused queue while AUTO_RESUME_PAUSED_QUEUE is off', () => {
+    config.keepPausedQueue = true;
+    writeQueueFile('777', false, '888');
+    const sessions = new SessionManager();
+    let fired = 0;
+    sessions.onRestoredPlaying(() => fired++);
+    const s = sessions.get('777');
+    expect(fired).toBe(0);
+    expect(s.queue.getSnapshot().tracks).toHaveLength(2);
+  });
+
+  it('fires for a kept paused queue when AUTO_RESUME_PAUSED_QUEUE is on', () => {
+    config.keepPausedQueue = true;
+    config.autoResumePausedQueue = true;
+    writeQueueFile('999', false, '1010');
+    const sessions = new SessionManager();
+    const seen: Array<{ guildId: string; info: RestoredPlayingInfo }> = [];
+    sessions.onRestoredPlaying((s, info) => seen.push({ guildId: s.guildId, info }));
+    const s = sessions.get('999');
+    expect(seen).toHaveLength(1);
+    expect(seen[0].guildId).toBe('999');
+    expect(seen[0].info.voiceChannelId).toBe('1010');
+    expect(seen[0].info.fileMtimeMs).toBeGreaterThan(0);
+    expect(s.queue.getSnapshot().currentIndex).toBe(1);
   });
 });

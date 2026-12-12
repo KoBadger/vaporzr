@@ -202,8 +202,10 @@ export class SessionManager {
         );
         return;
       }
+      const resumePaused = !wasPlaying && config.autoResumePausedQueue;
       console.log(
-        `[vaporzr] restored ${restored} queued track(s) for guild ${guildId} (${wasPlaying ? 'was playing' : 'paused, kept'})`,
+        `[vaporzr] restored ${restored} queued track(s) for guild ${guildId} (` +
+          `${wasPlaying ? 'was playing' : resumePaused ? 'paused, resume requested' : 'paused, kept'})`,
       );
       // Warm the current + next stream URLs in the background so the first
       // play after a restart starts instantly instead of resolving cold.
@@ -220,9 +222,10 @@ export class SessionManager {
       }
       // A queue that was mid-playback gets a chance to resume seamlessly (the
       // bot rejoins the channel it was streaming into and picks the current
-      // track back up). Fire-and-forget: the consumer decides whether the
+      // track back up). With AUTO_RESUME_PAUSED_QUEUE, kept paused queues take
+      // the same path. Fire-and-forget: the consumer decides whether the
       // interruption is recent enough and the channel is still worth joining.
-      if (wasPlaying) {
+      if (wasPlaying || resumePaused) {
         let fileMtimeMs = 0;
         try {
           fileMtimeMs = fs.statSync(file).mtimeMs;
@@ -244,7 +247,11 @@ export class SessionManager {
     this.primaryHooks.push(cb);
   }
 
-  /** Fires when a queue is restored while it was mid-playback (restart resume). */
+  /**
+   * Fires when a queue is restored with a resume request: either it was
+   * mid-playback, or it was a kept paused queue and AUTO_RESUME_PAUSED_QUEUE is
+   * on (restart resume).
+   */
   onRestoredPlaying(cb: (s: Session, info: RestoredPlayingInfo) => void): void {
     this.restoredPlayingHooks.push(cb);
   }
