@@ -1340,7 +1340,7 @@ export class DiscordBot {
     // The panel's play/resume need a voice channel and cannot supply one (no
     // interaction to read a member from), so the bridge asks the bot to join
     // wherever the listeners are.
-    bridge.onEnsureJoined = () => this.joinWhereListenersAre();
+    bridge.onEnsureJoined = (guildId) => this.joinWhereListenersAre(guildId);
     // Live decks: the bridge carries the sockets, the bot owns the mixers.
     bridge.onDeckAction = (guildId, msg) => {
       void this.handleDeckMessage(guildId, msg).catch((err) => {
@@ -7804,7 +7804,7 @@ export class DiscordBot {
         if (!best || size > best.size) best = { guildId: preferGuildId, channelId, size };
       }
     }
-    if (!best) {
+    if (!best && !preferGuildId) {
       for (const guild of this.client.guilds.cache.values()) {
         for (const [channelId, size] of listeners(guild.id)) {
           if (!best || size > best.size) best = { guildId: guild.id, channelId, size };

@@ -520,17 +520,57 @@ export class VoiceManager implements AudioTransport {
   }
 
   /**
+   * True while a mix stream is attached and writable, whoever feeds it. This is
+   * the "can anything still reach listeners" question, independent of ffmpeg.
+   */
+  hasLiveStream(): boolean {
+    return this.stream !== null && !this.stream.destroyed && !this.stream.writableEnded && this.stream.writable;
+  }
+
+  /**
    * True while a live raw PCM feed stream is active (Spotify via librespot).
    * Server-side ffmpeg streams have this.ffmpeg set, so they return false.
    */
   isRawFeedActive(): boolean {
-    return (
-      this.ffmpeg === null &&
-      this.stream !== null &&
-      !this.stream.destroyed &&
-      !this.stream.writableEnded &&
-      this.stream.writable
-    );
+    return this.ffmpeg === null && this.hasLiveStream();
+  }
+
+  isPaused(): boolean {
+    return this.paused;
+  }
+
+  /**
+   * Age of the last PCM chunk that reached the mix stream, or null when there is
+   * nothing to measure (no stream, or paused). `expectingPcm` being false while
+   * the queue reports "playing" is exactly why the stall watchdog used to stay
+   * quiet through a silent track — this is the clock the feed supervisor reads
+   * instead of trusting that flag.
+   */
+  msSinceLastChunk(): number | null {
+    if (this.paused) return null;
+    if (!this.hasLiveStream()) return null;
+    if (this.lastChunkAt <= 0) return Number.POSITIVE_INFINITY;
+    return Date.now() - this.lastChunkAt;
+  }
+
+  /** Feed liveness for /health: is audio actually moving into the stream? */
+  feedDiagnostics(): {
+    expectingPcm: boolean;
+    stream: boolean;
+    paused: boolean;
+    player: string | null;
+    msSinceChunk: number | null;
+    everGotPcm: boolean;
+  } {
+    const age = this.msSinceLastChunk();
+    return {
+      expectingPcm: this.expectingPcm,
+      stream: this.hasLiveStream(),
+      paused: this.paused,
+      player: this.player?.state.status ?? null,
+      msSinceChunk: age === null || !Number.isFinite(age) ? age : Math.round(age),
+      everGotPcm: this.everGotPcm,
+    };
   }
 
   private clearIdleTimer(): void {
