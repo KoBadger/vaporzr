@@ -1358,6 +1358,10 @@ export class PlaybackController {
       this.startWatchdog = null;
       const st = this.queue.getState();
       if (st.playing || !st.track || st.track.uri !== uri) return;
+      // A queue that has genuinely finished must stay stopped. Without this,
+      // the watchdog replayed the last track forever (position kept restarting
+      // at 0) because the cursor deliberately stays on the final track.
+      if (this.queue.isPlayedThrough()) return;
       // A retry that started a moment ago owns the track; let it finish.
       if (Date.now() - this.lastPlayStartedAt < 10_000) return;
       console.warn(`[playback] "${st.track.name}" did not start after 25s — retrying`);
@@ -2363,7 +2367,8 @@ export class PlaybackController {
       // into the next track added later — it would start that song mid-way in.
       this.pendingXfadeSeekMs = 0;
       const snap = this.queue.getSnapshot();
-      console.log(`[playback] advance failed — queue ended (index ${snap.currentIndex} of ${snap.tracks.length})`);
+      console.log(`[playback] advance failed - queue ended (index ${snap.currentIndex} of ${snap.tracks.length})`);
+      this.clearStartWatchdog();
       this.clearEndTimer();
       this.currentUri = null;
       this.spotifyFallback = false;

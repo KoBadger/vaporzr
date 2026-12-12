@@ -1759,6 +1759,36 @@ export async function saveYoutubeCookies(
   if (lines < 3) {
     return { ok: false, error: `Only ${lines} cookie line(s) found — export a fresh youtube.com jar.` };
   }
+  // A jar exported while signed out still looks valid (PREF, VISITOR_INFO1_LIVE,
+  // YSC, …) and is accepted by yt-dlp, but it cannot get past YouTube's bot
+  // check — the upload appears to work and links keep failing. Require at least
+  // one real session cookie so the operator gets the actual problem.
+  const AUTH_COOKIES = new Set([
+    'SID',
+    'HSID',
+    'SSID',
+    'APISID',
+    'SAPISID',
+    'LOGIN_INFO',
+    '__Secure-1PSID',
+    '__Secure-3PSID',
+    '__Secure-1PAPISID',
+    '__Secure-3PAPISID',
+  ]);
+  const names = trimmed
+    .split('\n')
+    .filter((l) => l && !l.startsWith('#'))
+    .map((l) => (l.split('\t')[5] ?? '').trim());
+  if (!names.some((n) => AUTH_COOKIES.has(n))) {
+    return {
+      ok: false,
+      error:
+        'That cookies.txt is logged out — it only has anonymous cookies (PREF/VISITOR_INFO1_LIVE/YSC), ' +
+        'so YouTube will keep refusing the bot. Sign in to youtube.com in the browser (a normal account in good ' +
+        'standing), then export the cookies again and upload the new file. A signed-in jar contains SID, HSID, ' +
+        'SAPISID or __Secure-1PSID.',
+    };
+  }
   try {
     const target = liveCookiesPath();
     await fs.promises.mkdir(path.dirname(target), { recursive: true });

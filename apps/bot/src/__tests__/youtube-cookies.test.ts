@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { liveCookiesPath, syncConfiguredCookies } from '@vaporzr/core/youtube';
+import { liveCookiesPath, saveYoutubeCookies, syncConfiguredCookies } from '@vaporzr/core/youtube';
 import { config } from '@vaporzr/core/config';
 
 /** A complete-looking Netscape jar — the mounted export the operator drops in. */
@@ -97,5 +97,40 @@ describe('syncConfiguredCookies', () => {
     config.youtubeCookiesPath = same;
 
     expect(syncConfiguredCookies()).toBeNull();
+  });
+});
+
+describe('saveYoutubeCookies', () => {
+  let tmp: string;
+  const originalDir = config.dataDir;
+
+  beforeEach(() => {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vz-cookie-save-'));
+    config.dataDir = path.join(tmp, 'data');
+    fs.mkdirSync(config.dataDir, { recursive: true });
+  });
+
+  afterEach(() => {
+    config.dataDir = originalDir;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const line = (name: string, value = 'x'): string => `.youtube.com\tTRUE\t/\tTRUE\t1790000000\t${name}\t${value}`;
+
+  it('rejects a logged-out jar instead of pretending it worked', async () => {
+    // Exactly what a "Get cookies.txt LOCALLY" export looks like when the
+    // browser is not signed in: valid Netscape, but no session.
+    const jar = ['# Netscape HTTP Cookie File', line('PREF'), line('VISITOR_INFO1_LIVE'), line('YSC')].join('\n');
+    const res = await saveYoutubeCookies(jar);
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.error).toMatch(/logged out|signed in|SID|session/i);
+    expect(fs.existsSync(liveCookiesPath())).toBe(false);
+  });
+
+  it('stores a signed-in jar', async () => {
+    const jar = ['# Netscape HTTP Cookie File', line('SID', 's'), line('HSID', 'h'), line('SAPISID', 'a')].join('\n');
+    const res = await saveYoutubeCookies(jar);
+    expect(res.ok).toBe(true);
+    expect(fs.existsSync(liveCookiesPath())).toBe(true);
   });
 });
