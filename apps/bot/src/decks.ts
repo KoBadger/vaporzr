@@ -209,7 +209,12 @@ export class DeckController {
 
   /* ------------------------------------------------------------- loading -- */
 
-  async load(deck: DeckId, query: string): Promise<DeckActionResult> {
+  /**
+   * @param opts.engage Take the voice stream over on load (the normal case).
+   *   `restoreSaved` passes `false`: a restored deck must cue quietly instead of
+   *   pausing the queue and holding the stream hostage (see restoreSaved).
+   */
+  async load(deck: DeckId, query: string, opts: { engage?: boolean } = {}): Promise<DeckActionResult> {
     const q = query.trim();
     if (!q) return { ok: false, message: 'Give me something to load (a song name or a link).' };
     // A prefetched turn already resolved and downloaded this query.
@@ -231,7 +236,7 @@ export class DeckController {
     let durationMs = track.durationMs || 0;
     if (!durationMs) durationMs = (await probeDuration(file).catch(() => null)) ?? 0;
 
-    return this.cue(deck, file, track.name, (track.artists ?? []).join(', '), durationMs, track.uri, q);
+    return this.cue(deck, file, track.name, (track.artists ?? []).join(', '), durationMs, track.uri, q, opts.engage);
   }
 
   /**
@@ -279,6 +284,14 @@ export class DeckController {
    * Put back what was loaded before the last restart. Silent by design: decks
    * cue paused, so nothing starts playing on its own; a slot that has been
    * filled in the meantime (a karaoke turn, a manual load) is left alone.
+   *
+   * These loads deliberately do NOT engage the decks. Engaging pauses the
+   * queue, tears down the queued audio and arms the voice layer to expect deck
+   * PCM — but a restored deck is paused, so no PCM ever comes. The room stayed
+   * silent until someone pressed play in the panel, and stall recovery could
+   * not fix it because it is skipped while decks own the feed. The 2026-12-12
+   * logs show exactly that after every deploy: "[deck] restored 1 deck(s)" and
+   * then nothing but "expected audio but no chunks received".
    */
   async restoreSaved(): Promise<number> {
     let all: Record<string, { query?: string }> = {};
@@ -294,13 +307,13 @@ export class DeckController {
       const slot = this.state()[deck];
       if (slot?.source) continue;
       try {
-        const res = await this.load(deck, query);
+        const res = await this.load(deck, query, { engage: false });
         if (res.ok) restored++;
       } catch (err) {
         console.warn(`[deck] restore ${deck} failed: ${err instanceof Error ? err.message : err}`);
       }
     }
-    if (restored) console.log(`[deck] restored ${restored} deck(s) after restart`);
+    if (restored) console.log(`[deck] restored ${restored} deck(s) after restart (cued paused, queue untouched)`);
     return restored;
   }
 
@@ -440,7 +453,7 @@ export class DeckController {
     };
   }
 
-  /** Shared tail of load/loadLocal: engage the decks and hand the file to the mixer. */
+  /** Shared tail of load/loadLocal: (optionally) engage the decks and hand the file to the mixer. */
   private cue(
     deck: DeckId,
     file: string,
@@ -449,8 +462,9 @@ export class DeckController {
     durationMs: number,
     uri?: string,
     query?: string,
+    engage = true,
   ): DeckActionResult {
-    this.engage();
+    if (engage) this.engage();
     // Stems are only a thing once a track has been separated. When they are
     // already cached the lanes come up with the track; when they are not, the
     // deck plays normally and the page shows no lanes for it.
@@ -515,7 +529,14 @@ export class DeckController {
   /* ------------------------------------------------------------- controls -- */
 
   play(deck?: DeckId): DeckActionResult {
-    if (!this.engaged) return { ok: false, message: 'Load a deck first.' };
+    if (!this.engaged) {
+      // A deck can be cued without being engaged (see restoreSaved). Pressing
+      // play is the moment it earns the stream — refusing with "Load a deck
+      // first" would make a restored deck look empty.
+      const cued = DECK_IDS.some((id) => this.mixer.state()[id].source);
+      if (!cued) return { ok: false, message: 'Load a deck first.' };
+      this.engage();
+    }
     this.mixer.play(deck);
     return { ok: true, message: deck ? `Deck ${deck.toUpperCase()} rolling.` : 'Decks rolling.' };
   }

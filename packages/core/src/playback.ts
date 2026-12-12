@@ -2534,7 +2534,10 @@ export class PlaybackController {
       // into the next track added later — it would start that song mid-way in.
       this.pendingXfadeSeekMs = 0;
       const snap = this.queue.getSnapshot();
-      console.log(`[playback] advance failed - queue ended (index ${snap.currentIndex} of ${snap.tracks.length})`);
+      const endedName = snap.tracks[snap.currentIndex]?.name ?? 'unknown track';
+      console.log(
+        `[playback] queue ended at "${endedName}" (index ${snap.currentIndex} of ${snap.tracks.length}) — nothing left to play`,
+      );
       this.clearStartWatchdog();
       this.clearEndTimer();
       this.currentUri = null;
