@@ -1755,7 +1755,16 @@ export async function saveYoutubeCookies(
         'That does not look like a Netscape cookies.txt export — no youtube.com cookie lines found. Export with a "Get cookies.txt LOCALLY"-style extension.',
     };
   }
-  const lines = trimmed.split('\n').filter((l) => l && !l.startsWith('#')).length;
+  // Netscape marks HttpOnly cookies with a `#HttpOnly_` domain prefix. They are
+  // real cookie lines (SID/HSID/SSID usually are), not comments — stripping the
+  // prefix before the comment filter is what lets a genuine signed-in jar pass.
+  const cookieLines = trimmed
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .map((l) => (l.startsWith('#HttpOnly_') ? l.slice('#HttpOnly_'.length) : l))
+    .filter((l) => !l.startsWith('#'));
+  const lines = cookieLines.length;
   if (lines < 3) {
     return { ok: false, error: `Only ${lines} cookie line(s) found — export a fresh youtube.com jar.` };
   }
@@ -1775,10 +1784,7 @@ export async function saveYoutubeCookies(
     '__Secure-1PAPISID',
     '__Secure-3PAPISID',
   ]);
-  const names = trimmed
-    .split('\n')
-    .filter((l) => l && !l.startsWith('#'))
-    .map((l) => (l.split('\t')[5] ?? '').trim());
+  const names = cookieLines.map((l) => (l.split('\t')[5] ?? '').trim());
   if (!names.some((n) => AUTH_COOKIES.has(n))) {
     return {
       ok: false,

@@ -133,4 +133,17 @@ describe('saveYoutubeCookies', () => {
     expect(res.ok).toBe(true);
     expect(fs.existsSync(liveCookiesPath())).toBe(true);
   });
+
+  it('accepts the #HttpOnly_ form browsers actually export', async () => {
+    // SID/HSID/SSID are HttpOnly, so a real export writes them as
+    // `#HttpOnly_.youtube.com ...`; a naive comment filter would reject it.
+    const jar = [
+      '# Netscape HTTP Cookie File',
+      `#HttpOnly_${line('SID', 's')}`,
+      line('HSID', 'h'),
+      line('SAPISID', 'a'),
+    ].join('\n');
+    const res = await saveYoutubeCookies(jar);
+    expect(res.ok).toBe(true);
+  });
 });
