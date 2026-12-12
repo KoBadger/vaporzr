@@ -3334,6 +3334,25 @@ a.ghost{background:rgba(148,163,184,.1);border:1px solid rgba(140,160,255,.22);c
         break;
       }
 
+      // Control-only: the optional Telegram voice userbot plays exactly what
+      // Discord is playing. Signed media URLs must never be in /api/queue.
+      case '/api/stream': {
+        if (!hasShareAccess(req, url, 'control')) {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'unauthorized' }));
+          return;
+        }
+        const bot = bridgeRef();
+        if (!bot) {
+          res.writeHead(503, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'bot offline' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify(bot.currentStream()));
+        break;
+      }
+
       case '/api/jam/policy': {
         if (req.method === 'GET') {
           if (!hasRequestAccess(req, url)) {
