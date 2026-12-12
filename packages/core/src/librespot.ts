@@ -72,6 +72,12 @@ export interface SpotifyBackend {
   start(): Promise<void>;
   stop(): void;
   setPcmHandler(fn: ((data: Buffer) => boolean) | null): void;
+  /**
+   * True when a PCM consumer is attached. A feed can be alive (`getPcmBytes()`
+   * climbing) with no handler, in which case every chunk is silently discarded:
+   * the panel counts the track as playing and listeners hear nothing.
+   */
+  hasPcmHandler?(): boolean;
   resumeSocket(): void;
   pauseSocket(): void;
   getPcmBytes(): number;
@@ -190,6 +196,11 @@ export class LibrespotManager implements SpotifyBackend {
   setPcmHandler(handler: ((data: Buffer) => boolean) | null): void {
     this.pcmHandler = handler;
     if (handler) this.resumeSocket();
+  }
+
+  /** True when something is consuming the feed. See the interface note. */
+  hasPcmHandler(): boolean {
+    return this.pcmHandler !== null;
   }
 
   /** Called by the consumer once its write buffer has drained so the socket can resume. */

@@ -206,6 +206,29 @@ export class PlaybackController {
   /** True while a Spotify track is being played via YouTube (no Spotify device). */
   private spotifyFallback = false;
   private resampler: ChildProcess | null = null;
+  /** Resamplers whose stdio listeners are already attached (one write per chunk). */
+  private pcmBound = new WeakSet<ChildProcess>();
+  /** The PCM writer belonging to each bound resampler, so it can be re-installed. */
+  private pcmWriters = new WeakMap<ChildProcess, (data: Buffer) => boolean>();
+  /**
+   * Independent liveness supervisor for the Spotify PCM feed. The stall watchdog
+   * only looks while `expectingPcm` is armed; when that flag goes missing (a
+   * torn-down stream, a replaced resampler, a source switch mid-track) the queue
+   * keeps reporting "playing" with the position climbing from librespot's own
+   * byte counter while the room hears silence. This samples the transport
+   * directly instead of trusting a flag, and repairs in escalating steps.
+   */
+  private feedSupervisor: NodeJS.Timeout | null = null;
+  private feedTrackUri: string | null = null;
+  private feedDrySince = 0;
+  private feedRepairs = 0;
+  private lastFeedRepairAt = 0;
+  /** How long a feed may go without depositing a single chunk before it counts as dry. */
+  private static readonly FEED_DRY_MS = 12_000;
+  /** A dry reading must persist this long before the first repair (absorbs seeks/joins). */
+  private static readonly FEED_CONFIRM_MS = 8_000;
+  /** Minimum spacing between repairs, so an escalation cannot spin. */
+  private static readonly FEED_REPAIR_GAP_MS = 15_000;
   /** uri -> resolved video, so a preloaded next track starts instantly. */
   private streamCache = new Map<string, ResolvedVideo>();
   /** When each cached stream URL was resolved (the file's savedAt is this too). */
@@ -280,6 +303,10 @@ export class PlaybackController {
         if (this.onAudioBad) this.onAudioBad(detail, trackName);
       });
     }
+    // Independent feed liveness: the stall watchdog is disarmed whenever
+    // `expectingPcm` goes missing, which is exactly when a Spotify track plays on
+    // silently. This watches the transport itself and repairs the feed.
+    this.startFeedSupervisor();
   }
 
   /**
@@ -1022,6 +1049,7 @@ export class PlaybackController {
   async play(): Promise<void> {
     // A deliberate start (user or recovery) supersedes any pending auto-resume.
     this.resumeOnReconnect = false;
+    this.startFeedSupervisor();
     const current = this.queue.getCurrentTrack();
     if (!current) return;
     // Watch this start even if the duplicate guard below ignores it: a start
@@ -1861,8 +1889,61 @@ export class PlaybackController {
     }
   }
 
+  /**
+   * Wire a resampler child to librespot and to the transport stream. Idempotent
+   * per child: the listeners are attached once (a second `data` listener would
+   * write every chunk twice — audible as doubled, clipping audio), but the PCM
+   * handler is re-installed every call, so a cleared handler is repaired without
+   * rebuilding ffmpeg.
+   */
+  private attachSpotifyPcm(ff: ChildProcess): void {
+    if (!this.pcmBound.has(ff)) {
+      this.pcmBound.add(ff);
+      const fIn = ff.stdin!;
+      const fOut = ff.stdout!;
+      // ffmpeg can be killed or crash mid-stream (e.g. during a skip); without
+      // error handlers a broken-pipe write here would take down the whole bot.
+      fIn.on('error', (err) => {
+        console.warn(`[playback] resampler stdin error: ${err instanceof Error ? err.message : err}`);
+        if (this.resampler === ff) this.resampler = null;
+        this.librespot?.pauseSocket();
+      });
+      fOut.on('error', (err) => {
+        console.warn(`[playback] resampler stdout error: ${err instanceof Error ? err.message : err}`);
+        if (this.resampler === ff) this.resampler = null;
+        this.librespot?.pauseSocket();
+      });
+      fIn.on('drain', () => this.librespot?.resumeSocket());
+      fOut.on('data', (d) => {
+        const ok = this.voice.feedPcm(d);
+        if (!ok) fOut.pause();
+      });
+      ff.on('error', (err) => console.warn(`[playback] resampler error: ${err.message}`));
+      ff.on('exit', () => {
+        if (this.resampler === ff) this.resampler = null;
+      });
+      // Set up stream drain handler now that ff is available
+      this.voice.setStreamDrain(() => {
+        if (this.resampler === ff && ff.stdout && ff.stdout.isPaused()) {
+          ff.stdout.resume();
+        }
+      });
+      this.pcmWriters.set(ff, (data) => {
+        // A stale handler (resampler replaced/killed during a skip) must not write
+        // into a dead ffmpeg's stdin.
+        const currentFf = this.resampler;
+        if (currentFf !== ff) return true;
+        if (ff.stdin?.destroyed) return true;
+        return ff.stdin?.write(data) ?? true;
+      });
+    }
+    const writer = this.pcmWriters.get(ff);
+    if (writer) this.librespot?.setPcmHandler(writer);
+  }
+
   /** Resample librespot's 44.1 kHz PCM to 48 kHz and feed the voice channel. */
   private startSpotifyFeed(): void {
+    this.startFeedSupervisor();
     if (this.voice.isRawFeedActive()) {
       // Spotify→Spotify skip: keep the live feed stream so audio doesn't cut
       // out and replay the previous track's tail while the next one loads.
@@ -1901,47 +1982,7 @@ export class PlaybackController {
         .then((spawnedFf) => {
           ff = spawnedFf;
           this.resampler = ff;
-          const fIn = ff.stdin!;
-          const fOut = ff.stdout!;
-          // ffmpeg can be killed or crash mid-stream (e.g. during a skip); without
-          // error handlers a broken-pipe write here would take down the whole bot.
-          fIn.on('error', (err) => {
-            console.warn(`[playback] resampler stdin error: ${err instanceof Error ? err.message : err}`);
-            if (this.resampler === ff) this.resampler = null;
-            this.librespot?.pauseSocket();
-          });
-          fOut.on('error', (err) => {
-            console.warn(`[playback] resampler stdout error: ${err instanceof Error ? err.message : err}`);
-            if (this.resampler === ff) this.resampler = null;
-            this.librespot?.pauseSocket();
-          });
-          fIn.on('drain', () => this.librespot?.resumeSocket());
-          fOut.on('data', (d) => {
-            const ok = this.voice.feedPcm(d);
-            if (!ok) fOut.pause();
-          });
-          ff.on('error', (err) => console.warn(`[playback] resampler error: ${err.message}`));
-          ff.on('exit', () => {
-            if (this.resampler === ff) this.resampler = null;
-          });
-
-          // Set up stream drain handler now that ff is available
-          this.voice.setStreamDrain(() => {
-            if (this.resampler === ff && ff!.stdout && ff!.stdout.isPaused()) {
-              ff!.stdout.resume();
-            }
-          });
-
-          // Set up PCM handler now that ff is available
-          this.librespot!.setPcmHandler((data) => {
-            // A stale handler (resampler replaced/killed during a skip) must not write
-            // into a dead ffmpeg's stdin.
-            const currentFf = this.resampler;
-            if (currentFf !== ff) return true;
-            if (!ff) return true;
-            if (ff.stdin?.destroyed) return true;
-            return ff.stdin?.write(data) ?? true;
-          });
+          this.attachSpotifyPcm(ff);
         })
         .catch((err: unknown) => {
           // A full live pool must not become an unhandled rejection; Spotify will
@@ -1950,6 +1991,12 @@ export class PlaybackController {
           console.warn(`[playback] could not start the Spotify resampler: ${msg}`);
           this.resampler = null;
         });
+    } else {
+      // A live resampler whose consumer went away (a handled stdout error, a
+      // cleared handler) drops every chunk while librespot keeps decoding — the
+      // panel counts the song as playing and the room hears nothing. Re-attach
+      // instead of trusting that the existing pipeline is still wired.
+      this.attachSpotifyPcm(ff);
     }
     this.voice.setStallRecovery(() => {
       // A deck set owns the sink outright. Re-issuing the queue track here tears
@@ -2215,6 +2262,126 @@ export class PlaybackController {
     }
     // No Spotify track is being tracked any more, so the wall-clock guard is off.
     this.spotifyTrackStartedAt = 0;
+  }
+
+  /** Start the feed supervisor (idempotent; cheap when nothing is playing). */
+  private startFeedSupervisor(): void {
+    if (this.feedSupervisor) return;
+    this.feedSupervisor = setInterval(() => this.feedTick(), 5000);
+    this.feedSupervisor.unref?.();
+  }
+
+  private stopFeedSupervisor(): void {
+    if (this.feedSupervisor) {
+      clearInterval(this.feedSupervisor);
+      this.feedSupervisor = null;
+    }
+    this.feedTrackUri = null;
+    this.feedDrySince = 0;
+    this.feedRepairs = 0;
+  }
+
+  private feedTick(): void {
+    const state = this.queue.getState();
+    const track = this.playingTrack() ?? state.track;
+    const isSpotify = !!track && (track.source ?? 'spotify') === 'spotify' && !this.spotifyFallback;
+    // Decks own the sink (a live set), so a quiet queue track is expected.
+    if (
+      !state.playing ||
+      !track ||
+      !isSpotify ||
+      this.voice.isPaused?.() ||
+      !stallRecoveryAllowed(this.voice.isDeckEngaged?.())
+    ) {
+      this.resetFeedWatch();
+      return;
+    }
+    const live = this.voice.hasLiveStream?.() ?? this.voice.isRawFeedActive();
+    const raw = live ? this.voice.msSinceLastChunk?.() : null;
+    // An undefined reading is a transport that cannot measure (no watchdog):
+    // treat it as dry rather than assuming audio is flowing.
+    const age: number | null = raw === undefined ? Number.POSITIVE_INFINITY : raw;
+    const dry = !live || age === null || !Number.isFinite(age) || age >= PlaybackController.FEED_DRY_MS;
+    if (!dry) {
+      this.resetFeedWatch();
+      return;
+    }
+    if (this.feedTrackUri !== track.uri) {
+      this.feedTrackUri = track.uri;
+      this.feedRepairs = 0;
+      this.feedDrySince = 0;
+    }
+    const now = Date.now();
+    if (this.feedDrySince === 0) this.feedDrySince = now;
+    if (now - this.feedDrySince < PlaybackController.FEED_CONFIRM_MS) return;
+    if (now - this.lastFeedRepairAt < PlaybackController.FEED_REPAIR_GAP_MS) return;
+    this.lastFeedRepairAt = now;
+    this.feedRepairs++;
+    this.repairSpotifyFeed(track, live, age);
+  }
+
+  private resetFeedWatch(): void {
+    this.feedDrySince = 0;
+    this.feedRepairs = 0;
+  }
+
+  /**
+   * Escalating repair for a Spotify track that is "playing" without depositing
+   * audio: nudge the existing pipeline, then rebuild it, then re-issue the track.
+   * Every step re-arms the short first-chunk window so a fix is confirmed quickly.
+   */
+  private repairSpotifyFeed(track: TrackInfo, live: boolean, age: number | null): void {
+    const attempt = this.feedRepairs;
+    const dryFor = age === null || !Number.isFinite(age) ? 'no stream' : `${Math.round(age / 1000)}s`;
+    console.warn(
+      `[playback] Spotify feed is dry (${dryFor}) on "${track.name}" — repair attempt ${attempt}` +
+        `${live ? '' : ' (stream missing)'}`,
+    );
+    if (attempt === 1) {
+      if (!live) {
+        // The mix stream itself is gone (a leave/rejoin raced a track start).
+        // Rebuild it and re-attach the resampler in one step.
+        this.startSpotifyFeed();
+        return;
+      }
+      this.librespot?.resumeSocket();
+      const r = this.resampler;
+      if (r?.stdout?.isPaused()) r.stdout.resume();
+      if (r) {
+        this.attachSpotifyPcm(r);
+        this.voice.expectFirstChunkSoon?.();
+      } else {
+        this.startSpotifyFeed();
+      }
+      return;
+    }
+    if (attempt === 2) {
+      // Rebuild both halves of the pipeline from scratch.
+      this.stopSpotifyFeed();
+      this.startSpotifyFeed();
+      return;
+    }
+    if (attempt <= 4) {
+      // A fresh pipeline still carried nothing: re-take the device / re-issue the
+      // track, which is what a manual skip used to fix.
+      void this.play().catch((err) => {
+        console.warn(`[playback] feed repair re-issue failed: ${err instanceof Error ? err.message : err}`);
+      });
+      return;
+    }
+    if (attempt === 5) {
+      // Two clean pipeline rebuilds and a re-issue all produced silence. Carry the
+      // song on the YouTube match instead of leaving the room quiet, from where
+      // the listener actually was.
+      const pos = this.queue.getState().positionMs ?? 0;
+      void this.playYoutubeFallback(track, this.playGeneration, pos).catch((err) => {
+        console.warn(`[playback] feed repair fallback failed: ${err instanceof Error ? err.message : err}`);
+      });
+      return;
+    }
+    if (attempt % 5 === 0) {
+      console.warn(`[playback] Spotify feed still dry on "${track.name}" after ${attempt} repairs`);
+    }
   }
 
   /**
@@ -2651,6 +2818,7 @@ export class PlaybackController {
   /** Stop everything (queue cleared). */
   stopAll(): void {
     this.resumeOnReconnect = false;
+    this.stopFeedSupervisor();
     this.clearStartWatchdog();
     this.flushLocalFeatures();
     this.playGeneration++;

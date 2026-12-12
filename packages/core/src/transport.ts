@@ -21,6 +21,23 @@ export interface AudioTransport {
   isStalled(): boolean;
   /** Audio is arriving via the raw PCM feed (Spotify/librespot path). */
   isRawFeedActive(): boolean;
+  /**
+   * A mix stream is attached and writable — audio written to it can still reach
+   * listeners. Unlike isRawFeedActive this does not care who feeds it (raw PCM
+   * or ffmpeg), so the engine can tell "the pipe is gone" apart from "the pipe is
+   * there but nothing is going into it".
+   * Optional: transports without a local stream (web fan-out) can omit it.
+   */
+  hasLiveStream?(): boolean;
+  /**
+   * Milliseconds since the last PCM chunk actually entered the mix stream, or
+   * null when there is no stream to measure (or the transport is paused).
+   * A queue that says "playing" while this keeps growing is the silent-in-voice
+   * failure the feed supervisor repairs.
+   */
+  msSinceLastChunk?(): number | null;
+  /** True while the transport is paused by the user. */
+  isPaused?(): boolean;
   /** Current playback position in ms, derived from the feed. */
   getPositionMs(): number;
   /** Resolve once the voice link can actually carry audio: Ready, and — when E2EE

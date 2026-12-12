@@ -458,6 +458,19 @@ export function startServer(sessions: SessionManager, perms: PermissionsManager)
               lastBlockedAt: null as number | null,
             },
           ),
+          // Per-session PCM liveness. A session reporting `stream: false` (or an
+          // ever-growing `msSinceChunk`) while a track says "playing" is the
+          // silent-in-voice failure: librespot keeps decoding — the position
+          // climbs from its byte counter — while nothing reaches the stream.
+          // `expectingPcm: false` there is what used to hide it from the stall
+          // watchdog; the feed supervisor now watches this clock instead.
+          feed: all.map((s) => {
+            try {
+              return { guildId: s.guildId, ...s.voice.feedDiagnostics() };
+            } catch {
+              return { guildId: s.guildId, error: 'unavailable' };
+            }
+          }),
         },
       });
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
