@@ -909,7 +909,21 @@ export class Bridge {
         // nothing else. Everything about the decks stays control-key only.
         const viewKaraoke =
           msg.type === 'deck:control' && msg.action === 'karaoke' && (msg.op === 'add' || msg.op === 'list');
-        if (!this.isAuthed(socket) && !viewKaraoke) {
+        // Withdrawing your own song is the same kind of request. Verified
+        // against the queue's stored singer id (the browser id the add used),
+        // so a view screen can drop its own entry but nobody else's.
+        const viewKaraokeRemove = msg.type === 'deck:control' && msg.action === 'karaoke' && msg.op === 'remove';
+        if (!this.isAuthed(socket) && viewKaraokeRemove) {
+          const who = String(msg.singerId ?? '')
+            .replace(/[^\w:-]/g, '')
+            .slice(0, 40);
+          const entries = this.onKaraokeQueue?.(this.clientGuildId(socket))?.entries ?? [];
+          const mine = entries.some((e) => e.singerId === `web:${who}` || e.singerId === `discord:${who}`);
+          if (!mine) {
+            this.notice('error', "That turn isn't yours to remove — a host can do it from the deck page or panel.");
+            return;
+          }
+        } else if (!this.isAuthed(socket) && !viewKaraoke) {
           this.notice('error', 'Live decks need the control key.');
           return;
         }
@@ -923,9 +937,10 @@ export class Bridge {
         break;
       }
       case 'karaoke:request': {
-        // Read-only: the karaoke screen is a view surface (a TV in the room),
-        // so it needs no control credential — only "not a jam guest".
-        if (this.scopeOf(socket) === 'guest') return;
+        // Read-only: lyrics for whatever is already playing in the room. The
+        // stage screen is a view surface and the Discord Activity is a guest,
+        // and both are trusted with exactly this — the same information the
+        // now-playing already shows. No control credential needed.
         const guildId = this.clientGuildId(socket);
         const provider = this.onKaraokeLyrics;
         if (!provider) return;
@@ -945,7 +960,8 @@ export class Bridge {
         break;
       }
       case 'karaoke:queue': {
-        if (this.scopeOf(socket) === 'guest') return;
+        // Read-only sing queue ("who's up next") — same trust as the lyrics
+        // above, so the Activity strip and a jam guest's screen can show it.
         const state = this.onKaraokeQueue?.(this.clientGuildId(socket));
         if (state) this.sendToSocket(socket, { type: 'karaoke:queue', state, guildId: this.clientGuildId(socket) });
         break;
@@ -2073,9 +2089,12 @@ export class Bridge {
     this.broadcastPanels({ type: 'deck:waveform', deck, peaks, durationMs, guildId });
   }
 
-  /** Karaoke queue to every stage screen and panel. */
+  /** Karaoke queue to every stage screen, panel and visualizer (the Activity
+   * strip reads the same broadcast, so there is one queue to agree on). */
   broadcastKaraokeQueue(state: KaraokeState, guildId?: string): void {
-    this.broadcastPanels({ type: 'karaoke:queue', state, guildId });
+    const msg = { type: 'karaoke:queue' as const, state, guildId };
+    this.broadcastPanels(msg);
+    this.broadcastVisualizers(msg);
   }
 
   /** Lyrics for the deck's current track, for the stage screen. */

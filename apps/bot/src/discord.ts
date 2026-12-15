@@ -1750,6 +1750,10 @@ export class DiscordBot {
         // Resolving the next song while this one plays is the difference
         // between a seamless handoff and a silent room.
         prefetch: (query) => decks.warm(query),
+        // A song queued while the bot is outside every channel waits in the
+        // queue (and starts when someone joins/collects the bot) instead of
+        // playing out into silence at nobody.
+        voiceReady: () => this.sessionFor(guildId).voice.isConnectionReady(),
         // Karaoke must not be a way around the deck paywall.
         deckAllowed: (deck) => DECK_IDS.indexOf(deck) < deckLimit,
         onSave: (state) => this.saveKaraokeNight(guildId, state),
@@ -1895,7 +1899,10 @@ export class DiscordBot {
       )
       .setFooter({
         text: state.open
-          ? `Key ${state.transpose ? `${state.transpose > 0 ? '+' : ''}${state.transpose}` : 'original'} · stage deck ${(state.deck ?? 'a').toUpperCase()}`
+          ? `Key ${state.transpose ? `${state.transpose > 0 ? '+' : ''}${state.transpose}` : 'original'} · stage deck ${(state.deck ?? 'a').toUpperCase()}` +
+            (state.lyricOffsetMs
+              ? ` · lyric sync ${state.lyricOffsetMs > 0 ? '+' : ''}${(state.lyricOffsetMs / 1000).toFixed(1)}s`
+              : '')
           : 'Karaoke needs separated stems for the instrumental.',
       });
 
@@ -2023,6 +2030,17 @@ export class DiscordBot {
     }
   }
 
+  /**
+   * Suffix for a just-queued song when nobody can hear the bot yet. The song
+   * is in the queue either way (the night holds it until voice is ready);
+   * this only says what to do next, instead of losing the typed song.
+   */
+  private karaokeQueuedNote(guildId: string): string {
+    return this.sessionFor(guildId).voice.isConnectionReady()
+      ? ''
+      : "\n🔈 You're in the queue. Join a voice channel, then press **Join voice** on the karaoke card — your song starts as soon as the bot is in.";
+  }
+
   /** Host action? Skip/close/key change have to be, but starting an empty room is not. */
   private karaokeMayControl(interaction: ButtonInteraction): boolean {
     const guild = interaction.guild;
@@ -2137,15 +2155,14 @@ export class DiscordBot {
     }
     const night = this.karaokeFor(guildId);
     if (!night.isOpen()) night.openNight();
-    const joined = await this.ensureKaraokeVoice(interaction, guildId);
-    if (joined) {
-      await interaction.reply({ content: joined, flags: MessageFlags.Ephemeral }).catch(() => {});
-      return;
-    }
+    // Join the singer's channel if we can; if we can't (they typed from
+    // text-only), the song still queues and waits — never lost, never played
+    // into silence.
+    await this.ensureKaraokeVoice(interaction, guildId).catch(() => null);
     // A Discord user IS their identity here, which is what stops one person
     // stacking the queue — unlike the stage screen, where the typed name is all
     // we have.
-    const message = night.add(name, `discord:${interaction.user.id}`, song);
+    const message = night.add(name, `discord:${interaction.user.id}`, song) + this.karaokeQueuedNote(guildId);
     await interaction.reply({ content: message, flags: MessageFlags.Ephemeral }).catch(() => {});
   }
 
@@ -2348,6 +2365,7 @@ export class DiscordBot {
           else if (op === 'remove') report({ ok: true, message: night.remove(String(msg.entryId ?? '')) });
           else if (op === 'list') report({ ok: true, message: karaokeQueueText(night.state()) });
           else if (op === 'transpose') report({ ok: true, message: night.setTranspose(Number(msg.semitones ?? 0)) });
+          else if (op === 'offset') report({ ok: true, message: night.setLyricOffset(Number(msg.offsetMs ?? 0)) });
           else if (op === 'deck') report({ ok: true, message: night.setDeck((msg.deck ?? 'a') as DeckId) });
           else if (op === 'close')
             report({ ok: true, message: night.closeNight().open ? 'Still open.' : 'Karaoke closed.' });
@@ -3352,15 +3370,11 @@ export class DiscordBot {
           await interaction.reply(this.karaokeCard(gid));
           break;
         }
-        const joined = await this.ensureKaraokeVoice(interaction, gid);
-        if (joined) {
-          await interaction.reply({ content: joined, flags: MessageFlags.Ephemeral });
-          break;
-        }
+        await this.ensureKaraokeVoice(interaction, gid).catch(() => null);
         const night = this.karaokeFor(gid);
         if (!night.isOpen()) night.openNight();
         const added = night.add(interaction.user.username, `discord:${interaction.user.id}`, song);
-        await interaction.reply({ content: added, flags: MessageFlags.Ephemeral });
+        await interaction.reply({ content: added + this.karaokeQueuedNote(gid), flags: MessageFlags.Ephemeral });
         break;
       }
 
@@ -7069,18 +7083,12 @@ export class DiscordBot {
           }
           const session = this.sessionFor(gid);
           if (!session.voice.isConnectionReady()) {
+            // Join the author's channel when there is one; without it the
+            // song still queues and waits (see karaokeQueuedNote) instead of
+            // being refused outright.
             const channel = message.member?.voice?.channel;
-            if (!channel) {
-              await message.reply('Join a voice channel first — karaoke plays through the bot in that channel.');
-              break;
-            }
-            try {
-              await session.voice.join(gid, channel.id, message.guild!.voiceAdapterCreator, channel);
-            } catch (err) {
-              await message.reply(
-                `❌ Could not join **${channel.name}**: ${err instanceof Error ? err.message : String(err)}`,
-              );
-              break;
+            if (channel) {
+              await session.voice.join(gid, channel.id, message.guild!.voiceAdapterCreator, channel).catch(() => {});
             }
           }
           const night = this.karaokeFor(gid);
@@ -7090,7 +7098,7 @@ export class DiscordBot {
             break;
           }
           const added = night.add(message.author.username, `discord:${message.author.id}`, args);
-          await message.reply(added);
+          await message.reply(added + this.karaokeQueuedNote(gid));
           break;
         }
 

@@ -2456,6 +2456,12 @@
             <button id="btn-karaoke-keyup" class="mini-btn" data-tip="Pitch the current turn up a semitone">
               Key +
             </button>
+            <button id="btn-karaoke-syncdown" class="mini-btn" data-tip="Lyrics earlier on every screen, 0.25 s">
+              Sync −
+            </button>
+            <button id="btn-karaoke-syncup" class="mini-btn" data-tip="Lyrics later on every screen, 0.25 s">
+              Sync +
+            </button>
           </div>
           <div
             id="karaoke-queue"
@@ -2929,6 +2935,8 @@
           'btn-karaoke-screen',
           'btn-karaoke-keydown',
           'btn-karaoke-keyup',
+          'btn-karaoke-syncdown',
+          'btn-karaoke-syncup',
           'btn-audio-reset',
         ].forEach(function (id) {
           el[id] = $(id);
@@ -5147,7 +5155,11 @@
               ? 'Nobody on stage.'
               : 'Not running.';
           var key = state.transpose ? ' · key ' + (state.transpose > 0 ? '+' : '') + state.transpose : '';
-          el['karaoke-status'].textContent = now + key;
+          var sync =
+            state.lyricOffsetMs != null && state.lyricOffsetMs !== 0
+              ? ' · lyric sync ' + (state.lyricOffsetMs > 0 ? '+' : '') + (state.lyricOffsetMs / 1000).toFixed(2) + 's'
+              : '';
+          el['karaoke-status'].textContent = now + key + sync;
           var entries = state.entries || [];
           el['karaoke-queue'].textContent = entries.length
             ? entries
@@ -5194,6 +5206,13 @@
         el['btn-karaoke-keyup'].onclick = function () {
           var cur = (karaokeState && karaokeState.transpose) || 0;
           karaokeAction({ op: 'transpose', semitones: cur + 1 });
+        };
+        /* One shared lyric offset for every screen (see KaraokeState). */
+        el['btn-karaoke-syncdown'].onclick = function () {
+          karaokeAction({ op: 'offset', offsetMs: ((karaokeState && karaokeState.lyricOffsetMs) || 0) - 250 });
+        };
+        el['btn-karaoke-syncup'].onclick = function () {
+          karaokeAction({ op: 'offset', offsetMs: ((karaokeState && karaokeState.lyricOffsetMs) || 0) + 250 });
         };
         el['btn-karaoke-screen'].onclick = function () {
           // The stage screen mints its own view invite server-side, so the panel

@@ -292,6 +292,12 @@ export interface KaraokeState {
   open: boolean;
   /** Key change for the whole night, in semitones (0 = original key). */
   transpose: number;
+  /**
+   * Shared lyric-sync nudge in ms, set once by the host and applied by every
+   * screen, so all of them show the same line at the same moment. Absent in
+   * snapshots saved before shared sync existed.
+   */
+  lyricOffsetMs?: number;
   /** True when the vocal lane is muted for the current turn. */
   instrumental: boolean;
   current: KaraokeEntry | null;
@@ -511,6 +517,8 @@ export type InboundMessage =
         | 'list'
         /** Key change for the night, in `semitones`. */
         | 'transpose'
+        /** Shared lyric-sync nudge for the night, in `offsetMs`. */
+        | 'offset'
         /** Move the stage deck to `deck`. */
         | 'deck';
       /** Entry id for karaoke 'remove'. */
@@ -521,6 +529,8 @@ export type InboundMessage =
       singerId?: string;
       /** Song title or link for karaoke 'add'. */
       title?: string;
+      /** Shared lyric-sync nudge for karaoke 'offset', in ms (-5000..5000). */
+      offsetMs?: number;
       guildId?: string;
     }
   /** Ask for the current deck state (sent on connect). */

@@ -469,6 +469,24 @@
         text-transform: uppercase;
         text-decoration: none;
       }
+      /* The queue panel used to hide behind a double-click / "?" key, which
+         nobody finds on a TV remote or a phone. Say it with a button. */
+      .add-btn {
+        margin-left: 12px;
+        padding: 7px 14px;
+        border-radius: 999px;
+        border: 1px solid rgba(53, 224, 180, 0.55);
+        background: rgba(53, 224, 180, 0.14);
+        color: #a9f5de;
+        font: 800 11px/1 var(--font);
+        letter-spacing: 0.1em;
+        text-transform: uppercase;
+        cursor: pointer;
+      }
+      .add-btn:hover {
+        background: rgba(53, 224, 180, 0.3);
+        color: #fff;
+      }
       @media (max-width: 720px) {
         .now .title {
           max-width: 44vw;
@@ -497,6 +515,7 @@
         <div class="brand">
           <span class="dot" id="live-dot"></span><span id="deck-badge">Karaoke</span>
           <a id="back-visuals" href="/" class="back" style="display: none">← Visuals</a>
+          <button id="open-panel" class="add-btn" title="Add a song / sing queue">+ Add song</button>
         </div>
         <div class="now">
           <div class="title" id="now-title">Waiting for the first singer…</div>
@@ -556,8 +575,8 @@
         </label>
         <label>Lyric size <input type="range" id="set-size" min="60" max="160" value="100" /></label>
         <label
-          >Sync nudge (<span id="off-label">0.0 s</span>)
-          <input type="range" id="set-offset" min="-30" max="30" value="0"
+          >Lyric sync, all screens (<span id="off-label">0.0 s</span>)
+          <input type="range" id="set-offset" min="-50" max="50" value="0"
         /></label>
       </div>
     </aside>
@@ -580,7 +599,14 @@
         var clock = { at: 0, pos: 0, dur: 0, playing: false, tempo: 1 };
         var lyrics = { key: '', lines: [], plain: '', reason: '' };
         var lyricsTrack = '';
-        var queue = { open: false, current: null, entries: [], instrumental: false, deck: 'a' };
+        var queue = {
+          open: false,
+          current: null,
+          entries: [],
+          instrumental: false,
+          deck: 'a',
+          lyricOffsetMs: 0,
+        };
         var wipeCache = { idx: -1, p: -1 };
         var lastTitle = '';
 
@@ -592,13 +618,16 @@
           mono: "'Cascadia Mono', Consolas, ui-monospace, monospace",
           round: "'Trebuchet MS', 'Segoe UI', system-ui, sans-serif",
         };
+        /* No offset here any more: lyric sync is one server-side value in the
+           karaoke state (queue.lyricOffsetMs), applied by every screen. A
+           per-browser copy is exactly how the TV and a phone ended up a line
+           apart. The saved copy under the old key is simply ignored. */
         var settings = {
           bg: 'grad',
           color: '#0a0d1c',
           video: '',
           font: 'sans',
           size: 100,
-          offset: 0,
         };
         try {
           var saved = JSON.parse(localStorage.getItem('vz-karaoke') || '{}');
@@ -667,6 +696,7 @@
                 pickDeck();
                 syncClock();
               }
+              paintOffset();
               paintQueue();
               paintNow();
             } else if (msg.type === 'panel:notice') {
@@ -803,7 +833,7 @@
           el('#now-sub').textContent = title ? sub : 'Open karaoke from the deck page to begin';
           el('#live-dot').classList.toggle('on', !!(s && s.playing));
 
-          var ms = positionNow() + settings.offset;
+          var ms = positionNow() + (queue.lyricOffsetMs || 0);
           var dur = (s && s.durationMs) || 0;
           el('#progress').style.width = dur > 0 ? Math.min(100, (ms / dur) * 100) + '%' : '0%';
           el('#clock').textContent = mmss(ms) + ' / ' + mmss(dur);
@@ -911,11 +941,17 @@
                 e.detail || (e.stems === 'preparing' ? 'Separating the instrumental — ready by their turn' : '');
               row.appendChild(tag);
             }
-            var rm = document.createElement('button');
-            rm.textContent = '✕';
-            rm.title = 'Remove';
-            rm.setAttribute('data-remove', e.id);
-            row.appendChild(rm);
+            /* Anyone may withdraw their own song; someone else's turn is a
+               host action. A read-only screen learns it is read-only from the
+               server's refusal, after which other people's ✕ disappear. */
+            var own = e.singerId === 'web:' + singerId();
+            if (own || !window.__vzViewOnly) {
+              var rm = document.createElement('button');
+              rm.textContent = '✕';
+              rm.title = own ? 'Remove my song' : 'Remove (host)';
+              rm.setAttribute('data-remove', e.id);
+              row.appendChild(rm);
+            }
             host.appendChild(row);
             shown++;
           }
@@ -977,8 +1013,19 @@
           });
           el('#set-color').value = settings.color;
           el('#set-size').value = String(settings.size);
-          el('#set-offset').value = String(settings.offset / 100);
-          el('#off-label').textContent = (settings.offset / 1000).toFixed(1) + ' s';
+          paintOffset();
+        }
+        /** Reflect the shared server-side lyric offset in the slider/label. */
+        function paintOffset() {
+          var ms = queue.lyricOffsetMs || 0;
+          el('#set-offset').value = String(Math.round(ms / 100));
+          el('#off-label').textContent = (ms / 1000).toFixed(1) + ' s';
+        }
+        /** Set the one offset every screen shares (control surfaces only). */
+        function setLyricOffset(ms) {
+          var clamped = Math.max(-5000, Math.min(5000, Math.round(ms / 100) * 100));
+          control({ action: 'karaoke', op: 'offset', offsetMs: clamped });
+          toast('Lyric sync ' + (clamped > 0 ? '+' : '') + (clamped / 1000).toFixed(1) + ' s — all screens');
         }
 
         /* Starfield: no assets, no fonts, works on any projector. */
@@ -1064,10 +1111,7 @@
 
         /* ------------------------------------------------------------ keys -- */
         function nudgeOffset(delta) {
-          settings.offset = Math.max(-5000, Math.min(5000, settings.offset + delta));
-          saveSettings();
-          applyBackground();
-          toast('Sync ' + (settings.offset / 1000).toFixed(1) + ' s');
+          setLyricOffset((queue.lyricOffsetMs || 0) + delta);
         }
         function cycle(list, cur, dir) {
           var i = list.indexOf(cur);
@@ -1131,6 +1175,7 @@
           var panel = el('#panel');
           if (panel) panel.appendChild(hint);
           document.body.classList.add('view-only');
+          paintQueue();
           toast('This screen is read-only — open it from the deck page to control playback.');
         }
         function turnKaraoke() {
@@ -1166,6 +1211,9 @@
           if (back) back.style.display = '';
         }
         el('#panel-close').addEventListener('click', togglePanel);
+        el('#open-panel').addEventListener('click', function () {
+          if (!el('#panel').classList.contains('open')) togglePanel();
+        });
         document.querySelector('.bottom').addEventListener('dblclick', togglePanel);
         el('#add-go').addEventListener('click', function () {
           var name = el('#add-name').value.trim() || 'Singer';
@@ -1187,7 +1235,7 @@
         });
         el('#queue-list').addEventListener('click', function (ev) {
           var id = ev.target && ev.target.getAttribute && ev.target.getAttribute('data-remove');
-          if (id) control({ action: 'karaoke', op: 'remove', entryId: id });
+          if (id) control({ action: 'karaoke', op: 'remove', entryId: id, singerId: singerId() });
         });
         Array.prototype.forEach.call(document.querySelectorAll('#set-bg button'), function (b) {
           b.addEventListener('click', function () {
@@ -1219,9 +1267,12 @@
           applyBackground();
         });
         el('#set-offset').addEventListener('input', function (ev) {
-          settings.offset = (Number(ev.target.value) || 0) * 100;
-          saveSettings();
-          applyBackground();
+          /* Dragging only previews the label; release sends the one shared
+             value (sending per-move would spam the control rate limit). */
+          el('#off-label').textContent = (((Number(ev.target.value) || 0) * 100) / 1000).toFixed(1) + ' s';
+        });
+        el('#set-offset').addEventListener('change', function (ev) {
+          setLyricOffset((Number(ev.target.value) || 0) * 100);
         });
         document.addEventListener('mousemove', wake);
         document.addEventListener('touchstart', wake, { passive: true });

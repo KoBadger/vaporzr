@@ -295,8 +295,10 @@ body.mini #preset-lib,body.mini .sens-wrap{display:none}
 #deck-strip.live .ds-air{display:inline-flex}
 @keyframes dsAir{50%{opacity:.3}}
 .ds-spacer{flex:1}
-.ds-op{padding:3px 7px;border-radius:6px;border:1px solid #2a3350;background:transparent;color:#8e9bc7;
+.ds-op,.ds-kar-btn{padding:3px 7px;border-radius:6px;border:1px solid #2a3350;background:transparent;color:#8e9bc7;
   font:700 8px/1 inherit;letter-spacing:.1em;cursor:pointer;font-family:inherit}
+.ds-kar-btn{color:#a9f5de;border-color:rgba(53,224,180,.4)}
+.ds-kar-btn:hover{background:rgba(53,224,180,.14);color:#fff}
 .ds-op.on{color:#dbe4ff;border-color:#4a5b9a;background:rgba(106,92,255,.16)}
 .ds-x{width:19px;height:19px;border-radius:50%;border:1px solid #2a3350;background:transparent;color:#8e9bc7;
   cursor:pointer;font-size:11px;line-height:1;font-family:inherit}
@@ -348,6 +350,10 @@ body.mini #preset-lib,body.mini .sens-wrap{display:none}
 #deck-strip.can-control .ds-mid{min-width:190px}
 #deck-strip.can-control .ds-xf{display:none}
 /* Coach mode: a plain-language note, cleaner bars (no cue ticks / loop). */
+.ds-kar{display:none;margin-top:8px;padding-top:7px;border-top:1px solid rgba(255,255,255,.07);
+  font:700 10.5px/1.4 inherit;letter-spacing:.04em;color:#a9f5de;text-align:center;cursor:pointer;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ds-kar.show{display:block}
 .ds-note{display:none;margin-top:8px;font-size:10.5px;line-height:1.5;color:#b3c0ec}
 #deck-strip.coach .ds-note{display:block}
 #deck-strip.coach .ds-cue,#deck-strip.coach .ds-loop,#deck-strip.coach .ds-head-mark,#deck-strip.coach .ds-sync{display:none}
@@ -450,6 +456,7 @@ body.mini #preset-lib,body.mini .sens-wrap{display:none}
     <span class="ds-title">LIVE DECKS</span>
     <span class="ds-air"><i></i>ON AIR</span>
     <span class="ds-spacer"></span>
+    <button class="ds-kar-btn" id="ds-karaoke" title="Open the karaoke screen — synced lyrics and the sing queue">🎤 KARAOKE</button>
         <button class="ds-op ds-coach" id="ds-coach" aria-pressed="false" title="Plain-language note about what the decks are doing">COACH</button>
 <button class="ds-op" data-ds-alpha="0.35">SUBTLE</button>
     <button class="ds-op on" data-ds-alpha="0.55">MEDIUM</button>
@@ -479,6 +486,7 @@ body.mini #preset-lib,body.mini .sens-wrap{display:none}
       <div class="ds-times"><span class="ds-pos">0:00</span><span class="ds-dur">0:00</span></div>
     </div>
   </div>
+  <div class="ds-kar" id="ds-kar" role="button" title="Open the karaoke screen"></div>
   <div class="ds-note" id="ds-note"></div>
   <div class="ds-ctrl" id="ds-ctrl">
     <button class="ds-btn" data-ds-act="play" data-slot="a" data-deck="a">▶ A</button>
@@ -673,6 +681,7 @@ body.mini #preset-lib,body.mini .sens-wrap{display:none}
       ws.send(JSON.stringify({type:'hello',role:'panel',name:'web-viz-'+Math.random().toString(36).slice(2,6)}));
       ws.send(JSON.stringify({type:'panel:subscribe',channels:['state','queue','visuals','pcm']}));
       ws.send(JSON.stringify({type:'state:request'}));
+      ws.send(JSON.stringify({type:'karaoke:queue'}));
       pollInstanceParticipants();
       setConnected(true);
       refreshUnlock();
@@ -820,6 +829,9 @@ body.mini #preset-lib,body.mini .sens-wrap{display:none}
           break;
         case 'state:update':
           showState(msg.state);
+          break;
+        case 'karaoke:queue':
+          paintDsKaraoke(msg.state);
           break;
         case 'deck:state':
           if(!dsEl)break;
@@ -1596,6 +1608,19 @@ body.mini #preset-lib,body.mini .sens-wrap{display:none}
         ?'LOCK '+String(dsState.sync.follower).toUpperCase()+'→'+String(dsState.sync.master).toUpperCase()
         :'';
   }
+  /* Karaoke strip: who is singing now, from the same karaoke:queue broadcast
+     the stage screen paints from — one queue, every surface. Tap opens the
+     karaoke screen in this frame (in the Activity that replaces the
+     visualizer; its ← Visuals link comes back). */
+  function paintDsKaraoke(st){
+    var elx=$('ds-kar');if(!elx)return;
+    if(!st||!st.open){elx.classList.remove('show');elx.textContent='';return}
+    var n=(st.entries||[]).length;
+    elx.textContent=st.current
+      ?'🎤 '+st.current.singer+' — '+st.current.title+(n>1?' · '+(n-1)+' queued':'')+' · tap for lyrics'
+      :'🎤 Karaoke is open — tap to add a song';
+    elx.classList.add('show');
+  }
   function dsShow(on){
     if(!dsEl)return;
     dsEl.classList.toggle('show',on);
@@ -1621,6 +1646,9 @@ body.mini #preset-lib,body.mini .sens-wrap{display:none}
     if($('btn-decks'))$('btn-decks').onclick=dsToggle;
     dsApplyCoach();
     if($('ds-coach'))$('ds-coach').onclick=function(){dsCoachOn=!dsCoachOn;dsSetPref('vz.viz.decks.coach',dsCoachOn?'on':'off');dsApplyCoach();if(dsState)dsPaint()};
+    var openKaraoke=function(){location.href='/karaoke?back=1'};
+    if($('ds-karaoke'))$('ds-karaoke').onclick=openKaraoke;
+    if($('ds-kar'))$('ds-kar').onclick=openKaraoke;
     // Transport, only reachable with a control key (never the Activity).
     var dsBtns=dsEl.querySelectorAll('[data-ds-act]');
     for(var bi=0;bi<dsBtns.length;bi++){(function(btn){
