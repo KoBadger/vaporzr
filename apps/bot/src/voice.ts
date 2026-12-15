@@ -26,7 +26,7 @@ import { safeFetch } from '@vaporzr/core/net';
 import { liveAudioLimiter, spawnWithLimiter } from '@vaporzr/core/processLimiter';
 import { createMusicResource, type LoadNative } from './opusStream.js';
 import { normalizeCapturePcm } from './capture.js';
-import { analyzePcmWindow, type PcmWindowStats } from './audioHealth.js';
+import { analyzePcmWindow, lag1Correlation, type PcmWindowStats } from './audioHealth.js';
 
 /** How long an ffmpeg-backed stream may produce no audio while the player is
  *  running before the watchdog treats it as wedged. */
@@ -148,19 +148,17 @@ const VOICE_DAVE_REQUIRED =
  * (or a broken decode) is named instead of shipping raw garbage to Discord.
  */
 export class PcmIntegrityMonitor {
-  private readonly windowMs: number;
-  private readonly sampleRate: number;
-  private readonly channels: number;
+  private readonly windowBytes: number;
   private readonly noiseRms: number;
   private readonly noiseZcr: number;
   private readonly onBad: (stats: PcmWindowStats, buffer: Buffer) => void;
   private readonly onGood: () => void;
   private streak = 0;
   private noiseStreak = 0;
-  private startTime = Date.now();
 
   constructor(
     options: {
+      /** Analysis slice length in ms of AUDIO (not wall clock). Default 250. */
       windowMs?: number;
       sampleRate?: number;
       channels?: number;
@@ -170,32 +168,32 @@ export class PcmIntegrityMonitor {
       onGood?: () => void;
     } = {},
   ) {
-    this.windowMs = options.windowMs ?? 250;
-    this.sampleRate = options.sampleRate ?? 48000;
-    this.channels = options.channels ?? 2;
+    const sampleRate = options.sampleRate ?? 48000;
+    const channels = options.channels ?? 2;
+    const windowMs = options.windowMs ?? 250;
+    this.windowBytes = Math.max(4, Math.round((sampleRate * windowMs) / 1000) * channels * 2);
     this.noiseRms = options.noiseRms ?? 4000;
     this.noiseZcr = options.noiseZcr ?? 0.42;
     this.onBad = options.onBad ?? (() => {});
     this.onGood = options.onGood ?? (() => {});
   }
 
-  /**
-   * Analyse one window. Returns 'noise' when the window is broadband noise so
-   * the mix stream can gate it before it reaches listeners; the bad/good
-   * callbacks fire exactly as before either way.
-   */
-  feed(buffer: Buffer): 'noise' | 'good' {
-    const stats = analyzePcmWindow(buffer);
+  /** Classify one slice and advance the streak. Fires onBad/onGood per slice. */
+  private sliceVerdict(slice: Buffer): 'noise' | 'good' {
+    const stats = analyzePcmWindow(slice);
     this.streak++;
-    const now = Date.now();
-    if (now - this.startTime > this.windowMs) {
-      this.reset();
-    }
-    const isNoise = stats.rms > this.noiseRms && stats.zeroCrossings / stats.samples > this.noiseZcr;
-    this.startTime = now;
+    // Garbage (white noise, compressed bytes as PCM, byte-shifted samples) is
+    // also uncorrelated sample-to-sample; music never is, however loud or
+    // bright. Requiring near-zero lag-1 correlation keeps loud songs from
+    // ever being gated while still catching decode garbage at moderate RMS.
+    const isNoise =
+      stats.samples > 0 &&
+      stats.rms > this.noiseRms &&
+      stats.zeroCrossings / stats.samples > this.noiseZcr &&
+      lag1Correlation(slice) < 0.2;
     if (isNoise) {
       this.noiseStreak++;
-      this.onBad(stats, buffer);
+      this.onBad(stats, slice);
       // One noisy-looking window is not proof — a distorted or heavily limited
       // track can look like this for 250 ms. Gate from the second consecutive
       // window: a real stall is still silenced (and still counted for recovery),
@@ -210,10 +208,42 @@ export class PcmIntegrityMonitor {
     return 'good';
   }
 
+  /**
+   * Analyse a chunk in fixed-size audio slices. Returns 'noise' when the
+   * LAST slice is gated noise. The streak counts slices, never wall-clock
+   * gaps: realtime pipe reads arrive every ~341 ms, and the previous
+   * gap-based reset therefore fired on every chunk — noise was logged
+   * forever but never gated, and listeners heard white noise (2026-12-15).
+   */
+  feed(buffer: Buffer): 'noise' | 'good' {
+    let verdict: 'noise' | 'good' = 'good';
+    for (let off = 0; off < buffer.length; off += this.windowBytes) {
+      verdict = this.sliceVerdict(buffer.subarray(off, Math.min(off + this.windowBytes, buffer.length)));
+    }
+    return verdict;
+  }
+
+  /**
+   * Like feed(), but returns the chunk with gated slices replaced by silence
+   * of the same length — sample-accurate, so a chunk that is half music and
+   * half garbage keeps its music. Returns the input untouched when nothing
+   * was gated.
+   */
+  feedToBuffer(buffer: Buffer): Buffer {
+    const gated: Array<[number, number]> = [];
+    for (let off = 0; off < buffer.length; off += this.windowBytes) {
+      const end = Math.min(off + this.windowBytes, buffer.length);
+      if (this.sliceVerdict(buffer.subarray(off, end)) === 'noise') gated.push([off, end]);
+    }
+    if (gated.length === 0) return buffer;
+    const out = Buffer.from(buffer);
+    for (const [off, end] of gated) out.fill(0, off, end);
+    return out;
+  }
+
   reset(): void {
     this.streak = 0;
     this.noiseStreak = 0;
-    this.startTime = Date.now();
   }
 }
 
@@ -1768,13 +1798,13 @@ export class VoiceManager implements AudioTransport {
     let gateTimer: NodeJS.Timeout | null = null;
 
     const finish = (chunk: Buffer): Buffer => {
-      const verdict = this.audioHealth?.feed(chunk);
-      // A broadband-noise window is decode garbage from a failed source (a
+      // A broadband-noise slice is decode garbage from a failed source (a
       // stalled Spotify feed, a torn-down ffmpeg), never music — left alone it
       // reached listeners as harsh static until the watchdog recovered. Gate
-      // it to silence of the same length; the monitor still counts the bad
-      // window, so stall recovery fires exactly as before.
-      const audio = verdict === 'noise' ? Buffer.alloc(chunk.length) : chunk;
+      // bad slices to silence of the same length (per-slice, so a mixed chunk
+      // keeps its music); the monitor still counts the bad slices, so stall
+      // recovery fires exactly as before.
+      const audio = this.audioHealth?.feedToBuffer(chunk) ?? chunk;
       const out = this.mixSfx(audio);
       this.pcmTap?.(out);
       this.spectrumTap?.(out);
