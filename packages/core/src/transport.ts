@@ -38,6 +38,8 @@ export interface AudioTransport {
   msSinceLastChunk?(): number | null;
   /** True while the transport is paused by the user. */
   isPaused?(): boolean;
+  /** Drop a queued SFX/TTS overlay (the DJ soundboard was switched off). */
+  clearSfxOverlay?(): void;
   /** Current playback position in ms, derived from the feed. */
   getPositionMs(): number;
   /** Resolve once the voice link can actually carry audio: Ready, and — when E2EE

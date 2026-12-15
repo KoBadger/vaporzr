@@ -1083,6 +1083,13 @@ export class VoiceManager implements AudioTransport {
     }
   }
 
+  /** Drop a queued SFX/TTS overlay immediately (used when the soundboard is switched off). */
+  clearSfxOverlay(): void {
+    if (!this.sfxBuffer) return;
+    this.sfxBuffer = null;
+    this.applyVolumeToResource();
+  }
+
   /** Arm/disarm the "audio expected" watchdog, set by the playback feed. */
   setExpectingPcm(expected: boolean): void {
     this.expectingPcm = expected;

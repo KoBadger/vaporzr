@@ -1784,20 +1784,46 @@ export class PlaybackController {
   }
 
   setDjEnabled(guildId: string, on: boolean): void {
+    if (dj.isEnabled(guildId) === on) {
+      // Nothing changed — say so loudly. A panel that shows "off" while the
+      // server still holds "on" is how "I turned DJ sounds off and they kept
+      // playing" (2026-12-15) went unexplained.
+      console.log(`[sfx] DJ soundboard already ${on ? 'on' : 'off'} for ${guildId} — no change`);
+      return;
+    }
     dj.setEnabled(guildId, on);
+    console.log(`[sfx] DJ soundboard ${on ? 'on' : 'off'} for ${guildId}`);
+    // Switching the soundboard off should silence the hit that is already
+    // playing, not just the next one.
+    if (!on) this.voice.clearSfxOverlay?.();
   }
 
   listSoundEffects(): SfxSound[] {
     return dj.list();
   }
 
-  /** Mix a sound effect over the current audio. Returns false if unavailable. */
-  async playSoundEffect(id: string): Promise<boolean> {
+  /**
+   * Mix a sound effect over the current audio. Returns false if unavailable.
+   *
+   * `guildId` is what makes the per-server soundboard toggle real. Before
+   * 2026-12-15 this checked nothing, so auto-hype and any stale panel/Electron
+   * surface could keep firing effects after the operator switched DJ sounds
+   * off — heard as random DJ noises over the music with the panel saying "off".
+   * Every play is logged with its origin, so a mystery sound can be traced to
+   * the surface that asked for it.
+   */
+  async playSoundEffect(id: string, opts: { guildId?: string; source?: string } = {}): Promise<boolean> {
     if (!this.voice.isJoined()) return false;
     if (!sfxById(id)) return false;
+    const via = opts.source ?? 'panel';
+    if (opts.guildId && !dj.isEnabled(opts.guildId)) {
+      console.log(`[sfx] "${id}" ignored (via ${via}) — DJ soundboard is off for ${opts.guildId}`);
+      return false;
+    }
     const pcm = await dj.getPcm(id);
     if (!pcm) return false;
     this.voice.queueSfxPcm(pcm);
+    console.log(`[sfx] "${id}" (via ${via})`);
     return true;
   }
 
