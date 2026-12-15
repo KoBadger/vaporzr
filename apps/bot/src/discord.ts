@@ -4964,7 +4964,10 @@ export class DiscordBot {
           });
           break;
         }
-        const ok = await s.playback.playSoundEffect(sound);
+        const ok = await s.playback.playSoundEffect(sound, {
+          guildId: interaction.guildId ?? undefined,
+          source: 'command',
+        });
         await interaction.reply(
           ok
             ? `${s.playback.listSoundEffects().find((snd) => snd.id === sound)?.emoji ?? ''} **${sound}**! 🎧`
@@ -5803,7 +5806,10 @@ export class DiscordBot {
             break;
           }
           const id = args.trim().split(/\s+/)[0].toLowerCase();
-          const ok = await s.playback.playSoundEffect(id);
+          const ok = await s.playback.playSoundEffect(id, {
+            guildId: message.guildId,
+            source: 'command',
+          });
           await message.reply(
             ok
               ? `${s.playback.listSoundEffects().find((snd) => snd.id === id)?.emoji ?? ''} **${id}**! 🎧`
@@ -9278,7 +9284,7 @@ export class DiscordBot {
       default:
         if (action.startsWith('sfx:')) {
           const id = action.slice(4);
-          void s.playback.playSoundEffect(id);
+          void s.playback.playSoundEffect(id, { guildId: interaction.guildId ?? undefined, source: 'button' });
           const sfx = s.playback.listSoundEffects().find((snd) => snd.id === id);
           void interaction
             .followUp({ content: `🔊 ${sfx ? `${sfx.emoji} ${sfx.name}` : id}`, flags: MessageFlags.Ephemeral })
@@ -12185,9 +12191,16 @@ export class DiscordBot {
     if (now - (this.lastHypeAt.get(guildId) ?? 0) < 1800) return;
     const s = this.sessionFor(guildId);
     if (!s.voice.isJoined() || !s.queue.getState().playing) return;
+    // Auto-hype writes straight into the music stream, so the soundboard toggle
+    // has to silence it too. It used to keep dropping hits over a "DJ off" room
+    // (2026-12-15) because hype had its own, invisible switch.
+    if (!s.playback.isDjEnabled(guildId)) return;
     this.lastHypeAt.set(guildId, now);
     const hype = ['drop', 'zap', 'boom'];
-    void s.playback.playSoundEffect(hype[Math.floor(Math.random() * hype.length)]);
+    void s.playback.playSoundEffect(hype[Math.floor(Math.random() * hype.length)], {
+      guildId,
+      source: 'auto-hype',
+    });
   }
 
   /** 🧬 Song DNA card: a radar GIF of the current track's audio features. */

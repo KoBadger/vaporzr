@@ -4360,7 +4360,12 @@
           toast('info', 'Queue cleared');
         };
         el['dj-toggle'].onclick = function () {
-          var willEnable = !djEnabled;
+          // Toggle from what the button is showing, not from the last snapshot.
+          // Two quick taps inside the round-trip used to compute the same value
+          // twice, so the panel read "DJ off" while the server still had the
+          // soundboard on (2026-12-15: "I turned it off and it kept going").
+          var current = optimistic.dj != null ? optimistic.dj : djEnabled;
+          var willEnable = !current;
           setOptimistic('dj', willEnable);
           renderDj(); // immediate UI feedback
           cmd('dj', { djEnabled: willEnable });

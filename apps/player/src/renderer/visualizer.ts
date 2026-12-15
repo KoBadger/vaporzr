@@ -1114,7 +1114,14 @@ function wireControls(): void {
   btnPresetBack.addEventListener('click', () => sendCmd('preset', { presetAction: 'prev' }));
   btnPresetShuffle.addEventListener('click', () => sendCmd('preset', { presetAction: 'shuffle' }));
   btnSynth.addEventListener('click', () => setSynthActive(!synthActive));
-  btnDjToggle.addEventListener('click', () => sendCmd('dj', { djEnabled: !djEnabled }));
+  btnDjToggle.addEventListener('click', () => {
+    // Flip from what is on screen and show it immediately; the server confirms
+    // (or corrects) it with dj:update. Sending `!djEnabled` on every click meant
+    // a double tap resent the same value, so "off" never reached the bot.
+    const next = !djEnabled;
+    setDjEnabled(next);
+    sendCmd('dj', { djEnabled: next });
+  });
   for (const [id, btn] of Object.entries(btnSfx)) {
     btn.addEventListener('click', () => sendCmd('sfx', { sfxId: id }));
   }

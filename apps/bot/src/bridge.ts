@@ -1198,7 +1198,7 @@ export class Bridge {
         break;
       }
       case 'sfx':
-        if (msg.sfxId) void s.playback.playSoundEffect(msg.sfxId);
+        if (msg.sfxId) void s.playback.playSoundEffect(msg.sfxId, { guildId: s.guildId, source: 'panel' });
         break;
       case 'dj':
         if (msg.djEnabled != null && s.guildId) {
