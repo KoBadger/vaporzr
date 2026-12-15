@@ -1,5 +1,5 @@
-import { describe, it, expect } from 'vitest';
-import { analyzePcmWindow, classifyPcmWindow, type PcmWindowStats } from '../audioHealth.js';
+import { describe, it, expect, vi } from 'vitest';
+import { analyzePcmWindow, classifyPcmWindow, lag1Correlation, type PcmWindowStats } from '../audioHealth.js';
 import { PcmIntegrityMonitor } from '../voice.js';
 
 function makeSineTone(freqHz: number, durationMs: number, sampleRate = 48000, amplitude = 16000): Buffer {
@@ -138,6 +138,17 @@ describe('analyzePcmWindow stereo handling', () => {
   });
 });
 
+describe('lag1Correlation', () => {
+  it('is near zero for white noise and near one for music', () => {
+    // The discriminator that lets the gate distinguish decode garbage from a
+    // loud, bright song: continuity. White noise is uncorrelated; a sine
+    // tone (even loud and decorrelated across channels) is not.
+    expect(Math.abs(lag1Correlation(makeWhiteNoise(250)))).toBeLessThan(0.05);
+    expect(lag1Correlation(makeStereoMusic(250))).toBeGreaterThan(0.9);
+    expect(lag1Correlation(makeSilence(250))).toBe(1);
+  });
+});
+
 describe('PcmIntegrityMonitor streaks', () => {
   it('breaks a bad streak on ordinary music, not just digital silence', () => {
     // Regression: onGood used to fire only for pure silence, so isolated noise
@@ -180,5 +191,70 @@ describe('PcmIntegrityMonitor.feed verdicts (mix-stream gate)', () => {
     expect(monitor.feed(makeWhiteNoise(250))).toBe('good');
     expect(bad).toBe(3);
     expect(good).toBe(2);
+  });
+
+  it('still gates sustained noise when chunks arrive slower than the analysis window', () => {
+    // Regression (2026-12-15 white noise heard in voice): the streak was reset
+    // whenever >250 ms of wall clock passed between chunks. Realtime pipe
+    // reads deliver ~64 KB every ~341 ms, so the reset fired on EVERY chunk:
+    // broadband noise was logged forever but the gate verdict stayed 'good'
+    // and the noise reached listeners. The streak must count audio windows,
+    // not wall-clock arrival gaps.
+    vi.useFakeTimers();
+    try {
+      const monitor = new PcmIntegrityMonitor({});
+      const chunk = makeWhiteNoise(341); // ~64 KB, one realtime pipe read
+      const t0 = Date.now();
+      expect(monitor.feed(chunk)).toBe('noise');
+      vi.setSystemTime(t0 + 400);
+      expect(monitor.feed(chunk)).toBe('noise');
+      vi.setSystemTime(t0 + 800);
+      expect(monitor.feed(chunk)).toBe('noise');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('gates byte-swapped PCM (frame misalignment) instead of shipping it as static', () => {
+    // A dropped partial-frame chunk shifts every following s16 sample by one
+    // byte; the result is harsh broadband garbage with near-zero lag-1
+    // correlation. Two windows of it must be silenced by feedToBuffer.
+    const swapped = (buf: Buffer): Buffer => {
+      const b = Buffer.from(buf);
+      for (let i = 0; i + 1 < b.length; i += 2) {
+        const t = b[i];
+        b[i] = b[i + 1];
+        b[i + 1] = t;
+      }
+      return b;
+    };
+    const monitor = new PcmIntegrityMonitor({});
+    const garbage = swapped(makeSineTone(1000, 250, 48000, 9000));
+    const first = monitor.feedToBuffer(garbage);
+    expect(first.equals(garbage)).toBe(true); // one window is not proof yet
+    const second = monitor.feedToBuffer(garbage);
+    expect(second.length).toBe(garbage.length);
+    expect(second.every((byte) => byte === 0)).toBe(true);
+  });
+
+  it('feedToBuffer only silences the noisy slices of a mixed chunk', () => {
+    const monitor = new PcmIntegrityMonitor({});
+    const music = makeSineTone(440, 250);
+    const noise = makeWhiteNoise(250);
+    // music, noise (streak 1: passes), noise (streak 2: silenced), music again
+    const mixed = Buffer.concat([music, noise, noise, music]);
+    const out = monitor.feedToBuffer(mixed);
+    expect(out.length).toBe(mixed.length);
+    expect(out.subarray(0, music.length).equals(music)).toBe(true);
+    expect(out.subarray(music.length, music.length * 2).equals(noise)).toBe(true);
+    expect(out.subarray(music.length * 2, music.length * 3).every((byte) => byte === 0)).toBe(true);
+    expect(out.subarray(music.length * 3).equals(music)).toBe(true);
+  });
+
+  it('leaves loud stereo music untouched however bright it measures', () => {
+    const monitor = new PcmIntegrityMonitor({});
+    const music = makeStereoMusic(500);
+    const out = monitor.feedToBuffer(music);
+    expect(out.equals(music)).toBe(true);
   });
 });

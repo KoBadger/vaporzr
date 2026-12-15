@@ -70,6 +70,37 @@ export function analyzePcmWindow(pcm: Buffer): PcmWindowStats {
   };
 }
 
+/**
+ * Lag-1 autocorrelation of interleaved stereo s16 PCM (≈0 for garbage,
+ * ≈1 for any waveform with sample-to-sample continuity).
+ *
+ * RMS+ZCR alone cannot tell loud bright MUSIC from decode garbage: a busy
+ * EDM passage crosses both thresholds (2026-12-15 logs: RMS ~4,500, ZCR
+ * ~0.43 on a playing Spotify track) while sustained white noise sits in the
+ * same band. The shapes differ in continuity — music samples resemble their
+ * neighbours (lag-1 ≳0.9 even for square waves and hi-hat-heavy mixes),
+ * while white noise, compressed bytes read as PCM, and byte-shifted samples
+ * are essentially uncorrelated (≈0). The gate requires this near zero too,
+ * so fixing the gate's timing can never silence a real song for being loud.
+ */
+export function lag1Correlation(pcm: Buffer): number {
+  const frames = Math.floor(pcm.length / 4);
+  if (frames < 2) return 1;
+  let num = 0;
+  let den = 0;
+  let prevL = pcm.readInt16LE(0);
+  let prevR = pcm.readInt16LE(2);
+  for (let i = 1; i < frames; i++) {
+    const l = pcm.readInt16LE(i * 4);
+    const r = pcm.readInt16LE(i * 4 + 2);
+    num += prevL * l + prevR * r;
+    den += prevL * prevL + prevR * prevR;
+    prevL = l;
+    prevR = r;
+  }
+  return den > 0 ? num / den : 1;
+}
+
 /** Report whether a PCM window looks like decoded audio or broadband noise. */
 export type PcmVerdict = 'good' | 'noise' | 'silence';
 export function classifyPcmWindow(stats: PcmWindowStats): PcmVerdict {

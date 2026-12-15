@@ -18,6 +18,7 @@ import { rememberMeasuredFeatures } from './featureStore.js';
 import { writeJsonAtomicSync } from './jsonFile.js';
 import { buildAudioFxChain, isEqPreset } from './audiofx.js';
 import { canCrossfade, fadeInPcm, handoffBufferMs, planCrossfade, tempoMatchRatio } from './crossfade.js';
+import { PcmFrameAligner } from './pcmFrames.js';
 import { youtubeFallbackResumeMs } from './fallbackResume.js';
 import * as EW from '@vaporzr/core/endlesswave';
 import { fetchSkipSegments, type SkipSegment } from './sponsorblock.js';
@@ -210,6 +211,11 @@ export class PlaybackController {
   private pcmBound = new WeakSet<ChildProcess>();
   /** The PCM writer belonging to each bound resampler, so it can be re-installed. */
   private pcmWriters = new WeakMap<ChildProcess, (data: Buffer) => boolean>();
+  /** Frame-aligns the decoder byte stream before the resampler writer (see
+   *  pcmFrames.ts). Controller-level, NOT per-resampler: alignment is a
+   *  property of the continuous decoder stream, and must survive a resampler
+   *  swap — a whole aligned chunk dropped during the swap stays aligned. */
+  private pcmAligner = new PcmFrameAligner();
   /**
    * Independent liveness supervisor for the Spotify PCM feed. The stall watchdog
    * only looks while `expectingPcm` is armed; when that flag goes missing (a
@@ -1955,6 +1961,12 @@ export class PlaybackController {
         }
       });
       this.pcmWriters.set(ff, (data) => {
+        // Frame-align BEFORE any drop decision: pipe reads arrive with
+        // arbitrary byte counts, and dropping a non-multiple-of-4 chunk at a
+        // resampler swap byte-shifted the rest of the stream into white
+        // noise. Aligned chunks can be dropped whole safely.
+        data = this.pcmAligner.push(data);
+        if (data.length === 0) return true;
         // A stale handler (resampler replaced/killed during a skip) must not write
         // into a dead ffmpeg's stdin.
         const currentFf = this.resampler;
@@ -2110,6 +2122,9 @@ export class PlaybackController {
 
   private stopSpotifyFeed(): void {
     this.librespot?.setPcmHandler(null);
+    // The decoder stream is being torn down; a carried partial frame from it
+    // must not prepend itself to the next stream's first chunk.
+    this.pcmAligner.reset();
     this.voice.setExpectingPcm(false);
     this.voice.setStreamDrain(null);
     if (this.resampler) {
