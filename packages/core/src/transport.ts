@@ -103,6 +103,10 @@ export interface AudioTransport {
    * reaches zero so the handoff can start immediately.
    */
   fadeOutResource(ms: number, onDone?: () => void): void;
+  /** True after a fade-out ran to zero and nothing restored the level. */
+  wasFadedOut?(): boolean;
+  /** Ramp the active resource up from silence (ease in after a sequential fade). */
+  fadeInResource?(ms: number): void;
   suppressCurrentTailFade(minRemainingMs: number): void;
   decodeHeadPcm(url: string, ms: number, tempo?: number): Promise<Buffer | null>;
 

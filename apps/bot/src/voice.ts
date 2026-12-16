@@ -386,6 +386,12 @@ export class VoiceManager implements AudioTransport {
   private lastVoiceCloseCode: number | null = null;
   /** Active sequential volume fade-out (sequential crossfade fallback). */
   private fadeOutTimer: NodeJS.Timeout | null = null;
+  /** Active fade-in after a completed fade-out (see fadeInResource). */
+  private fadeInTimer: NodeJS.Timeout | null = null;
+  /** A fade-out ran to zero and nothing has restored the level since. */
+  private fadedOut = false;
+  /** One-shot SFX resource currently owning the player, if any. */
+  private standaloneSfxResource: AudioResource | null = null;
   /** One-shot seek (ms) applied to the next decoded stream — crossfade handoff. */
   private streamOffsetMs = 0;
   /** Extra ffmpeg `-af` stage for session audio FX (e.g. nightcore/slowed/bass),
@@ -818,6 +824,13 @@ export class VoiceManager implements AudioTransport {
             }
             this.stream = null;
             this.resource = null;
+          } else if (endedResource && endedResource === this.standaloneSfxResource) {
+            // A one-shot SFX (or mic drop) played on its own resource while the
+            // music stream was not flowing. When it ends, hand the player back
+            // to the music stream instead of leaving it Idle: PCM would keep
+            // being accepted with nothing playing it.
+            this.standaloneSfxResource = null;
+            if (this.resource && !this.paused) this.player?.play(this.resource);
           }
         }
       });
@@ -1777,6 +1790,9 @@ export class VoiceManager implements AudioTransport {
     const standalone = Readable.from(data);
     const res = this.makeResource(standalone);
     res.volume?.setVolume(this.volumePercent / 100);
+    // Remember it: when this one-shot ends, the player must go back to the
+    // music stream (see the Idle handler) instead of staying idle.
+    this.standaloneSfxResource = res;
     this.clearIdleTimer();
     this.player.play(res);
   }
@@ -1874,11 +1890,25 @@ export class VoiceManager implements AudioTransport {
 
     /** Poll while holding: the handshake completes asynchronously and nothing
      *  else calls back. Never releases anything unless the gate has opened. */
+    let holdSince = 0;
+    let holdLogged = false;
     const armGate = (): void => {
       if (gateTimer || stream.destroyed) return;
       gateTimer = setTimeout(() => {
         gateTimer = null;
         if (stream.destroyed) return;
+        // A hold that lasts seconds is invisible from outside otherwise: the
+        // room is silent while every counter says playing. Name the DAVE state
+        // once per hold so the next incident says WHY it waited.
+        if (holdSince > 0 && !holdLogged && Date.now() - holdSince > 3000) {
+          holdLogged = true;
+          const d = this.daveSessionState();
+          console.warn(
+            `[voice] DAVE still not ready after 3s — holding audio (session=${
+              d ? `v${d.protocolVersion} ready=${d.ready} pending=${d.pendingTransitions}` : 'absent'
+            })`,
+          );
+        }
         emit(gate.drain());
         if (gate.holding) armGate();
       }, 100);
@@ -1896,11 +1926,14 @@ export class VoiceManager implements AudioTransport {
         }
         const out = gate.push(chunk as Buffer);
         if (out.length === 0) {
+          if (holdSince === 0) holdSince = Date.now();
           armGate();
           cb();
           return;
         }
         clearGateTimer();
+        holdSince = 0;
+        holdLogged = false;
         emit(out);
         cb();
       },
@@ -2494,6 +2527,10 @@ export class VoiceManager implements AudioTransport {
    * for the end timer.
    */
   fadeOutResource(ms: number, onDone?: () => void): void {
+    if (this.fadeInTimer) {
+      clearTimeout(this.fadeInTimer);
+      this.fadeInTimer = null;
+    }
     if (this.fadeOutTimer) {
       clearTimeout(this.fadeOutTimer);
       this.fadeOutTimer = null;
@@ -2523,6 +2560,7 @@ export class VoiceManager implements AudioTransport {
       vol.setVolume(Math.max(0, gain));
       if (i >= steps) {
         this.fadeOutTimer = null;
+        this.fadedOut = true;
         onDone?.();
         return;
       }
@@ -2533,13 +2571,67 @@ export class VoiceManager implements AudioTransport {
     this.fadeOutTimer.unref?.();
   }
 
-  private applyVolumeToResource(): void {
-    // Any explicit volume change cancels a fade-out in progress — the new
-    // volume (or duck state) is the intended level, not a transient ramp point.
+  /** True after a sequential fade-out ran to zero and nothing restored the level. */
+  wasFadedOut(): boolean {
+    return this.fadedOut;
+  }
+
+  /**
+   * Ramp the active resource's volume up from silence over `ms`. The counterpart
+   * of fadeOutResource for the handoff: after a sequential crossfade the shared
+   * resource sits at zero, and the next track should ease in instead of starting
+   * muted or snapping to full level. Cancelled by any later setVolume/apply.
+   */
+  fadeInResource(ms: number): void {
     if (this.fadeOutTimer) {
       clearTimeout(this.fadeOutTimer);
       this.fadeOutTimer = null;
     }
+    if (this.fadeInTimer) {
+      clearTimeout(this.fadeInTimer);
+      this.fadeInTimer = null;
+    }
+    const resource = this.resource;
+    const vol = resource?.volume;
+    if (!resource || !vol) return;
+    const target = this.effectiveVolumePercent() / 100;
+    this.fadedOut = false;
+    if (target <= 0) {
+      vol.setVolume(0);
+      return;
+    }
+    const steps = Math.max(6, Math.min(40, Math.round(ms / 25)));
+    const interval = ms / steps;
+    let i = 0;
+    vol.setVolume(0);
+    const tick = (): void => {
+      i++;
+      if (this.resource !== resource) return;
+      // Equal-power rise, matching the cosine fall of the fade-out.
+      vol.setVolume(Math.sin((Math.min(1, i / steps) * Math.PI) / 2) * target);
+      if (i >= steps) {
+        this.fadeInTimer = null;
+        return;
+      }
+      this.fadeInTimer = setTimeout(tick, interval);
+      this.fadeInTimer.unref?.();
+    };
+    this.fadeInTimer = setTimeout(tick, interval);
+    this.fadeInTimer.unref?.();
+  }
+
+  private applyVolumeToResource(): void {
+    // Any explicit volume change cancels a fade in progress — the new volume
+    // (or duck state) is the intended level, not a transient ramp point.
+    if (this.fadeOutTimer) {
+      clearTimeout(this.fadeOutTimer);
+      this.fadeOutTimer = null;
+    }
+    if (this.fadeInTimer) {
+      clearTimeout(this.fadeInTimer);
+      this.fadeInTimer = null;
+    }
+    this.fadedOut = false;
     this.resource?.volume?.setVolume(this.effectiveVolumePercent() / 100);
   }
 
@@ -2854,6 +2946,7 @@ export class VoiceManager implements AudioTransport {
       this.stream = null;
     }
     this.resource = null;
+    this.standaloneSfxResource = null;
     // Drop any pending SFX overlay (TTS/crossfade head) with the old stream so it
     // can't bleed into the next track as a doubled/loud burst.
     this.sfxBuffer = null;
