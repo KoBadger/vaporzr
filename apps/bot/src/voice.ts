@@ -2488,17 +2488,27 @@ export class VoiceManager implements AudioTransport {
    * decodable blend URL — Spotify→Spotify via librespot plays one track at a
    * time, so there's no second stream to mix in). The next track fades in when
    * play() starts its own resource. Cancelled by any later setVolume/apply.
+   *
+   * `onDone` fires when the ramp reaches zero. The Spotify handoff uses it to
+   * start the next track the moment the tail is inaudible instead of waiting
+   * for the end timer.
    */
-  fadeOutResource(ms: number): void {
+  fadeOutResource(ms: number, onDone?: () => void): void {
     if (this.fadeOutTimer) {
       clearTimeout(this.fadeOutTimer);
       this.fadeOutTimer = null;
     }
     const resource = this.resource;
     const vol = resource?.volume;
-    if (!resource || !vol) return;
+    if (!resource || !vol) {
+      onDone?.();
+      return;
+    }
     const startVol = this.effectiveVolumePercent() / 100;
-    if (startVol <= 0) return;
+    if (startVol <= 0) {
+      onDone?.();
+      return;
+    }
     const steps = Math.max(8, Math.min(60, Math.round(ms / 50)));
     const interval = ms / steps;
     let i = 0;
@@ -2513,6 +2523,7 @@ export class VoiceManager implements AudioTransport {
       vol.setVolume(Math.max(0, gain));
       if (i >= steps) {
         this.fadeOutTimer = null;
+        onDone?.();
         return;
       }
       this.fadeOutTimer = setTimeout(tick, interval);

@@ -86,6 +86,7 @@ describe('Spotify feed supervisor', () => {
     });
 
     const orphan: { cb: (() => void) | null } = { cb: null };
+    const fade: { cb: (() => void) | null } = { cb: null };
     const voice = {
       setOnVoiceReconnect: () => {},
       setFeatureTap: () => {},
@@ -97,6 +98,10 @@ describe('Spotify feed supervisor', () => {
       setOnFeedOrphaned: (cb: (() => void) | null) => {
         orphan.cb = cb;
       },
+      fadeOutResource: (_ms: number, cb?: () => void) => {
+        fade.cb = cb ?? null;
+      },
+      setVolume: vi.fn(),
       expectFirstChunkSoon: vi.fn(),
       startStream: vi.fn(),
       resume: vi.fn(),
@@ -128,7 +133,7 @@ describe('Spotify feed supervisor', () => {
     const controller = new PlaybackController(queue, () => {}, voice, librespot);
     const { ff } = fakeResampler();
     (controller as unknown as { resampler: unknown }).resampler = ff;
-    return { controller, queue, voice, librespot, ff, orphan };
+    return { controller, queue, voice, librespot, ff, orphan, fade };
   }
 
   const tick = (): void => {
@@ -230,6 +235,47 @@ describe('Spotify feed supervisor', () => {
 
     // No 15s supervisor wait: the feed is rebuilt on the spot.
     expect(voice.startStream).toHaveBeenCalledTimes(1);
+  });
+
+  it('hands off as soon as the Spotify tail fade is inaudible', async () => {
+    const { controller, queue, fade } = build({});
+    const play = vi.spyOn(PlaybackController.prototype, 'play').mockResolvedValue(undefined);
+    const nextTrack = queue.getSnapshot().tracks[1];
+
+    await (
+      controller as unknown as { startCrossfade(a: string | null, b: TrackInfo, ms: number): Promise<void> }
+    ).startCrossfade(queue.getCurrentTrack()!.uri, nextTrack, 3000);
+
+    expect(fade.cb).toBeTypeOf('function');
+    fade.cb?.();
+
+    // The tail is silent at that point, so the next track starts right away
+    // instead of waiting for the end timer.
+    expect(queue.getSnapshot().currentIndex).toBe(1);
+    expect(play).toHaveBeenCalled();
+    play.mockRestore();
+  });
+
+  it('does not hand off when the fade finishes while paused', async () => {
+    const { controller, queue, fade } = build({ paused: true });
+    const nextTrack = queue.getSnapshot().tracks[1];
+
+    await (
+      controller as unknown as { startCrossfade(a: string | null, b: TrackInfo, ms: number): Promise<void> }
+    ).startCrossfade(queue.getCurrentTrack()!.uri, nextTrack, 3000);
+    fade.cb?.();
+
+    expect(queue.getSnapshot().currentIndex).toBe(0);
+  });
+
+  it('re-asserts the queue volume when a Spotify start resumes the shared stream', () => {
+    const { controller, queue, voice } = build({ live: true });
+
+    (controller as unknown as { startSpotifyFeed(): void }).startSpotifyFeed();
+
+    expect(voice.resume).toHaveBeenCalled();
+    // A sequential fade left the resource at zero; resuming alone would stay muted.
+    expect(vi.mocked(voice.setVolume)).toHaveBeenCalledWith(queue.getState().volume);
   });
 
   it('stops watching once the queue is cleared', () => {
