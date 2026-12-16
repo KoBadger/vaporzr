@@ -2459,7 +2459,12 @@ export class Bridge {
     if (now - this.lastFrameLog > 5000) {
       this.lastFrameLog = now;
       const n = [...this.panels].filter((p) => p.subscribedVisuals && this.panelMatchesGuild(p, guildId)).length;
-      console.log(`[bridge] visuals:frame x${this.framesSeen} received, ${n} panel(s) for guild ${guildId ?? 'all'}`);
+      // Nobody is watching = nothing happened worth a log line. This was ~65%
+      // of a day's container log while the visualizer streamed with every panel
+      // closed, which buries the lines that matter in an incident.
+      if (n > 0) {
+        console.log(`[bridge] visuals:frame x${this.framesSeen} received, ${n} panel(s) for guild ${guildId ?? 'all'}`);
+      }
       this.framesSeen = 0;
     }
     // Cap forwarded frame rate at ~25 fps — producers can burst faster and

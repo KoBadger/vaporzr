@@ -1289,6 +1289,16 @@ async function flatSearchUncached(query: string): Promise<FlatHit[]> {
       );
     }
   }
+  return ytDlpFlatSearch(query);
+}
+
+/**
+ * Metadata-only search through yt-dlp itself (no stream extraction). This is
+ * the fallback that keeps search working when the Data API key is dead: a
+ * project with billing disabled answers 429 to every call, and before this the
+ * panel's type-ahead simply returned nothing.
+ */
+async function ytDlpFlatSearch(query: string): Promise<FlatHit[]> {
   const SEP = '\t';
   const raw = await runYtDlp([
     '--no-playlist',
@@ -1703,19 +1713,31 @@ interface SearchItem {
 
 /** Search YouTube via the Data API v3 key. Returns lightweight tracks (no stream URL). */
 export async function searchYoutube(query: string, limit = 5): Promise<ResolvedTrack[]> {
-  if (!config.youtubeApiKey) {
-    throw new YoutubeError('No YOUTUBE_API_KEY configured. Add one to apps/bot/.env to enable /yt search.');
-  }
+  const fromHits = (hits: FlatHit[]): ResolvedTrack[] =>
+    hits.slice(0, limit).map((h) =>
+      toTrack({
+        id: h.videoId,
+        title: h.title,
+        channel: h.channel || 'YouTube',
+        durationSeconds: h.durationSec,
+      }),
+    );
+  // No key is not a dead end any more: yt-dlp can search without one.
+  if (!config.youtubeApiKey) return fromHits(await ytDlpFlatSearch(query));
   const url = `${SEARCH_URL}?part=snippet&type=video&maxResults=${limit}&q=${encodeURIComponent(query)}&key=${config.youtubeApiKey}`;
   let res: Response;
   try {
     res = await fetch(url);
   } catch {
-    throw new YoutubeError('Could not reach the YouTube API.');
+    console.warn('[youtube] could not reach the Data API — using yt-dlp search');
+    return fromHits(await ytDlpFlatSearch(query).catch(() => []));
   }
   if (!res.ok) {
     const text = await res.text().catch(() => '');
-    throw new YoutubeError(`YouTube search failed (${res.status}): ${text.slice(0, 200)}`);
+    // A dead key (billing off, quota gone) must degrade to yt-dlp instead of
+    // silently emptying the panel's type-ahead.
+    console.warn(`[youtube] Data API search failed (${res.status}) — using yt-dlp search: ${text.slice(0, 120)}`);
+    return fromHits(await ytDlpFlatSearch(query).catch(() => []));
   }
   const data = (await res.json()) as { items?: SearchItem[] };
   const items = data.items ?? [];

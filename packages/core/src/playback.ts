@@ -239,6 +239,8 @@ export class PlaybackController {
   private static readonly FEED_REPAIR_GAP_MS = 15_000;
   /** uri -> resolved video, so a preloaded next track starts instantly. */
   private streamCache = new Map<string, ResolvedVideo>();
+  /** URIs with a prefetch resolver running, so warm passes never duplicate work. */
+  private prefetching = new Set<string>();
   /** When each cached stream URL was resolved (the file's savedAt is this too). */
   private streamCacheAt = new Map<string, number>();
   private static readonly STREAM_CACHE_MAX = 500;
@@ -307,6 +309,7 @@ export class PlaybackController {
     });
     if (typeof this.voice.setOnAudioBad === 'function') {
       this.voice.setOnAudioBad((detail, trackName) => {
+        this.lastAudioBadAt = Date.now();
         const named = trackName ?? this.playingTrack()?.name ?? this.queue.getState().track?.name ?? 'unknown track';
         console.warn(`[playback] audio bad for "${named}" — ${detail}`);
         if (this.onAudioBad) this.onAudioBad(detail, named);
@@ -466,6 +469,8 @@ export class PlaybackController {
   /** Callback fired when the outgoing PCM stream looks like sustained broadband
    *  noise instead of decoded audio (e.g. a bad decode or an encryption mismatch). */
   onAudioBad: ((detail: string, trackName?: string) => void) | null = null;
+  /** Wall-clock of the last broadband-noise report, for /health. */
+  lastAudioBadAt: number | null = null;
 
   /** Surface sustained-noise detections to the bridge / UI so they can be acted on. */
   setOnAudioBad(cb: ((detail: string, trackName?: string) => void) | null): void {
@@ -489,6 +494,10 @@ export class PlaybackController {
       return;
     }
     const uri = track.uri;
+    // Several warm passes can name the same track (advance, preload timer, a
+    // panel add). Without this, each one spawns its own resolver.
+    if (this.prefetching.has(uri)) return;
+    this.prefetching.add(uri);
     void (async () => {
       try {
         let video: ResolvedVideo | null = null;
@@ -515,6 +524,8 @@ export class PlaybackController {
         if (video) this.cacheSet(uri, video);
       } catch (err) {
         console.warn(`[playback] prefetch failed for ${uri}:`, err instanceof Error ? err.message : err);
+      } finally {
+        this.prefetching.delete(uri);
       }
     })();
   }
@@ -2027,9 +2038,10 @@ export class PlaybackController {
     }
     this.voice.setExpectingPcm(true);
     // A sequential crossfade ramps the shared resource to zero and the resume
-    // path never recreates it, so the next track would start muted. Re-assert
-    // the queue volume on every Spotify start.
-    this.voice.setVolume(this.queue.getState().volume);
+    // path never recreates it, so the next track would start muted. Ease back
+    // in when that happened; otherwise just re-assert the queue volume.
+    if (this.voice.wasFadedOut?.()) this.voice.fadeInResource?.(400);
+    else this.voice.setVolume(this.queue.getState().volume);
     // Rebuild immediately when the resampler keeps feeding a stream that
     // disappeared, instead of waiting for the supervisor's next dry reading.
     this.voice.setOnFeedOrphaned?.(() => this.onFeedOrphaned());
@@ -2687,18 +2699,19 @@ export class PlaybackController {
 
   /**
    * Warm the stream-resolution cache around a queue index so a fast manual
-   * skip / previous doesn't stall on a fresh yt-dlp resolve. The just-landed
-   * track may already be mid-resolve by play(); prefetching only fills the
-   * FOLLOWING one (the one a second skip would land on), which play() has no
-   * reason to resolve yet. Cheap no-op when the cache is already warm.
+   * skip / playlist advance doesn't stall on a fresh yt-dlp resolve. The
+   * just-landed track may already be mid-resolve by play(), so only the
+   * FOLLOWING ones are prefetched. Three deep is enough to cover a skip burst
+   * without hogging the resolver; prefetchStream dedupes warm and in-flight
+   * entries.
    */
   private warmCacheAround(index: number): void {
     const snapshot = this.queue.getSnapshot();
-    const warm = (i: number): void => {
+    const last = Math.min(snapshot.tracks.length - 1, index + 3);
+    for (let i = index + 1; i <= last; i++) {
       const t = snapshot.tracks[i];
       if (t && !this.streamCache.has(t.uri)) this.prefetchStream(t);
-    };
-    warm(index + 1);
+    }
   }
 
   previous(): void {

@@ -466,7 +466,7 @@ export function startServer(sessions: SessionManager, perms: PermissionsManager)
           // watchdog; the feed supervisor now watches this clock instead.
           feed: all.map((s) => {
             try {
-              return { guildId: s.guildId, ...s.voice.feedDiagnostics() };
+              return { guildId: s.guildId, ...s.voice.feedDiagnostics(), lastAudioBadAt: s.playback.lastAudioBadAt };
             } catch {
               return { guildId: s.guildId, error: 'unavailable' };
             }

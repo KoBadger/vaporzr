@@ -73,6 +73,7 @@ describe('Spotify feed supervisor', () => {
     playerLive?: boolean;
     paused?: boolean;
     deckEngaged?: boolean;
+    fadedOut?: boolean;
   }) {
     const queue = new QueueManager();
     queue.enqueueMany([mediaTrack('a', opts.source ?? 'spotify'), mediaTrack('b')], 'tester');
@@ -102,6 +103,8 @@ describe('Spotify feed supervisor', () => {
         fade.cb = cb ?? null;
       },
       setVolume: vi.fn(),
+      wasFadedOut: () => opts.fadedOut ?? false,
+      fadeInResource: vi.fn(),
       expectFirstChunkSoon: vi.fn(),
       startStream: vi.fn(),
       resume: vi.fn(),
@@ -276,6 +279,26 @@ describe('Spotify feed supervisor', () => {
     expect(voice.resume).toHaveBeenCalled();
     // A sequential fade left the resource at zero; resuming alone would stay muted.
     expect(vi.mocked(voice.setVolume)).toHaveBeenCalledWith(queue.getState().volume);
+    expect(voice.fadeInResource).not.toHaveBeenCalled();
+  });
+
+  it('eases the next track in when a fade-out just completed', () => {
+    const { controller, voice } = build({ live: true, fadedOut: true });
+
+    (controller as unknown as { startSpotifyFeed(): void }).startSpotifyFeed();
+
+    expect(voice.fadeInResource).toHaveBeenCalledWith(400);
+    expect(voice.setVolume).not.toHaveBeenCalled();
+  });
+
+  it('warms the next three tracks and never more', () => {
+    const { controller, queue } = build({});
+    queue.enqueueMany([mediaTrack('c'), mediaTrack('d'), mediaTrack('e')], 'tester');
+    const warm = vi.spyOn(controller, 'prefetchStream').mockImplementation(() => {});
+
+    (controller as unknown as { warmCacheAround(index: number): void }).warmCacheAround(0);
+
+    expect(warm.mock.calls.map((c) => (c[0] as TrackInfo).uri)).toEqual(['b', 'c', 'd']);
   });
 
   it('stops watching once the queue is cleared', () => {
