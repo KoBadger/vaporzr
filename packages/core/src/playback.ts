@@ -228,6 +228,8 @@ export class PlaybackController {
   private feedTrackUri: string | null = null;
   private feedDrySince = 0;
   private feedRepairs = 0;
+  /** Throttle for rebuilds requested by PCM arriving with no mix stream. */
+  private lastOrphanRepairAt = 0;
   private lastFeedRepairAt = 0;
   /** How long a feed may go without depositing a single chunk before it counts as dry. */
   private static readonly FEED_DRY_MS = 12_000;
@@ -305,8 +307,9 @@ export class PlaybackController {
     });
     if (typeof this.voice.setOnAudioBad === 'function') {
       this.voice.setOnAudioBad((detail, trackName) => {
-        console.warn(`[playback] audio bad for "${trackName ?? 'unknown track'}" — ${detail}`);
-        if (this.onAudioBad) this.onAudioBad(detail, trackName);
+        const named = trackName ?? this.playingTrack()?.name ?? this.queue.getState().track?.name ?? 'unknown track';
+        console.warn(`[playback] audio bad for "${named}" — ${detail}`);
+        if (this.onAudioBad) this.onAudioBad(detail, named);
       });
     }
     // Independent feed liveness: the stall watchdog is disarmed whenever
@@ -1982,14 +1985,27 @@ export class PlaybackController {
   /** Resample librespot's 44.1 kHz PCM to 48 kHz and feed the voice channel. */
   private startSpotifyFeed(): void {
     this.startFeedSupervisor();
-    if (this.voice.isRawFeedActive()) {
+    // A live mix stream is not enough: if the AudioPlayer behind it has gone
+    // Idle (its resource ended), resuming it plays nothing while the feed still
+    // accepts PCM. That state survived every "repair" and was only fixed by a
+    // manual skip (2026-12-16: 7 minutes of silence on one track). Rebuild the
+    // stream whenever either half is not live.
+    const streamLive = this.voice.isRawFeedActive();
+    const playerLive = this.voice.isPlayerLive?.() ?? true;
+    if (streamLive && playerLive) {
       // Spotify→Spotify skip: keep the live feed stream so audio doesn't cut
       // out and replay the previous track's tail while the next one loads.
       this.voice.resume();
     } else {
+      if (streamLive && !playerLive) {
+        console.warn('[playback] mix stream was live but the player had gone idle — rebuilding it');
+      }
       this.voice.startStream();
     }
     this.voice.setExpectingPcm(true);
+    // Rebuild immediately when the resampler keeps feeding a stream that
+    // disappeared, instead of waiting for the supervisor's next dry reading.
+    this.voice.setOnFeedOrphaned?.(() => this.onFeedOrphaned());
     if (!this.librespot) return;
     // The bot owns this device's volume. Spotify Connect lets an external
     // client (phone app, web player) change a Connect device's volume directly,
@@ -2120,7 +2136,25 @@ export class PlaybackController {
     });
   }
 
+  /**
+   * The resampler delivered PCM while the mix stream was gone. Rebuild the feed
+   * now rather than waiting for the supervisor's next dry reading; throttled so
+   * a burst of chunks costs one rebuild.
+   */
+  private onFeedOrphaned(): void {
+    const now = Date.now();
+    if (now - this.lastOrphanRepairAt < 5_000) return;
+    const state = this.queue.getState();
+    if (!state.playing || !state.track) return;
+    if (this.voice.isPaused?.()) return;
+    if (!stallRecoveryAllowed(this.voice.isDeckEngaged?.())) return;
+    this.lastOrphanRepairAt = now;
+    console.warn(`[playback] PCM arrived with no mix stream on "${state.track.name}" — rebuilding the feed`);
+    this.startSpotifyFeed();
+  }
+
   private stopSpotifyFeed(): void {
+    this.voice.setOnFeedOrphaned?.(null);
     this.librespot?.setPcmHandler(null);
     // The decoder stream is being torn down; a carried partial frame from it
     // must not prepend itself to the next stream's first chunk.
@@ -2337,7 +2371,8 @@ export class PlaybackController {
       this.resetFeedWatch();
       return;
     }
-    const live = this.voice.hasLiveStream?.() ?? this.voice.isRawFeedActive();
+    const live =
+      (this.voice.hasLiveStream?.() ?? this.voice.isRawFeedActive()) && (this.voice.isPlayerLive?.() ?? true);
     const raw = live ? this.voice.msSinceLastChunk?.() : null;
     // An undefined reading is a transport that cannot measure (no watchdog):
     // treat it as dry rather than assuming audio is flowing.
@@ -2567,6 +2602,12 @@ export class PlaybackController {
     const outgoing = this.queue.getCurrentTrack();
     const wasNatural = this.naturalAdvance;
     if (!this.queue.next()) {
+      // A stray end event after the queue already finished must not re-run the
+      // teardown (it logged "queue ended" five times in 45s on 2026-12-16) and,
+      // worse, bump playGeneration under a track the user had just queued.
+      if (this.queue.isPlayedThrough() && !this.queue.getState().playing) {
+        return;
+      }
       // Genuine end of queue (natural end, or a skip past the last track).
       // Record it so a later add appends and takes over instead of being
       // mistaken for an idle add and inserted at the front.
