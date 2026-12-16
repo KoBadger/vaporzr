@@ -734,7 +734,7 @@ export class PlaybackController {
     const known = next.source === 'local' ? next.filePath : this.streamCache.get(next.uri)?.streamUrl;
     if (!known && next.source === 'spotify') {
       console.log(`[playback] crossfade: sequential fade for "${next.name}" (librespot has one stream)`);
-      this.voice.fadeOutResource(xfadeMs);
+      this.voice.fadeOutResource(xfadeMs, () => this.handoffAfterFade(next));
       return;
     }
     const url = await this.resolveBlendUrl(outgoingUri, next);
@@ -749,7 +749,7 @@ export class PlaybackController {
       // would grab the freshly started incoming resource and mute it — only fade
       // while the outgoing track is still the current one.
       if (this.queue.getCurrentTrack()?.uri === outgoingUri) {
-        this.voice.fadeOutResource(xfadeMs);
+        this.voice.fadeOutResource(xfadeMs, () => this.handoffAfterFade(next));
       }
       return;
     }
@@ -786,6 +786,29 @@ export class PlaybackController {
       `[playback] crossfade: blending "${next.name}" over the last ${(xfadeMs / 1000).toFixed(1)}s` +
         `${ratio !== 1 ? ` (tempo x${ratio.toFixed(3)})` : ''} — next starts ${(this.pendingXfadeSeekMs / 1000).toFixed(1)}s in`,
     );
+  }
+
+  /**
+   * The sequential crossfade has ramped the outgoing track to zero. Hand off
+   * NOW instead of waiting for the end timer: the tail is already inaudible,
+   * so the only thing left between songs is the next track's start latency.
+   */
+  private handoffAfterFade(next: TrackInfo): void {
+    if (this.voice.isPaused?.()) return;
+    if (!this.queue.getState().playing) return;
+    // The cursor can drift while the fade runs; hand off from what is audible.
+    this.resyncCursorToPlaying();
+    const cur = this.playingTrack();
+    if (!cur || cur.uri === next.uri) return;
+    const snap = this.queue.getSnapshot();
+    // A skip or an edit during the fade wins: only hand off to the track that
+    // still follows the one we just faded.
+    if (snap.tracks[snap.currentIndex + 1]?.uri !== next.uri) return;
+    console.log(`[playback] crossfade: tail of "${cur.name}" is inaudible — handing off to "${next.name}" early`);
+    this.naturalAdvance = true;
+    this.next(true);
+    this.naturalAdvance = false;
+    if (this.onTrackEnd) this.onTrackEnd(cur);
   }
 
   /** Spotify tempo (BPM) for a track, best-effort (cached; short timeout). */
@@ -2003,6 +2026,10 @@ export class PlaybackController {
       this.voice.startStream();
     }
     this.voice.setExpectingPcm(true);
+    // A sequential crossfade ramps the shared resource to zero and the resume
+    // path never recreates it, so the next track would start muted. Re-assert
+    // the queue volume on every Spotify start.
+    this.voice.setVolume(this.queue.getState().volume);
     // Rebuild immediately when the resampler keeps feeding a stream that
     // disappeared, instead of waiting for the supervisor's next dry reading.
     this.voice.setOnFeedOrphaned?.(() => this.onFeedOrphaned());
