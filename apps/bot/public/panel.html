@@ -2311,11 +2311,47 @@
             <span class="badge" id="karaoke-badge">closed</span>
           </div>
           <div id="karaoke-status" style="font-size: 12px; color: var(--muted); margin-bottom: 8px">Not running.</div>
+          <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 8px">
+            <div
+              style="flex: 1; height: 6px; border-radius: 3px; background: rgba(255, 255, 255, 0.08); overflow: hidden"
+            >
+              <div
+                id="karaoke-progress-fill"
+                style="display: block; height: 100%; width: 0%; background: #35e0b4"
+              ></div>
+            </div>
+            <span id="karaoke-clock" style="font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums"
+              >0:00 / 0:00</span
+            >
+          </div>
           <div style="display: flex; gap: 6px; flex-wrap: wrap">
             <button id="btn-karaoke-open" class="primary" style="height: 30px; min-width: 96px">Open night</button>
             <button id="btn-karaoke-close" class="mini-btn" style="height: 30px">Close</button>
             <button id="btn-karaoke-screen" class="mini-btn" style="height: 30px">Karaoke screen</button>
-            <button id="btn-karaoke-skip" class="mini-btn" style="height: 30px">Skip turn</button>
+            <button id="btn-karaoke-start" class="mini-btn" data-tip="Start the next singer now (fills an empty stage)">
+              ▶ Start next
+            </button>
+            <button
+              id="btn-karaoke-finish"
+              class="mini-btn"
+              data-tip="End this turn for good and go to the next singer"
+            >
+              Finish turn
+            </button>
+            <button
+              id="btn-karaoke-skip"
+              class="mini-btn"
+              data-tip="Move on now, but this singer keeps a place at the back of the line"
+            >
+              Skip turn
+            </button>
+            <button
+              id="btn-karaoke-autonext"
+              class="mini-btn"
+              data-tip="When on, the next singer starts by themselves. When off, the stage waits for Start next (intros, breaks)"
+            >
+              Auto-next
+            </button>
           </div>
           <div style="display: flex; gap: 6px; margin-top: 6px; flex-wrap: wrap; align-items: center">
             <button id="btn-karaoke-playpause" class="mini-btn" data-tip="Pause or resume the current turn">
@@ -2335,6 +2371,9 @@
             <button class="mini-btn kdeck" data-deck="d">D</button>
             <button id="btn-karaoke-clear" class="mini-btn" data-tip="Empty the sing queue and stop the turn">
               Clear
+            </button>
+            <button id="btn-karaoke-restart" class="mini-btn" data-tip="Restart the current song from the top">
+              ↺ Restart song
             </button>
           </div>
           <div style="display: flex; gap: 6px; margin-top: 6px">
@@ -2363,6 +2402,37 @@
             <button id="btn-karaoke-syncup" class="mini-btn" data-tip="Lyrics later on every screen, 0.25 s">
               Sync +
             </button>
+            <button id="btn-karaoke-keyreset" class="mini-btn" data-tip="Back to the original key">Key 0</button>
+          </div>
+          <div style="display: flex; gap: 8px; margin-top: 6px; flex-wrap: wrap; align-items: center">
+            <span style="font-size: 11px; color: var(--muted)">Lyric sync</span>
+            <input
+              type="range"
+              id="karaoke-sync-slider"
+              min="-5000"
+              max="5000"
+              step="250"
+              value="0"
+              style="flex: 1; min-width: 120px"
+            />
+            <span id="karaoke-sync-val" style="font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums"
+              >0.00s</span
+            >
+            <span style="font-size: 11px; color: var(--muted)">Turn volume</span>
+            <input
+              type="range"
+              id="karaoke-volume"
+              min="0"
+              max="100"
+              step="5"
+              value="100"
+              style="flex: 1; min-width: 90px"
+            />
+            <span
+              id="karaoke-volume-val"
+              style="font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums"
+              >100%</span
+            >
           </div>
           <div id="karaoke-queue" style="font-size: 12px; color: var(--muted); margin-top: 8px; line-height: 1.5"></div>
         </div>
@@ -2960,6 +3030,17 @@
           'btn-karaoke-playpause',
           'btn-karaoke-vocals',
           'btn-karaoke-clear',
+          'btn-karaoke-start',
+          'btn-karaoke-finish',
+          'btn-karaoke-restart',
+          'btn-karaoke-autonext',
+          'btn-karaoke-keyreset',
+          'karaoke-progress-fill',
+          'karaoke-clock',
+          'karaoke-sync-slider',
+          'karaoke-sync-val',
+          'karaoke-volume',
+          'karaoke-volume-val',
           'btn-audio-reset',
         ].forEach(function (id) {
           el[id] = $(id);
@@ -5182,16 +5263,39 @@
         function karaokeStageDeck() {
           return (karaokeState && karaokeState.deck) || 'a';
         }
+        function karaokeMmss(ms) {
+          var s = Math.max(0, Math.round((ms || 0) / 1000));
+          return Math.floor(s / 60) + ':' + (s % 60 < 10 ? '0' : '') + (s % 60);
+        }
         function paintKaraokeTransport() {
           var deck = karaokeStageDeck();
           var slot = karaokeDeckState && karaokeDeckState[deck];
           var playing = !!(slot && slot.playing);
           el['btn-karaoke-playpause'].textContent = playing ? '❚❚ Pause' : '▶ Play';
+          /* Turn progress + clock from the stage deck's live slot. */
+          var pos = slot ? slot.positionMs || 0 : 0;
+          var dur = slot ? slot.durationMs || 0 : 0;
+          el['karaoke-progress-fill'].style.width = dur > 0 ? Math.min(100, (pos / dur) * 100) + '%' : '0%';
+          el['karaoke-clock'].textContent = karaokeMmss(pos) + ' / ' + karaokeMmss(dur);
+          /* Sliders mirror the server values, but never while being dragged. */
+          if (document.activeElement !== el['karaoke-sync-slider'] && karaokeState) {
+            var off = karaokeState.lyricOffsetMs || 0;
+            el['karaoke-sync-slider'].value = String(off);
+            el['karaoke-sync-val'].textContent = (off / 1000).toFixed(2) + 's';
+          }
+          if (document.activeElement !== el['karaoke-volume'] && slot && typeof slot.gain === 'number') {
+            var pct = Math.round(Math.max(0, Math.min(1, slot.gain)) * 100);
+            el['karaoke-volume'].value = String(pct);
+            el['karaoke-volume-val'].textContent = pct + '%';
+          }
           if (karaokeState) {
             el['btn-karaoke-vocals'].textContent = karaokeState.instrumental
               ? '🎤 Vocals OFF (karaoke)'
               : '🎤 Vocals ON';
             el['btn-karaoke-vocals'].classList.toggle('on', !!karaokeState.instrumental);
+            var auto = karaokeState.autoNext !== false;
+            el['btn-karaoke-autonext'].textContent = 'Auto-next: ' + (auto ? 'ON' : 'OFF');
+            el['btn-karaoke-autonext'].classList.toggle('on', auto);
             document.querySelectorAll('.kdeck').forEach(function (b) {
               b.classList.toggle('on', b.getAttribute('data-deck') === deck);
             });
@@ -5202,10 +5306,19 @@
           karaokeState = state;
           el['karaoke-badge'].textContent = state.open ? 'open' : 'closed';
           el['karaoke-badge'].className = 'badge' + (state.open ? '' : ' warn');
+          var upNext = '';
+          if (state.current) {
+            var nxt = (state.entries || []).filter(function (e) {
+              return e.id !== state.current.id;
+            })[0];
+            if (nxt) upNext = ' · Up next: ' + nxt.singer + ' — ' + nxt.title;
+          }
           var now = state.current
             ? 'On stage: ' + state.current.singer + ' — ' + state.current.title
             : state.open
-              ? 'Nobody on stage.'
+              ? state.autoNext === false && (state.entries || []).length
+                ? 'Holding between singers — press ▶ Start next when ready.'
+                : 'Nobody on stage.'
               : 'Not running.';
           var key = state.transpose ? ' · key ' + (state.transpose > 0 ? '+' : '') + state.transpose : '';
           var sync =
@@ -5216,7 +5329,7 @@
             state.open && karaokeVoiceJoined === false
               ? ' · 🔇 bot is not in a voice channel — join one and your queued songs will start'
               : '';
-          el['karaoke-status'].textContent = now + key + sync + voice;
+          el['karaoke-status'].textContent = now + key + sync + upNext + voice;
           paintKaraokeTransport();
           /* Queue as rows with a remove (✕) each: the host runs the night from
              here, so taking someone off must be one tap, not a command. */
@@ -5242,13 +5355,21 @@
                   ? ' 🎚 preparing instrumental…'
                   : '';
             label.textContent = e.singer + ' — ' + e.title + (e.artist ? ' (' + e.artist + ')' : '') + note;
+            row.appendChild(badge);
+            row.appendChild(label);
+            if (!(state.current && e.id === state.current.id)) {
+              var play = document.createElement('button');
+              play.className = 'mini-btn';
+              play.textContent = '▶';
+              play.title = 'Play this singer now (jumps the queue)';
+              play.setAttribute('data-kplay', e.id);
+              row.appendChild(play);
+            }
             var rm = document.createElement('button');
             rm.className = 'mini-btn';
             rm.textContent = '✕';
             rm.title = 'Remove this turn';
             rm.setAttribute('data-kremove', e.id);
-            row.appendChild(badge);
-            row.appendChild(label);
             row.appendChild(rm);
             host.appendChild(row);
           });
@@ -5259,7 +5380,14 @@
           }
         }
         el['karaoke-queue'].addEventListener('click', function (ev) {
-          var id = ev.target && ev.target.getAttribute && ev.target.getAttribute('data-kremove');
+          var t = ev.target;
+          if (!t || !t.getAttribute) return;
+          var playId = t.getAttribute('data-kplay');
+          if (playId) {
+            karaokeAction({ op: 'playnow', entryId: playId });
+            return;
+          }
+          var id = t.getAttribute('data-kremove');
           if (id) karaokeAction({ op: 'remove', entryId: id });
         });
         function karaokeAction(extra) {
@@ -5321,6 +5449,43 @@
         el['btn-karaoke-clear'].onclick = function () {
           karaokeAction({ op: 'clear' });
         };
+        el['btn-karaoke-start'].onclick = function () {
+          karaokeAction({ op: 'start' });
+        };
+        el['btn-karaoke-finish'].onclick = function () {
+          karaokeAction({ op: 'finish' });
+        };
+        el['btn-karaoke-restart'].onclick = function () {
+          var deck = karaokeStageDeck();
+          send({ type: 'deck:control', action: 'cue', deck: deck });
+          send({ type: 'deck:control', action: 'play', deck: deck });
+        };
+        el['btn-karaoke-autonext'].onclick = function () {
+          var auto = !(karaokeState && karaokeState.autoNext !== false);
+          karaokeAction({ op: 'autonext', on: auto });
+        };
+        el['btn-karaoke-keyreset'].onclick = function () {
+          karaokeAction({ op: 'transpose', semitones: 0 });
+        };
+        /* Dragging a slider only previews its label; releasing sends the one
+           shared value (sync) or the stage deck's trim (volume). */
+        el['karaoke-sync-slider'].addEventListener('input', function (ev) {
+          el['karaoke-sync-val'].textContent = (Number(ev.target.value) / 1000).toFixed(2) + 's';
+        });
+        el['karaoke-sync-slider'].addEventListener('change', function (ev) {
+          karaokeAction({ op: 'offset', offsetMs: Number(ev.target.value) || 0 });
+        });
+        el['karaoke-volume'].addEventListener('input', function (ev) {
+          el['karaoke-volume-val'].textContent = ev.target.value + '%';
+        });
+        el['karaoke-volume'].addEventListener('change', function (ev) {
+          send({
+            type: 'deck:control',
+            action: 'gain',
+            deck: karaokeStageDeck(),
+            value: (Number(ev.target.value) || 0) / 100,
+          });
+        });
         document.querySelectorAll('.kdeck').forEach(function (b) {
           b.onclick = function () {
             karaokeAction({ op: 'deck', deck: b.getAttribute('data-deck') });

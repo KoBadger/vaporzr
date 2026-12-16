@@ -79,6 +79,14 @@ export class KaraokeNight {
   private transpose = 0;
   /** Shared lyric-sync nudge (ms), broadcast in state so every screen agrees. */
   private lyricOffsetMs = 0;
+  /** Auto-start the next turn when one ends; off = host presses Start next. */
+  private autoNext = true;
+  /**
+   * A turn ended while auto-next was off, so the room is deliberately holding
+   * between singers. The watcher must not undo that hold; `advance()` (the
+   * host's Start next, an add on an empty stage, a Play now) clears it.
+   */
+  private holding = false;
   private watch: ReturnType<typeof setInterval> | null = null;
   /** Guards against two loads in flight when a skip lands mid-prepare. */
   private loading = false;
@@ -103,6 +111,7 @@ export class KaraokeNight {
       deck: this.deck,
       transpose: this.transpose,
       lyricOffsetMs: this.lyricOffsetMs,
+      autoNext: this.autoNext,
     });
   }
 
@@ -119,6 +128,7 @@ export class KaraokeNight {
   closeNight(): KaraokeState {
     this.open = false;
     this.stopWatch();
+    this.holding = false;
     this.queue.clear();
     this.preparing.clear();
     this.opts.announce?.('🎤 Karaoke is closed. Thanks for singing.');
@@ -136,6 +146,7 @@ export class KaraokeNight {
     this.open = saved.open;
     this.transpose = Math.max(-6, Math.min(6, Math.round(saved.transpose ?? 0)));
     this.lyricOffsetMs = clampLyricOffset(saved.lyricOffsetMs ?? 0);
+    this.autoNext = saved.autoNext !== false;
     if (saved.deck && this.opts.deckAllowed?.(saved.deck) !== false) this.deck = saved.deck;
     if (this.open) {
       this.startWatch();
@@ -196,6 +207,53 @@ export class KaraokeNight {
     return `Skipped **${cur.singer}** — **${cur.title}**.`;
   }
 
+  /**
+   * End the current turn for good and move on. Unlike `skip()`, the singer
+   * does not keep their place — this is "song's done, next singer", whether
+   * the song ended early, ran long, or the host is wrapping up. With nobody
+   * on stage it simply starts the front of the queue.
+   */
+  finish(): string {
+    const cur = this.queue.current();
+    if (!cur) {
+      if (this.queue.size === 0) return 'Nobody is on stage and the queue is empty.';
+      void this.advance();
+      return 'Starting the next singer…';
+    }
+    this.queue.remove(cur.id);
+    void this.advance();
+    return `Finished **${cur.singer}** — **${cur.title}**.`;
+  }
+
+  /**
+   * Jump one queued singer to the front and start them now (the panel row's
+   * ▶). The singer who was on stage keeps their place at the back, exactly as
+   * if skipped — a jump is a host decision, not a punishment.
+   */
+  playNow(id: string): string {
+    const target = this.queue.list().find((e) => e.id === id);
+    if (!target) return 'That turn is already gone.';
+    const cur = this.queue.current();
+    if (cur?.id === id) return `**${target.singer}** is already on stage.`;
+    if (cur) this.queue.requeue(cur.id);
+    this.queue.prioritize(id);
+    void this.advance();
+    return `**${target.singer}** is up next — **${target.title}**.`;
+  }
+
+  /** Auto-next on/off. Turning it on fills a held stage straight away. */
+  setAutoNext(on: boolean): string {
+    this.autoNext = on;
+    if (on) {
+      this.holding = false;
+      this.push();
+      if (this.open && !this.queue.current() && this.queue.size > 0) void this.advance();
+      return 'Auto-next on — singers follow each other automatically.';
+    }
+    this.push();
+    return 'Auto-next off — the next singer waits for Start next.';
+  }
+
   clear(): string {
     this.queue.clear();
     this.preparing.clear();
@@ -245,6 +303,9 @@ export class KaraokeNight {
   /** Load the next turn, if the stage is free. */
   async advance(reason?: string): Promise<string> {
     if (!this.open || this.loading) return '';
+    // Any real start (auto handoff, the host's Start next, an add on an
+    // empty stage) ends the between-singers hold.
+    this.holding = false;
     if (!this.queue.current()) {
       this.push();
     }
@@ -409,6 +470,10 @@ export class KaraokeNight {
       // front of the queue once the stage deck is free and we are audible;
       // a deck that is playing something else (a DJ set) is left alone.
       if (this.queue.size === 0) return;
+      // Holding between singers is a deliberate pause (auto-next off): the
+      // watcher only fills a stage that is empty by accident — a restart, or
+      // the bot regaining its voice channel.
+      if (this.holding) return;
       if (this.opts.voiceReady && !this.opts.voiceReady()) return;
       const slot = this.opts.decks.state()[this.deck];
       if (slot.source && !slot.ended) return;
@@ -423,8 +488,16 @@ export class KaraokeNight {
       // A finished turn leaves the queue. Without this the singer who just sang
       // would still be first in line the next time anyone looked. (An explicit
       // skip requeues instead, because a broken load should not cost a turn.)
+      const finished = cur;
       this.queue.remove(cur.id);
-      void this.advance();
+      if (this.autoNext) {
+        void this.advance();
+      } else if (this.queue.size > 0) {
+        // Hold the stage until the host presses Start next (intros, breaks).
+        this.holding = true;
+        this.opts.announce?.(`🎤 **${finished.singer}** finished. Auto-next is off — press **Start next** when ready.`);
+        this.push();
+      }
     }
   }
 

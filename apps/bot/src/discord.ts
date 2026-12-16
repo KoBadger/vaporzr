@@ -52,6 +52,7 @@ import {
   type MessageReaction,
   type TextBasedChannel,
   type User,
+  type VoiceBasedChannel,
 } from 'discord.js';
 import { generateDependencyReport } from '@discordjs/voice';
 import { config } from '@vaporzr/core/config';
@@ -2010,6 +2011,30 @@ export class DiscordBot {
    *
    * Returns a room-facing reason when it could not join, or null when we are in.
    */
+  /**
+   * The voice channel an interaction's author is singing from. Three sources,
+   * because Discord doesn't always tell us the obvious one: an interaction
+   * sent from a voice channel's text chat carries NO voice state on the
+   * member (that is why `/karaoke` "didn't work in VC chat" — the bot thought
+   * nobody was in voice). So: the member's live voice state, then the cached
+   * member, then the channel the command was typed in when that is itself a
+   * voice channel.
+   */
+  private singerVoiceChannel(
+    interaction: ButtonInteraction | ModalSubmitInteraction | ChatInputCommandInteraction,
+  ): VoiceBasedChannel | null {
+    const guild = interaction.guild;
+    if (!guild) return null;
+    const member = interaction.member;
+    if (member && 'voice' in member && member.voice?.channel) return member.voice.channel;
+    const cached = guild.members.cache.get(interaction.user.id)?.voice?.channel;
+    if (cached) return cached;
+    const typedIn =
+      (interaction.channelId ? guild.channels.cache.get(interaction.channelId) : null) ?? interaction.channel;
+    if (typedIn?.isVoiceBased()) return typedIn;
+    return null;
+  }
+
   private async ensureKaraokeVoice(
     interaction: ButtonInteraction | ModalSubmitInteraction | ChatInputCommandInteraction,
     guildId: string,
@@ -2017,11 +2042,11 @@ export class DiscordBot {
     const session = this.sessionFor(guildId);
     if (session.voice.isConnectionReady()) return null;
     const guild = interaction.guild;
-    const member = interaction.member;
-    if (!guild || !member || !('voice' in member) || !member.voice.channel) {
+    if (!guild) return 'Karaoke needs a server.';
+    const channel = this.singerVoiceChannel(interaction);
+    if (!channel) {
       return 'Join a voice channel first — karaoke plays through the bot in that channel.';
     }
-    const channel = member.voice.channel;
     try {
       await session.voice.join(guild.id, channel.id, guild.voiceAdapterCreator, channel);
       return null;
@@ -2366,6 +2391,19 @@ export class DiscordBot {
           else if (op === 'list') report({ ok: true, message: karaokeQueueText(night.state()) });
           else if (op === 'transpose') report({ ok: true, message: night.setTranspose(Number(msg.semitones ?? 0)) });
           else if (op === 'offset') report({ ok: true, message: night.setLyricOffset(Number(msg.offsetMs ?? 0)) });
+          else if (op === 'start') {
+            // The host's manual handoff: fill an empty stage from the queue.
+            // Voice still gates it inside the night (a silent start would
+            // burn the song), so say so when that is the blocker.
+            const before = night.state().current;
+            void night.advance();
+            report({
+              ok: true,
+              message: before ? 'Already on stage — use Skip or Finish to move on.' : 'Starting the next singer…',
+            });
+          } else if (op === 'finish') report({ ok: true, message: night.finish() });
+          else if (op === 'playnow') report({ ok: true, message: night.playNow(String(msg.entryId ?? '')) });
+          else if (op === 'autonext') report({ ok: true, message: night.setAutoNext(msg.on !== false) });
           else if (op === 'deck') report({ ok: true, message: night.setDeck((msg.deck ?? 'a') as DeckId) });
           else if (op === 'close')
             report({ ok: true, message: night.closeNight().open ? 'Still open.' : 'Karaoke closed.' });
@@ -3364,7 +3402,12 @@ export class DiscordBot {
         const song = interaction.options.getString('song');
         if (!song) {
           // Bare command opens the night as well as showing the card, so what
-          // the card says and what the bot is doing can never disagree.
+          // the card says and what the bot is doing can never disagree. Join
+          // the singer's channel first when we can (including when the
+          // command was typed in a voice channel's chat, which carries no
+          // voice state) so the card doesn't open onto silence; the Join
+          // voice button remains for when this fails.
+          await this.ensureKaraokeVoice(interaction, gid).catch(() => null);
           const night = this.karaokeFor(gid);
           if (!night.isOpen()) night.openNight();
           await interaction.reply(this.karaokeCard(gid));
@@ -7085,8 +7128,13 @@ export class DiscordBot {
           if (!session.voice.isConnectionReady()) {
             // Join the author's channel when there is one; without it the
             // song still queues and waits (see karaokeQueuedNote) instead of
-            // being refused outright.
-            const channel = message.member?.voice?.channel;
+            // being refused outright. Voice state can be missing on a message
+            // typed in a voice channel's own chat, so fall back to the cached
+            // member, then to the channel it was typed in.
+            const channel =
+              message.member?.voice?.channel ??
+              message.guild?.members.cache.get(message.author.id)?.voice?.channel ??
+              (message.channel?.isVoiceBased() ? message.channel : null);
             if (channel) {
               await session.voice.join(gid, channel.id, message.guild!.voiceAdapterCreator, channel).catch(() => {});
             }

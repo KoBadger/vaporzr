@@ -169,17 +169,33 @@ export class KaraokeQueue {
     if (this.currentId === id) this.currentId = null;
   }
 
+  /**
+   * Put one entry at the very front of the rotation (the host's "play this
+   * singer now"). Stamping it earlier than everything else makes its singer
+   * first in the round-robin and the entry their head song, whoever queued
+   * when. Returns false when the entry is gone.
+   */
+  prioritize(id: string): boolean {
+    const hit = this.items.find((e) => e.id === id);
+    if (!hit) return false;
+    hit.addedAt = Math.min(...this.items.map((e) => e.addedAt)) - 1;
+    this.currentId = null;
+    return true;
+  }
+
   state(extra: {
     open: boolean;
     instrumental: boolean;
     deck?: KaraokeEntry['deck'];
     transpose?: number;
     lyricOffsetMs?: number;
+    autoNext?: boolean;
   }): KaraokeState {
     return {
       open: extra.open,
       transpose: extra.transpose ?? 0,
       lyricOffsetMs: extra.lyricOffsetMs ?? 0,
+      autoNext: extra.autoNext ?? true,
       instrumental: extra.instrumental,
       current: this.current(),
       entries: this.list(),
