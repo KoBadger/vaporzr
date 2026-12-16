@@ -70,6 +70,7 @@ describe('Spotify feed supervisor', () => {
     source?: TrackInfo['source'];
     chunkAgeMs?: number | null;
     live?: boolean;
+    playerLive?: boolean;
     paused?: boolean;
     deckEngaged?: boolean;
   }) {
@@ -84,6 +85,7 @@ describe('Spotify feed supervisor', () => {
       source: opts.source ?? 'spotify',
     });
 
+    const orphan: { cb: (() => void) | null } = { cb: null };
     const voice = {
       setOnVoiceReconnect: () => {},
       setFeatureTap: () => {},
@@ -92,6 +94,9 @@ describe('Spotify feed supervisor', () => {
       setSpectrumTap: () => {},
       setStreamDrain: () => {},
       setExpectingPcm: () => {},
+      setOnFeedOrphaned: (cb: (() => void) | null) => {
+        orphan.cb = cb;
+      },
       expectFirstChunkSoon: vi.fn(),
       startStream: vi.fn(),
       resume: vi.fn(),
@@ -104,6 +109,7 @@ describe('Spotify feed supervisor', () => {
       isConnectionReady: () => true,
       isRawFeedActive: () => opts.live ?? true,
       hasLiveStream: () => opts.live ?? true,
+      isPlayerLive: () => opts.playerLive ?? true,
       msSinceLastChunk: () => opts.chunkAgeMs ?? null,
       isPaused: () => opts.paused ?? false,
       isDeckEngaged: () => opts.deckEngaged ?? false,
@@ -122,7 +128,7 @@ describe('Spotify feed supervisor', () => {
     const controller = new PlaybackController(queue, () => {}, voice, librespot);
     const { ff } = fakeResampler();
     (controller as unknown as { resampler: unknown }).resampler = ff;
-    return { controller, queue, voice, librespot, ff };
+    return { controller, queue, voice, librespot, ff, orphan };
   }
 
   const tick = (): void => {
@@ -197,6 +203,33 @@ describe('Spotify feed supervisor', () => {
     internal.feedRepairs = 3;
     internal.repairSpotifyFeed(track, true, 60_000);
     expect(play).toHaveBeenCalledTimes(1);
+  });
+
+  it('rebuilds a live-looking stream whose player went idle', () => {
+    const { voice } = build({ chunkAgeMs: null, live: true, playerLive: false });
+
+    tick();
+    tick();
+    tick();
+
+    // The stream accepts PCM, but the player behind it is Idle: resuming would
+    // keep the room silent, so the repair rebuilds instead.
+    expect(voice.startStream).toHaveBeenCalled();
+    expect(voice.resume).not.toHaveBeenCalled();
+  });
+
+  it('rebuilds the feed as soon as the orphaned-PCM signal fires', () => {
+    const { controller, voice, orphan } = build({ live: false });
+
+    (controller as unknown as { startSpotifyFeed(): void }).startSpotifyFeed();
+    expect(voice.startStream).toHaveBeenCalledTimes(1);
+    expect(orphan.cb).toBeTypeOf('function');
+
+    vi.mocked(voice.startStream).mockClear();
+    orphan.cb?.();
+
+    // No 15s supervisor wait: the feed is rebuilt on the spot.
+    expect(voice.startStream).toHaveBeenCalledTimes(1);
   });
 
   it('stops watching once the queue is cleared', () => {

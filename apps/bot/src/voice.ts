@@ -539,10 +539,27 @@ export class VoiceManager implements AudioTransport {
   }
   /** Rate-limited diagnostic for "deck feeding into a stream that was torn down". */
   private lastNoStreamWarnAt = 0;
+  /** Rate-limited rebuild request when PCM arrives with no mix stream. */
+  private lastOrphanedAt = 0;
+  private onFeedOrphaned?: () => void;
 
   /** Current link state name for logs and /diag ('none' without a connection). */
   connectionStatus(): string {
     return this.connection?.state.status ?? 'none';
+  }
+
+  /**
+   * True while the AudioPlayer has a resource that is not Idle. A live stream
+   * with an Idle player is the silent-but-"healthy" state the feed supervisor
+   * must treat as broken: chunks go in, nothing comes out.
+   */
+  isPlayerLive(): boolean {
+    return !!this.player && this.player.state.status !== AudioPlayerStatus.Idle;
+  }
+
+  /** Playback registers this to rebuild the feed when PCM arrives with no stream. */
+  setOnFeedOrphaned(cb: (() => void) | null): void {
+    this.onFeedOrphaned = cb ?? undefined;
   }
 
   getChannelId(): string | null {
@@ -792,6 +809,13 @@ export class VoiceManager implements AudioTransport {
         if (newState.status === AudioPlayerStatus.Idle) {
           const endedResource = (oldState as { resource?: AudioResource | undefined }).resource;
           if (endedResource === this.resource) {
+            // Name the teardown instead of leaving a silent stream behind: this
+            // is the moment the mix stream stops being playable.
+            if (this.expectingPcm) {
+              console.warn(
+                '[voice] audio player went Idle while PCM was expected — the mix stream is no longer playing',
+              );
+            }
             this.stream = null;
             this.resource = null;
           }
@@ -2835,6 +2859,13 @@ export class VoiceManager implements AudioTransport {
       // "playing on the panel, silent in voice" symptom. Warn once per 30s.
       if (!this.stream && this.expectingPcm) {
         const now = Date.now();
+        // Ask playback to rebuild the stream right away. Waiting for the 5s
+        // supervisor tick plus its confirm window left the room silent for
+        // 15-20s after every lost stream (2026-12-16: 7 minutes on one track).
+        if (now - this.lastOrphanedAt > 5_000) {
+          this.lastOrphanedAt = now;
+          this.onFeedOrphaned?.();
+        }
         if (now - this.lastNoStreamWarnAt > 30_000) {
           this.lastNoStreamWarnAt = now;
           console.warn(

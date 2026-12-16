@@ -38,6 +38,14 @@ export interface AudioTransport {
   msSinceLastChunk?(): number | null;
   /** True while the transport is paused by the user. */
   isPaused?(): boolean;
+  /**
+   * True while the underlying audio player can still play (it has a resource
+   * that is not Idle). A live mix stream with an Idle player accepts PCM and
+   * makes no sound - the feed looks healthy while the room is silent.
+   */
+  isPlayerLive?(): boolean;
+  /** Called when PCM arrives while the mix stream is gone, so playback can rebuild it. */
+  setOnFeedOrphaned?(cb: (() => void) | null): void;
   /** Drop a queued SFX/TTS overlay (the DJ soundboard was switched off). */
   clearSfxOverlay?(): void;
   /** Current playback position in ms, derived from the feed. */
