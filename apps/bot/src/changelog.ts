@@ -21,7 +21,7 @@ export const WHATS_NEW: WhatsNew = {
   items: [
     {
       title: 'Playlists play next',
-      body: 'Pasting a playlist link into V@p queues it right after the current song instead of the end.',
+      body: 'Playlists queue right after the current song, and single requests jump ahead while a playlist is still queued.',
     },
     {
       title: 'The queue editor reaches everything',

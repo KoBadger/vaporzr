@@ -3480,7 +3480,8 @@ export class DiscordBot {
           await interaction.editReply('Give a track name/link, or attach an audio/video file.');
         } else if (isUrlPlayInput(query)) {
           const tracks = await resolvePlayInput(query);
-          if (this.userQueueMode(s) === 'insert') await this.insertToQueue(interaction, tracks);
+          const isPlaylist = tracks.length > 1;
+          if (this.userQueueMode(s) === 'insert' || isPlaylist) await this.insertToQueue(interaction, tracks);
           else await this.addToQueue(interaction, tracks);
         } else {
           await this.presentSearch(interaction, query);
@@ -5379,10 +5380,10 @@ export class DiscordBot {
               if (isUrlPlayInput(args)) {
                 const tracks = await resolvePlayInput(args);
                 // A pasted playlist lands right after the current track, like
-                // V@insert, instead of behind everything already queued: a
-                // 25-track playlist appended to a busy queue is effectively
-                // lost. Single tracks keep the normal end-of-queue placement
-                // (or the server's insert mode, as before).
+                // V@insert, instead of behind everything already queued. A
+                // single request does the same while a playlist is still
+                // queued (see userQueueMode) so it is not a whole playlist
+                // away; with a normal queue it keeps the usual tail placement.
                 const isPlaylist = tracks.length > 1;
                 if (this.userQueueMode(s) === 'insert' || isPlaylist) await this.insertToQueueMsg(message, tracks);
                 else await this.addToQueueMsg(message, tracks);
@@ -9845,9 +9846,11 @@ export class DiscordBot {
 
   /** When autoplay/Endless Wave is on, user picks should jump ahead of the
    *  autoplay fills (insert right after the current track) instead of landing
-   *  behind them. With autoplay off, normal append behaviour is kept. */
+   *  behind them. The same applies while a playlist batch is still queued:
+   *  someone asking for one song should hear it next, not after the whole
+   *  playlist. With a normal queue, append behaviour is kept. */
   private userQueueMode(s: Session): 'queue' | 'insert' {
-    return EW.isAutoActive(s.endlessWave) ? 'insert' : 'queue';
+    return EW.isAutoActive(s.endlessWave) || s.queue.hasQueuedPlaylist() ? 'insert' : 'queue';
   }
 
   private async presentSearch(target: Message | ChatInputCommandInteraction, query: string): Promise<void> {

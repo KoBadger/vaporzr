@@ -31,6 +31,12 @@ export function trackKey(t: { name?: string; artists?: string[] }): string {
   return `${name}|${artist}`;
 }
 
+function stampTrack(track: Omit<TrackInfo, 'addedBy' | 'addedAt'>, requestedBy: string, playlist = false): TrackInfo {
+  const item: TrackInfo = { ...track, addedBy: requestedBy, addedAt: Date.now() };
+  if (playlist) item.fromPlaylist = true;
+  return item;
+}
+
 export class QueueManager {
   private tracks: TrackInfo[] = [];
   private currentIndex = -1;
@@ -241,6 +247,9 @@ export class QueueManager {
     this.clearPlayedThrough();
     const addedIndex = this.tracks.length;
     const isBackground = requestedBy === 'endless-wave';
+    // A multi-track batch came from a playlist / saved vibe; tag it so later
+    // single user requests can jump ahead of it instead of tailing it.
+    const isPlaylist = tracks.length > 1;
     if (!isBackground) this.disarmRepeat();
     if (this.state.shuffle && this.tracks.length > 0 && !isBackground) {
       // Same placement as a single user add (and insertUserBatch): after the
@@ -256,7 +265,7 @@ export class QueueManager {
         }
         at = i + 1;
       }
-      const items = tracks.map((t) => ({ ...t, addedBy: requestedBy, addedAt: Date.now() }));
+      const items = tracks.map((t) => stampTrack(t, requestedBy, isPlaylist));
       this.tracks.splice(at, 0, ...items);
       if (this.currentIndex === -1) this.currentIndex = 0;
       // The shuffle branch must honour the same cold-start/finished-queue rule
@@ -268,7 +277,7 @@ export class QueueManager {
       this.totalEnqueued += items.length;
       this.emitQueue();
     } else {
-      for (const t of tracks) this.tracks.push({ ...t, addedBy: requestedBy, addedAt: Date.now() });
+      for (const t of tracks) this.tracks.push(stampTrack(t, requestedBy, isPlaylist));
       if (this.currentIndex === -1) this.currentIndex = 0;
       // Only establish the cursor on a cold start or after a genuine finish —
       // an ordinary idle add must not walk it forward (see advanceToAdded).
@@ -284,7 +293,10 @@ export class QueueManager {
   /** Insert tracks right after the currently-playing track (or at the front if nothing is playing). */
   insertAfterCurrent(tracks: Omit<TrackInfo, 'addedBy' | 'addedAt'>[], requestedBy: string): void {
     const insertAt = this.currentIndex === -1 ? 0 : this.currentIndex + 1;
-    const items = tracks.map((t) => ({ ...t, addedBy: requestedBy, addedAt: Date.now() }));
+    // Only a multi-track batch is a playlist; a single request inserted next
+    // to an already-queued playlist stays a normal single track.
+    const isPlaylist = tracks.length > 1;
+    const items = tracks.map((t) => stampTrack(t, requestedBy, isPlaylist));
     this.tracks.splice(insertAt, 0, ...items);
     if (this.currentIndex === -1) this.currentIndex = 0;
     // If nothing is playing, jump to the inserted tracks so the user hears what
@@ -315,6 +327,14 @@ export class QueueManager {
     if (!this.state.playing && this.currentIndex >= 0) this.currentIndex = at;
     this.totalEnqueued += items.length;
     this.emitQueue();
+  }
+
+  /** True while any track from a playlist batch is still current or upcoming.
+   *  Single user requests use this to jump ahead (like insert) instead of
+   *  landing behind the rest of a long playlist. */
+  hasQueuedPlaylist(): boolean {
+    const start = Math.max(0, this.currentIndex);
+    return this.tracks.slice(start).some((t) => t.fromPlaylist === true);
   }
 
   /** Replace the upcoming slice with the same tracks in a new order (matched by
