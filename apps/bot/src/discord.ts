@@ -1243,6 +1243,8 @@ export class DiscordBot {
         lastTextChannel?: Record<string, string>;
         weaselVj?: string[];
         weaselListen?: string[];
+        videoCardsOff?: string[];
+        videoCardMessage?: Record<string, { channelId: string; messageId: string }>;
       };
       for (const [k, v] of Object.entries(d.panels ?? {})) this.panels.set(k, v);
       for (const [k, v] of Object.entries(d.npMessages ?? {})) this.npMessages.set(k, v);
@@ -1251,6 +1253,8 @@ export class DiscordBot {
       for (const [k, v] of Object.entries(d.lastTextChannel ?? {})) this.lastTextChannel.set(k, v);
       for (const g of d.weaselVj ?? []) this.weaselVjGuilds.add(g);
       for (const g of d.weaselListen ?? []) this.weaselListenGuilds.add(g);
+      for (const g of d.videoCardsOff ?? []) this.videoCardsOff.add(g);
+      for (const [k, v] of Object.entries(d.videoCardMessage ?? {})) this.videoCardMessage.set(k, v);
       const n = this.panels.size + this.npMessages.size + this.miniNp.size;
       if (n) console.log(`[vaporzr] restored ${n} panel/now-playing registration(s) from disk`);
     } catch (err) {
@@ -1277,6 +1281,8 @@ export class DiscordBot {
         lastTextChannel: Object.fromEntries(this.lastTextChannel),
         weaselVj: [...this.weaselVjGuilds],
         weaselListen: [...this.weaselListenGuilds],
+        videoCardsOff: [...this.videoCardsOff],
+        videoCardMessage: Object.fromEntries(this.videoCardMessage),
       };
       await fs.mkdir(config.dataDir, { recursive: true });
       await fs.writeFile(this.panelsFile(), JSON.stringify(obj), 'utf8');
@@ -13728,9 +13734,16 @@ export class DiscordBot {
         else this.videoCardsOff.add(gid);
       }
       const active = !this.videoCardsOff.has(gid);
+      if (!active) {
+        // Hide the card that is already sitting in the channel instead of
+        // leaving it there until the next (now suppressed) track change.
+        this.videoCardPosted.delete(gid);
+        await this.deleteVideoCardMessage(gid);
+      }
+      this.scheduleSavePanels();
       return active
         ? '🎬 **Video cards are ON** — when the track has a real label/artist video I post it, one card at a time (the previous is replaced). (`V@h videos off` to stop)'
-        : '🔇 **Video cards are OFF** — no more video posts on track changes.';
+        : '🔇 **Video cards are OFF** — I removed the current card and will not post more on track changes.';
     }
 
     // 1. `v@h vj [on|off]` — toggle automatic spoken AMOK 9000 VJ intros on track changes
@@ -14130,6 +14143,17 @@ export class DiscordBot {
     }
   }
 
+  /** Delete the guild's currently tracked video card (if any) and forget it. */
+  private async deleteVideoCardMessage(gid: string): Promise<void> {
+    const previous = this.videoCardMessage.get(gid);
+    if (!previous) return;
+    this.videoCardMessage.delete(gid);
+    const channel = this.client?.channels?.cache?.get(previous.channelId);
+    if (!channel || !channel.isTextBased() || !('messages' in channel)) return;
+    const old = await channel.messages.fetch(previous.messageId).catch(() => null);
+    await old?.delete().catch(() => {});
+  }
+
   private async maybeAttachVideo(s: Session, track: TrackInfo): Promise<void> {
     const gid = s.guildId;
     if (!gid) return;
@@ -14176,14 +14200,7 @@ export class DiscordBot {
       if (!channel || !channel.isTextBased() || !('send' in channel)) return;
       // One card per guild: drop the previous one first so a long set leaves a
       // single video in the channel instead of a wall of thumbnails.
-      const previous = this.videoCardMessage.get(gid);
-      if (previous) {
-        this.videoCardMessage.delete(gid);
-        if (previous.channelId === channelId) {
-          const old = await channel.messages.fetch(previous.messageId).catch(() => null);
-          await old?.delete().catch(() => {});
-        }
-      }
+      await this.deleteVideoCardMessage(gid);
       const lore = this.ewTrackLore.get(track.uri);
       const intro = lore
         ? `${track.name} — ${lore}`
@@ -14199,9 +14216,19 @@ export class DiscordBot {
       try {
         const sent = (await (channel as { send: (o: unknown) => Promise<unknown> }).send({ embeds: [embed] })) as {
           id?: string;
+          delete?: () => Promise<unknown>;
         };
+        // Toggled off while the post was in flight: remove it instead of
+        // leaving a card behind with the switch already OFF.
+        if (this.videoCardsOff.has(gid)) {
+          if (sent?.delete) await sent.delete().catch(() => {});
+          return;
+        }
         this.videoCardPosted.set(gid, track.uri);
-        if (sent?.id) this.videoCardMessage.set(gid, { channelId, messageId: sent.id });
+        if (sent?.id) {
+          this.videoCardMessage.set(gid, { channelId, messageId: sent.id });
+          this.scheduleSavePanels();
+        }
         console.log(`[video-card] ${track.name} → ${match.id}`);
       } catch {
         /* missing send permission is not worth a warning per track */
