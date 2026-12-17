@@ -3151,7 +3151,7 @@ export class DiscordBot {
     if (chosen.length === 0) return;
     const newOnes = s.queue.filterNew(chosen);
     if (newOnes.length === 0) return;
-    newOnes.forEach((t) => s.queue.enqueue(t, 'mood-flow'));
+    newOnes.forEach((t) => s.queue.insertUserBatch([t], 'mood-flow'));
     console.log(`[mood-flow] queued "${newOnes[0].name}" for seed "${seed}"`);
     const st = s.queue.getState();
     if (!st.playing && s.voice.isJoined()) void s.playback.play().catch(() => {});
@@ -3175,7 +3175,7 @@ export class DiscordBot {
     if (picks.length === 0) picks = await searchYoutube(seed, 5).catch(() => [] as ResolvedTrack[]);
     if (picks.length === 0) return `🔎 Couldn't find anything for “${seed}”.`;
     this.setAutoplayMode(s, 'smart');
-    const failed = await this.playTracks(s, picks.slice(0, 5), 'vibe-dj', ensureJoined);
+    const failed = await this.playTracks(s, picks.slice(0, 5), 'vibe-dj', ensureJoined, 'insert');
     const tag = weather ? ` (${weather})` : '';
     return `🎧 **Vibe DJ** — queued ${picks.length} track${picks.length === 1 ? '' : 's'} for “**${seed}**”${tag}. Endless Wave is on to keep the mood going.${failed ? `\n⚠️ ${failed}` : ''}`;
   }
@@ -3230,7 +3230,7 @@ export class DiscordBot {
       const fresh = recs.filter((t) => !queued.has(`${t.name.toLowerCase()}|${(t.artists[0] ?? '').toLowerCase()}`));
       const picks = (fresh.length ? fresh : recs).slice(0, parsed.count);
       this.setAutoplayMode(s, 'smart');
-      const failed = await this.playTracks(s, picks, 'vibe-dj', ensureJoined);
+      const failed = await this.playTracks(s, picks, 'vibe-dj', ensureJoined, 'insert');
       const understood = [...parsed.matched, ...parsed.genres.map((g) => `+${g}`)].join(' · ');
       return (
         `🎧 **Vibe DJ** — heard: **${understood || 'the mood'}**${seedName ? `, seeded from **${seedName}**` : ''}.` +
@@ -5373,7 +5373,13 @@ export class DiscordBot {
             const run = async (): Promise<void> => {
               if (isUrlPlayInput(args)) {
                 const tracks = await resolvePlayInput(args);
-                if (this.userQueueMode(s) === 'insert') await this.insertToQueueMsg(message, tracks);
+                // A pasted playlist lands right after the current track, like
+                // V@insert, instead of behind everything already queued: a
+                // 25-track playlist appended to a busy queue is effectively
+                // lost. Single tracks keep the normal end-of-queue placement
+                // (or the server's insert mode, as before).
+                const isPlaylist = tracks.length > 1;
+                if (this.userQueueMode(s) === 'insert' || isPlaylist) await this.insertToQueueMsg(message, tracks);
                 else await this.addToQueueMsg(message, tracks);
               } else {
                 await this.presentSearch(message, args);
@@ -5709,7 +5715,10 @@ export class DiscordBot {
         case 'qa':
         case 'qadjust': {
           if (!canUse('remove')) return void (await deny());
-          await message.reply(this.qaView(s));
+          // Optional 1-based track number: jump straight into the editor for
+          // that track instead of paging to it.
+          const n = Number(args.trim());
+          await message.reply(this.qaView(s, Number.isFinite(n) && n >= 1 ? { selected: Math.round(n) - 1 } : {}));
           break;
         }
 
@@ -5836,7 +5845,8 @@ export class DiscordBot {
           break;
         }
 
-        case 'mood': {
+        case 'mood':
+        case 'vibe': {
           if (!canUse('mood')) return void (await deny());
           if (!message.guildId) return void (await message.reply('Must be used in a server.'));
           const a = args.trim();
@@ -6070,12 +6080,6 @@ export class DiscordBot {
                 ' `V@npchannel off` to stop it.',
             );
           }
-          break;
-        }
-
-        case 'vibe': {
-          if (!canUse('vibe')) return void (await deny());
-          await message.reply(await this.vibeDj(s, args || undefined, () => this.ensureJoinedForMessage(message, s)));
           break;
         }
 
@@ -9334,7 +9338,7 @@ export class DiscordBot {
     start?: number,
   ): {
     embeds: EmbedBuilder[];
-    components: ActionRowBuilder<StringSelectMenuBuilder>[];
+    components: ActionRowBuilder<MessageActionRowComponentBuilder>[];
   } {
     const snap = s.queue.getSnapshot();
     const tracks = snap.tracks;
@@ -9357,7 +9361,7 @@ export class DiscordBot {
       .setTitle(`Queue (${tracks.length}) — showing ${startIdx + 1}–${end}`)
       .setDescription(lines.join('\n') || 'Nothing here yet.')
       .setColor(this.themeColor());
-    const components: ActionRowBuilder<StringSelectMenuBuilder>[] = [];
+    const components: ActionRowBuilder<MessageActionRowComponentBuilder>[] = [];
     if (tracks.length > PAGE) {
       const menu = new StringSelectMenuBuilder()
         .setCustomId('queue_page')
@@ -9398,6 +9402,13 @@ export class DiscordBot {
         components.push(new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(menu));
       }
     }
+    // One entry point for the queue views: V@q lists, this button opens the
+    // per-track editor (V@qa) without remembering a second command.
+    components.push(
+      new ActionRowBuilder<ButtonBuilder>().addComponents(
+        new ButtonBuilder().setCustomId('qa:open').setLabel('Adjust').setEmoji('🎛').setStyle(ButtonStyle.Secondary),
+      ),
+    );
     return { embeds: [embed], components };
   }
 
@@ -10093,16 +10104,20 @@ export class DiscordBot {
    *  no need to work out which queue number is which. */
   private qaView(
     s: Session,
-    opts: { selected?: number; note?: string } = {},
+    opts: { selected?: number; note?: string; page?: number } = {},
   ): { embeds: EmbedBuilder[]; components: ActionRowBuilder<MessageActionRowComponentBuilder>[] } {
     const snap = s.queue.getSnapshot();
     const components: ActionRowBuilder<MessageActionRowComponentBuilder>[] = [];
     const title = '🎛️ Queue adjust';
-    const total = Math.max(0, snap.tracks.length - snap.currentIndex - 1);
-    const upcoming = snap.tracks
-      .map((t, i) => ({ t, i }))
-      .filter(({ i }) => i > snap.currentIndex)
-      .slice(0, 25);
+    const upcomingAll = snap.tracks.map((t, i) => ({ t, i })).filter(({ i }) => i > snap.currentIndex);
+    const total = upcomingAll.length;
+    // Discord caps a select menu at 25 options, so the list is paged. Without
+    // this the queue past the first 25 could never be edited at all - the last
+    // track simply never appeared.
+    const PAGE = 25;
+    const pageCount = Math.max(1, Math.ceil(total / PAGE));
+    const page = Math.max(0, Math.min(pageCount - 1, Math.round(opts.page ?? 0)));
+    const upcoming = upcomingAll.slice(page * PAGE, page * PAGE + PAGE);
     if (upcoming.length === 0) {
       return {
         embeds: [
@@ -10159,6 +10174,24 @@ export class DiscordBot {
         })),
       );
     components.push(new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(menu));
+    if (pageCount > 1) {
+      components.push(
+        new ActionRowBuilder<ButtonBuilder>().addComponents(
+          new ButtonBuilder()
+            .setCustomId(`qa:page:${page - 1}`)
+            .setLabel('Prev')
+            .setEmoji('◀')
+            .setStyle(ButtonStyle.Secondary)
+            .setDisabled(page === 0),
+          new ButtonBuilder()
+            .setCustomId(`qa:page:${page + 1}`)
+            .setLabel('Next')
+            .setEmoji('▶')
+            .setStyle(ButtonStyle.Secondary)
+            .setDisabled(page >= pageCount - 1),
+        ),
+      );
+    }
     return {
       embeds: [
         new EmbedBuilder()
@@ -10166,7 +10199,7 @@ export class DiscordBot {
           .setDescription(
             (opts.note ? `${opts.note}\n\n` : '') +
               'Pick a track below, then **move**, **remove** or **play it now** — no numbers to remember.\n' +
-              `-# ${total} upcoming${total > 25 ? ' · showing the first 25' : ''}`,
+              `-# ${total} upcoming${pageCount > 1 ? ` · page ${page + 1}/${pageCount}` : ''}`,
           )
           .setColor(this.themeColor()),
       ],
@@ -10184,6 +10217,15 @@ export class DiscordBot {
     const s = this.sessionFor(interaction.guildId);
     const parts = interaction.customId.split(':');
     const action = parts[1] ?? '';
+    if (action === 'open') {
+      await interaction.update(this.qaView(s, {})).catch(() => {});
+      return;
+    }
+    if (action === 'page') {
+      const page = Number(parts[2]);
+      await interaction.update(this.qaView(s, { page: Number.isFinite(page) ? page : 0 })).catch(() => {});
+      return;
+    }
     if (action === 'back' || action === 'pick') {
       const val = action === 'pick' ? Number((interaction as StringSelectMenuInteraction).values[0]) : NaN;
       await interaction.update(this.qaView(s, Number.isFinite(val) ? { selected: val } : {})).catch(() => {});
@@ -14052,12 +14094,8 @@ export class DiscordBot {
         if (s.queue.filterNew([hit]).length === 0) continue;
         this.ewTrackLore.set(hit.uri, pick.why);
         EW.markPlayed(s.endlessWave, hit.uri, hit.name, hit.artists);
-        s.endlessWave.generated++;
-        s.endlessWave.runStreak++;
-        if (s.endlessWave.runStreak > s.endlessWave.longestRun) {
-          s.endlessWave.longestRun = s.endlessWave.runStreak;
-        }
-        for (const a of hit.artists ?? []) s.endlessWave.artistSet.add(a.toLowerCase());
+        // The refill loop owns generated/streak bookkeeping for every pick
+        // (this used to increment both here AND there, double-counting).
         console.log(`[endlesswave:ai-dna] picked "${hit.name}" (${pick.why})`);
         return { ...hit, addedBy: 'endless-wave', addedAt: Date.now() };
       }
@@ -14338,18 +14376,29 @@ export class DiscordBot {
         // tracks (seeds) + the next 6 upcoming (so the lookahead buffer and
         // any user-queued tracks are included as seeds and dedup targets).
         const recent = EW.pickContext(snap.tracks, snap.currentIndex, 3, 6);
+        // The AI curator only ever sees titles, so give it the tracks that
+        // actually played - never the upcoming queue entries.
+        const playedRecent = snap.tracks.slice(Math.max(0, snap.currentIndex - 3), snap.currentIndex + 1);
         const failed = new Set<string>();
         let resolved: TrackInfo | null = null;
         if (smart) {
-          resolved = await this.pickAiEndlessWaveTrack(s, recent);
+          // Measured-feature picker first. The LLM curator used to run first and
+          // bypass it entirely, which is how a "smart" wave drifted into songs
+          // that shared nothing with the set but a name in a prompt.
+          const candidate = await EW.pickNextTrack(s.endlessWave, recent, failed, upcoming);
+          if (candidate) {
+            failed.add(candidate.uri);
+            lastPickUri = candidate.uri;
+            const r = await EW.resolveCandidate(candidate);
+            if (r && s.queue.filterNew([r]).length > 0) resolved = r;
+          }
+          if (!resolved) resolved = await this.pickAiEndlessWaveTrack(s, playedRecent);
         }
         for (let attempt = 0; attempt < 3 && !resolved; attempt++) {
           if (!EW.isAutoActive(s.endlessWave)) return;
-          const candidate = smart ? await EW.pickNextTrack(s.endlessWave, recent, failed, upcoming) : null;
-          // Smart can dead-end (recommendations empty, or every candidate is a
-          // dupe / on cooldown). Fall through to the search-based basic picker so
-          // autoplay always queues something instead of stopping the music.
-          const chosen = candidate ?? (await EW.pickBasicTrack(s.endlessWave, recent, failed, upcoming));
+          // The feature-based smart pick was already tried above; this loop is
+          // the guaranteed-progress fallback.
+          const chosen = await EW.pickBasicTrack(s.endlessWave, recent, failed, upcoming);
           if (!chosen) break;
           if (chosen.uri === lastPickUri) {
             // Same pick twice in one pass — dedup inputs are blind (e.g. a
