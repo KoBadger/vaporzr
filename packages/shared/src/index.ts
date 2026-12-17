@@ -30,6 +30,10 @@ export interface TrackInfo {
   addedBy: string;
   addedById?: string;
   addedAt: number;
+  /** Queued as part of a multi-track batch (a playlist), not requested alone.
+   *  While such a track is still current or upcoming, single requests jump
+   *  ahead of it so a listener does not wait out the whole playlist. */
+  fromPlaylist?: boolean;
 }
 
 export interface PlaybackState {
