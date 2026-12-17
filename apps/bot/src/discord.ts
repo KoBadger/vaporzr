@@ -56,6 +56,7 @@ import {
 import { generateDependencyReport } from '@discordjs/voice';
 import { config } from '@vaporzr/core/config';
 import { getCrossfadeMs, setCrossfadeMs } from './crossfadeStore.js';
+import { WHATS_NEW } from './changelog.js';
 import { gatewayGoneSilent, gatewayHealth, type GatewayHealth } from './gatewayHealth.js';
 import { getSponsorEnabled, setSponsorEnabled } from './sponsorStore.js';
 import {
@@ -2806,9 +2807,13 @@ export class DiscordBot {
           '`/panel` — live control panel with buttons (server admins)\n' +
           '`/join` — join your VC and start streaming\n\n' +
           'The server owner is **admin** here automatically — use `/perms` to grant roles. Every server has its own isolated queue, which survives reconnects — `/leave` clears it and leaves the voice channel.\n\n' +
-          '**What I keep:** this server’s id and name, its owner id and member count (so the operator knows who added me), ' +
-          'your settings, and the current queue so a restart does not lose the set. Nothing else — nothing is sold or shared. ' +
-          `\`/privacy\` has the full list${policy ? `, also at ${policy}` : ''}.`,
+          '**What I keep:** the server id and name, its owner id and member count (so the operator knows who added me), ' +
+          'your settings, and the current queue so a restart does not lose the set. Nothing else - nothing is sold or shared. ' +
+          `\`/privacy\` has the full list${policy ? `, also at ${policy}` : ''}.` +
+          `\n\n**What's new:**\n${WHATS_NEW.items
+            .slice(0, 3)
+            .map((i) => `• **${i.title}** - ${i.body}`)
+            .join('\n')}`,
       )
       .setColor(this.themeColor())
       .setFooter({ text: 'See /help for the full command list' });

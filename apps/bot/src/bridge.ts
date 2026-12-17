@@ -49,6 +49,7 @@ import { getCrossfadeMs, setCrossfadeMs } from './crossfadeStore.js';
 import { getJamPolicy, setJamPolicy, type JamPolicy } from './jamPolicy.js';
 import { codeFor } from './jamLinks.js';
 import { featureAllowed } from './billing.js';
+import { WHATS_NEW } from './changelog.js';
 import { mintVideoToken } from './videoToken.js';
 import { CrowdVote } from './crowdSkip.js';
 
@@ -2425,6 +2426,7 @@ export class Bridge {
       ambient: s.guildId ? this.perms.getAmbient(s.guildId) : undefined,
       voteSkip: s.guildId ? this.perms.getVoteSkip(s.guildId) : undefined,
       skipForward: s.guildId ? this.perms.getSkipForward(s.guildId) : undefined,
+      whatsNew: WHATS_NEW,
     };
     this.sendToSocket(socket, out);
   }

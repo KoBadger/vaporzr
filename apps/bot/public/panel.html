@@ -2159,6 +2159,17 @@
         </button>
       </div>
 
+      <!-- What's new: one small card per changelog version, dismissed per browser. -->
+      <div class="card" id="whats-new" style="display: none">
+        <div class="row" style="justify-content: space-between; align-items: center">
+          <span class="section-label"
+            >✨ WHAT'S NEW <span id="wn-version" style="color: var(--muted); font-weight: 400"></span
+          ></span>
+          <button id="wn-dismiss" data-tip="Dismiss until the next update">✕</button>
+        </div>
+        <ul id="wn-list" style="margin: 8px 0 0 18px; font-size: 13px; line-height: 1.55"></ul>
+      </div>
+
       <!-- Now playing -->
       <div class="card hero-card" data-tab="np">
         <div id="track">
@@ -3211,6 +3222,39 @@
           }, 3400);
         }
 
+        /* ---------- what's new ---------- */
+        // One small card per changelog version. Built with textContent (the
+        // changelog is ours, but the panel never trusts markup from the wire).
+        function renderWhatsNew(wn) {
+          var box = $('whats-new');
+          if (!box || !wn || !wn.items || !wn.items.length) return;
+          try {
+            if (localStorage.getItem('vz-whatsnew') === wn.version) return;
+          } catch (e) {
+            /* storage unavailable - show it anyway */
+          }
+          $('wn-version').textContent = wn.version;
+          var list = $('wn-list');
+          list.innerHTML = '';
+          wn.items.forEach(function (it) {
+            var li = document.createElement('li');
+            var b = document.createElement('b');
+            b.textContent = it.title;
+            li.appendChild(b);
+            li.appendChild(document.createTextNode(' - ' + it.body));
+            list.appendChild(li);
+          });
+          $('wn-dismiss').onclick = function () {
+            box.style.display = 'none';
+            try {
+              localStorage.setItem('vz-whatsnew', wn.version);
+            } catch (e) {
+              /* ignore */
+            }
+          };
+          box.style.display = '';
+        }
+
         /* ---------- plan ---------- */
         // One /api/billing/status call paints the card: plan, decks, renewal, and
         // whichever of the two buttons applies. With billing unconfigured the
@@ -4227,6 +4271,7 @@
                 render();
                 renderDj();
                 renderWave();
+                renderWhatsNew(msg.whatsNew);
                 refreshPlan();
                 break;
               case 'state:update':

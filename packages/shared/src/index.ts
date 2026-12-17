@@ -559,6 +559,8 @@ export type OutboundMessage =
       ambient?: boolean;
       voteSkip?: boolean;
       skipForward?: boolean;
+      /** Recent bot updates, for the panel's "what's new" card. */
+      whatsNew?: { version: string; items: Array<{ title: string; body: string }> };
     }
   | { type: 'state:update'; state: PlaybackState; guildId?: string }
   /** Who is in the jam: distinct human names across connected clients, plus the
