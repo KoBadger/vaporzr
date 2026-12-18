@@ -284,6 +284,7 @@ it rotates the residential session onto a fresh exit and re-probes in 30s.
 | `AUDIO_NORM_FILTER` | ffmpeg normalize stage (default `alimiter=limit=0.95`; e.g. `loudnorm=I=-14:TP=-1.5:LRA=14`). |
 | `CROSSFADE_OVERLAP=1`, `CROSSFADE_MS` | Enable real crossfade; blend length (default 2000 ms). |
 | `KEEP_PAUSED_QUEUE=1` | Keep paused queues across restarts. |
+| `AUTO_RESUME_PAUSED_QUEUE=1` | Also give kept paused queues one restart-resume attempt (same 15-minute freshness + voice-channel guards as a mid-playback queue). Requires `KEEP_PAUSED_QUEUE=1`; off by default, since a paused queue is usually stale. |
 | `DUCKING=1` | Enable auto voice-activity ducking (or use per-guild `/duckmode`). |
 | `REQUEST_KEY` | Enables the public `/request?key=…` song-request page. |
 | `HEALTHCHECK_PING_URL` | Dead-man's-switch ping every 5 min (healthchecks.io, Uptime Kuma…). |
@@ -293,6 +294,19 @@ it rotates the residential session onto a fresh exit and re-probes in 30s.
 **Web Push:** open the panel and click the 🔔 button to subscribe. `/health` shows
 a `push` subscriber count; the YouTube canary pushes an alert (expired cookies /
 outage) to subscribed browsers in addition to the Discord DM.
+
+### Suno cookie expiry check
+
+An expired `SUNO_COOKIE` makes Suno answer the page fetch with no canonical
+track link, so `V@p <suno link>` fails with *"Could not find the track id in
+that Suno page"* even though the song exists. Public clips need **no** cookie.
+Check the configured cookie (warn threshold defaults to 7 days):
+```sh
+node deploy/check-suno-cookie.mjs --env-file /opt/vaporzr/.env
+```
+Exit codes: `0` healthy (or no cookie), `1` expiring soon, `2` expired/malformed.
+To comment out an expired cookie automatically, add `--auto-disable /opt/vaporzr/.env`,
+then recreate the container with `bash /opt/vps-redeploy.sh`.
 
 ## Data
 
