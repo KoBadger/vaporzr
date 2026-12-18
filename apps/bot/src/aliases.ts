@@ -142,6 +142,9 @@ export const V_ALIASES: Record<string, string> = {
   hal: 'hal',
   amok: 'hal',
   a: 'hal',
+  updates: 'updates',
+  news: 'updates',
+  whatsnew: 'updates',
 };
 
 /** Aliases whose spelling has no `case` of its own in the prefix switch: each
@@ -175,4 +178,6 @@ export const V_DISPATCH_ALIASES: Record<string, string> = {
   amok: 'hal',
   a: 'hal',
   h: 'hal',
+  news: 'updates',
+  whatsnew: 'updates',
 };

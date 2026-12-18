@@ -46,4 +46,14 @@ describe('PermissionsManager guild settings', () => {
     expect(p.getTts('g2')).toBe(false);
     expect(p.getDuckMode('g2')).toBe('off');
   });
+
+  it('lets regular members use /jam, V@jam and /updates by default', () => {
+    const p = new PermissionsManager();
+    expect(p.requiredLevel('jam', 'g')).toBe('user');
+    expect(p.requiredLevel('updates', 'g')).toBe('user');
+    const guild = { id: 'g', ownerId: 'owner' } as unknown as Parameters<PermissionsManager['can']>[1];
+    const member = { id: 'regular', roles: { cache: new Map() } };
+    expect(p.can('jam', guild, member)).toBe(true);
+    expect(p.can('updates', guild, member)).toBe(true);
+  });
 });

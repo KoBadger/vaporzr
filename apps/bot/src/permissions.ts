@@ -106,6 +106,9 @@ const DEFAULT_COMMAND_LEVELS: Record<string, PermissionLevel> = {
   diag: 'user',
   hal: 'user',
   amok: 'user',
+  jam: 'user',
+  updates: 'user',
+  share: 'user',
 };
 
 const LEVEL_RANK: Record<PermissionLevel, number> = { user: 0, mod: 1, admin: 2 };
