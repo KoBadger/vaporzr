@@ -143,6 +143,25 @@ export async function cachedSunoAudio(uuid: string): Promise<string | null> {
   return null;
 }
 
+/**
+ * Fetch Suno media through the configured proxy when one is set. The page and
+ * clip API use proxyFetch; the media download used to go straight out via
+ * safeFetch, which on a datacenter IP fails and pushes playback into the
+ * fragile streaming path. Direct requests keep safeFetch's SSRF guard.
+ */
+function sunoMediaFetch(url: string, init: RequestInit): Promise<Response> {
+  return config.sunoProxy ? proxyFetch(url, init) : safeFetch(url, init);
+}
+
+/** A retry can plausibly fix a dropped connection; 4xx (except 429) and SSRF blocks are terminal. */
+function isTransientMediaError(err: unknown): boolean {
+  if (err instanceof Error) {
+    const m = err.message.toLowerCase();
+    if (/http 4(?!29)\d\d/.test(m) || /refusing to fetch|too many redirects/.test(m)) return false;
+  }
+  return true;
+}
+
 /** Download a Suno clip into the local cache (see cachedSunoAudio). */
 export async function cacheSunoAudio(uuid: string, url: string): Promise<string> {
   // The DRM path already produced a decrypted local file; a local path is not
@@ -157,19 +176,41 @@ export async function cacheSunoAudio(uuid: string, url: string): Promise<string>
   if (existing) return existing;
   const ext = /\.mp3(\?|$)/i.test(url) ? 'mp3' : 'mp4';
   const file = path.join(dir, `${uuid}.${ext}`);
-  const res = await safeFetch(url, { headers: { 'user-agent': UA }, signal: AbortSignal.timeout(60_000) });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  const buf = Buffer.from(await res.arrayBuffer());
-  if (buf.length < 50_000) throw new Error(`suspiciously small (${buf.length} bytes)`);
-  await fs.writeFile(file, buf);
-  // Validate before caching. A partial response writes a file that looks fine
-  // by size but cannot be demuxed; caching it is what turned one interrupted
-  // download into a queue that would not play anything.
-  if (!(await probePlayable(file))) {
+  const attempts = 3;
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    // A previous attempt may have left a partial file behind; never reuse it.
     await fs.rm(file, { force: true }).catch(() => {});
-    throw new Error('downloaded clip is not decodable — discarded');
+    try {
+      const res = await sunoMediaFetch(url, {
+        headers: { 'user-agent': UA },
+        signal: AbortSignal.timeout(25_000),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length < 50_000) throw new Error(`suspiciously small (${buf.length} bytes)`);
+      await fs.writeFile(file, buf);
+      // Validate before caching. A partial response writes a file that looks fine
+      // by size but cannot be demuxed; caching it is what turned one interrupted
+      // download into a queue that would not play anything.
+      if (!(await probePlayable(file))) {
+        await fs.rm(file, { force: true }).catch(() => {});
+        throw new Error('downloaded clip is not decodable — discarded');
+      }
+      return file;
+    } catch (err) {
+      lastErr = err;
+      await fs.rm(file, { force: true }).catch(() => {});
+      if (!isTransientMediaError(err) || attempt === attempts - 1) break;
+      const delayMs = 400 * 2 ** attempt;
+      console.warn(
+        `[suno] clip download failed (${err instanceof Error ? err.message : err}) — ` +
+          `retrying ${attempt + 1}/${attempts - 1} in ${delayMs}ms`,
+      );
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
   }
-  return file;
+  throw lastErr instanceof Error ? lastErr : new Error(`could not cache Suno clip: ${String(lastErr)}`);
 }
 
 /**
