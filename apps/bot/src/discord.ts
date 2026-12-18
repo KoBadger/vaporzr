@@ -525,6 +525,7 @@ const COMMANDS = [
         ),
     ),
   new SlashCommandBuilder().setName('privacy').setDescription('What data the bot stores, and how to remove it'),
+  new SlashCommandBuilder().setName('updates').setDescription("Show what's new and recent improvements in Vaporzr"),
   new SlashCommandBuilder()
     .setName('servers')
     .setDescription('Operator: list every server that has added the bot')
@@ -5036,6 +5037,7 @@ export class DiscordBot {
       }
 
       case 'jam': {
+        if (!this.requireLevel('jam', interaction)) return this.deny(interaction);
         if (!interaction.inGuild()) {
           await interaction.reply({ content: 'Must be used inside a server.', flags: MessageFlags.Ephemeral });
           break;
@@ -5113,6 +5115,12 @@ export class DiscordBot {
 
       case 'privacy': {
         await interaction.reply({ embeds: [this.privacyEmbed()], flags: MessageFlags.Ephemeral });
+        break;
+      }
+
+      case 'updates': {
+        if (!this.requireLevel('updates', interaction)) return this.deny(interaction);
+        await interaction.reply({ embeds: [this.updatesEmbed()] });
         break;
       }
 
@@ -7274,6 +7282,12 @@ export class DiscordBot {
 
         case 'privacy': {
           await message.reply({ embeds: [this.privacyEmbed()] });
+          break;
+        }
+
+        case 'updates': {
+          if (!canUse('updates')) return void (await deny());
+          await message.reply({ embeds: [this.updatesEmbed()] });
           break;
         }
 
@@ -13381,6 +13395,18 @@ export class DiscordBot {
       });
   }
 
+  /** `/updates` and `V@updates`: the same changelog the panel card and welcome show. */
+  private updatesEmbed(): EmbedBuilder {
+    return new EmbedBuilder()
+      .setTitle("✨ What's new in Vaporzr")
+      .setDescription(
+        WHATS_NEW.items.map((i) => `• **${i.title}** — ${i.body}`).join('\n\n') +
+          '\n\n-# Also shown in the panel when a new version ships, and on the welcome card when I join a server.',
+      )
+      .setColor(this.themeColor())
+      .setFooter({ text: `Updates ${WHATS_NEW.version} · V@help for every command` });
+  }
+
   /** `V@privacy` — what is stored, in one screen, with the policy link. */
   private privacyEmbed(): EmbedBuilder {
     const url = this.privacyUrl();
@@ -14929,7 +14955,7 @@ const HELP_CATEGORIES: Array<{ id: string; emoji: string; name: string; blurb: s
       '`/panel` `V@pan` — the in-channel control panel',
       '`/viz` `V@viz` — web visualizer (MilkDrop)',
       '`/listen` — hi-fi listener: raw 48 kHz audio in a browser',
-      '`/jam` `V@jam` — jam invite card (QR + link)',
+      '`/jam` `V@jam` — jam invite card (QR + link) so guests request songs',
       '',
       '**🎨 Looks**',
       '`/theme` `V@th` — colour mood',
@@ -14965,6 +14991,7 @@ const HELP_CATEGORIES: Array<{ id: string; emoji: string; name: string; blurb: s
       '',
       '**🔒 About the bot**',
       '`/privacy` `V@privacy` — what it stores, and how to remove it',
+      '`/updates` `V@updates` — what’s new and recent improvements',
       '`V@servers` — operator: every server that has added it',
       '',
       '**🔧 Maintenance**',

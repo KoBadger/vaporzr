@@ -29,4 +29,13 @@ describe('V@ alias routing', () => {
     expect(V_ALIASES.share).toBe('jam');
     expect(V_DISPATCH_ALIASES.share).toBe('jam');
   });
+
+  it('exposes what’s new as V@updates with news/whatsnew aliases', () => {
+    expect(V_ALIASES.updates).toBe('updates');
+    expect(V_ALIASES.news).toBe('updates');
+    expect(V_ALIASES.whatsnew).toBe('updates');
+    expect(V_DISPATCH_ALIASES.news).toBe('updates');
+    expect(V_DISPATCH_ALIASES.whatsnew).toBe('updates');
+    expect(cases.has('updates')).toBe(true);
+  });
 });
