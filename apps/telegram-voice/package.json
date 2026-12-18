@@ -1,0 +1,26 @@
+{
+  "name": "@vaporzr/telegram-voice",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Opt-in Telegram voice-chat userbot: mirrors Vaporzr's current track into a Telegram group call",
+  "scripts": {
+    "dev": "tsx watch src/main.ts",
+    "start": "tsx src/main.ts",
+    "session": "tsx src/session.ts",
+    "build": "tsc --noEmit",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@arnabxd/ntgcalls-napi": "^0.3.3",
+    "big-integer": "^1.6.48",
+    "teleproto": "^1.234.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.6",
+    "tsx": "^4.19.0",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.0"
+  }
+}

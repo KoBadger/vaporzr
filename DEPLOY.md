@@ -294,6 +294,24 @@ it rotates the residential session onto a fresh exit and re-probes in 30s.
 a `push` subscriber count; the YouTube canary pushes an alert (expired cookies /
 outage) to subscribed browsers in addition to the Discord DM.
 
+## Telegram front ends
+
+Two independent, opt-in processes can attach to the bot; neither is started by
+the deploy workflow.
+
+- **Control bot** (`@vaporzr/telegram`) — commands and the now-playing card.
+  See `apps/telegram/README.md`. Credentials in `apps/telegram/.env`:
+  `TELEGRAM_BOT_TOKEN` (from @BotFather) and `VAPORZR_KEY` (the bot's
+  `SHARE_KEY`/`MASTER_PASSWORD`). Started with the `telegram` compose profile or
+  a separate `docker run` container.
+- **Voice userbot** (`@vaporzr/telegram-voice`) — mirrors the current track into
+  a **Telegram group voice call** using a **real user account**, not a bot.
+  This carries account-safety risk; read `apps/telegram-voice/README.md` first.
+  It needs `TELEGRAM_API_ID`/`TELEGRAM_API_HASH` (my.telegram.org), a session
+  string from `npm run session -w @vaporzr/telegram-voice`, the target
+  `TELEGRAM_VOICE_CHAT_ID`, and `VAPORZR_KEY`. The bot exposes the current
+  stream only through the control-key-gated `/api/stream` endpoint.
+
 ## Data
 
 `/app/data` (linked token store, DJ settings, theme, uploads) is a named volume

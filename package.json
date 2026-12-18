@@ -14,11 +14,12 @@
     "dev:bot": "npm run dev -w @vaporzr/bot",
     "dev:player": "npm run dev -w @vaporzr/player",
     "dev:telegram": "npm run dev -w @vaporzr/telegram",
+    "dev:telegram-voice": "npm run dev -w @vaporzr/telegram-voice",
     "build:bot": "npm run build -w @vaporzr/bot",
     "build:player": "npm run build -w @vaporzr/player",
     "build:spicetify": "npm run build -w @vaporzr/spicetify-app",
     "build": "npm run build:bot && npm run build:player && npm run build:spicetify",
-    "typecheck": "npm run typecheck -w @vaporzr/shared && npm run typecheck -w @vaporzr/core && npm run typecheck -w @vaporzr/bot && npm run typecheck -w @vaporzr/telegram && npm run typecheck -w @vaporzr/player && npm run typecheck -w @vaporzr/spicetify-app",
+    "typecheck": "npm run typecheck -w @vaporzr/shared && npm run typecheck -w @vaporzr/core && npm run typecheck -w @vaporzr/bot && npm run typecheck -w @vaporzr/telegram && npm run typecheck -w @vaporzr/telegram-voice && npm run typecheck -w @vaporzr/player && npm run typecheck -w @vaporzr/spicetify-app",
     "install:spicetify": "npm run install-app -w @vaporzr/spicetify-app",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
@@ -43,6 +44,7 @@
     "ffmpeg-static@*": true,
     "esbuild@*": true,
     "@discordjs/opus@*": false,
-    "core-js@*": false
+    "core-js@*": false,
+    "@arnabxd/ntgcalls-napi@*": true
   }
 }
