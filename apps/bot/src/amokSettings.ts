@@ -28,7 +28,7 @@ export interface AmokSettings {
 }
 
 /** Providers the adapter layer knows how to talk to. */
-const PROVIDERS = new Set(['openrouter', 'openai', 'anthropic', 'groq', 'google', 'vertex']);
+const PROVIDERS = new Set(['openrouter', 'openai', 'anthropic', 'groq', 'google', 'cloudflare', 'vertex']);
 
 let cache: AmokSettings | null = null;
 

@@ -1,5 +1,11 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { amokChat, amokConfigured, amokGroundedFacts, amokProviderChain } from '../amokProvider.js';
+import {
+  amokChat,
+  amokConfigured,
+  amokGroundedFacts,
+  amokProviderAttempts,
+  amokProviderChain,
+} from '../amokProvider.js';
 
 import { rmSync } from 'node:fs';
 
@@ -31,6 +37,10 @@ const KEYS = [
   'GEMINI_API_KEY',
   'GOOGLE_AI_API_KEY',
   'GOOGLE_GENERATIVE_AI_API_KEY',
+  'CLOUDFLARE_API_TOKEN',
+  'CLOUDFLARE_ACCOUNT_ID',
+  'CF_API_TOKEN',
+  'CF_ACCOUNT_ID',
 ] as const;
 
 let saved: Record<string, string | undefined>;
@@ -109,6 +119,72 @@ describe('amokProviderChain', () => {
     process.env.OPENROUTER_API_KEY = 'sk-or-test';
     process.env.AMOK_FALLBACK = 'vertex';
     expect(amokProviderChain()).not.toContain('vertex');
+  });
+
+  it('accepts Cloudflare Workers AI as a non-Google fallback', () => {
+    process.env.AMOK_PROVIDER = 'openrouter';
+    process.env.OPENROUTER_API_KEY = 'sk-or-test';
+    process.env.AMOK_FALLBACK = 'cloudflare';
+    process.env.CLOUDFLARE_ACCOUNT_ID = 'acct-test';
+    process.env.CLOUDFLARE_API_TOKEN = 'cf-test';
+    expect(amokProviderChain()).toEqual(['openrouter', 'cloudflare']);
+  });
+
+  it('skips Cloudflare without an account id or token', () => {
+    process.env.AMOK_PROVIDER = 'openrouter';
+    process.env.OPENROUTER_API_KEY = 'sk-or-test';
+    process.env.AMOK_FALLBACK = 'cloudflare';
+    process.env.CLOUDFLARE_API_TOKEN = 'cf-test';
+    expect(amokProviderChain()).toEqual(['openrouter']);
+    delete process.env.CLOUDFLARE_API_TOKEN;
+    process.env.CLOUDFLARE_ACCOUNT_ID = 'acct-test';
+    expect(amokProviderChain()).toEqual(['openrouter']);
+  });
+
+  it('defaults to Cloudflare when that is the only configured vendor', () => {
+    process.env.CLOUDFLARE_ACCOUNT_ID = 'acct-test';
+    process.env.CLOUDFLARE_API_TOKEN = 'cf-test';
+    expect(amokProviderChain()).toEqual(['cloudflare']);
+  });
+});
+
+describe('cloudflare adapter', () => {
+  it('calls Workers AI and unwraps result.response', async () => {
+    process.env.AMOK_PROVIDER = 'cloudflare';
+    process.env.CLOUDFLARE_ACCOUNT_ID = 'acct-test';
+    process.env.CLOUDFLARE_API_TOKEN = 'cf-test';
+    const calls: Array<{ url: string; auth: string | null; body: unknown }> = [];
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      const headers = init.headers as Record<string, string>;
+      calls.push({ url: String(url), auth: headers.Authorization, body: JSON.parse(String(init.body)) });
+      return new Response(JSON.stringify({ success: true, result: { response: 'Operational.' } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+    try {
+      const reply = await amokChat({ messages: [{ role: 'user', content: 'status?' }] });
+      expect(reply).toBe('Operational.');
+      expect(calls).toHaveLength(1);
+      expect(calls[0]!.url).toContain('/accounts/acct-test/ai/run/');
+      expect(calls[0]!.url).toContain('llama-3.3-70b-instruct-fp8-fast');
+      expect(calls[0]!.auth).toBe('Bearer cf-test');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('records failed providers so /health stops reporting ready while blind', async () => {
+    process.env.AMOK_PROVIDER = 'openrouter';
+    process.env.OPENROUTER_API_KEY = 'sk-or-test';
+    vi.stubGlobal('fetch', async () => new Response('bad key', { status: 401 }));
+    try {
+      await expect(amokChat({ messages: [{ role: 'user', content: 'hi' }] })).rejects.toThrow(/HTTP 401/);
+      const attempts = amokProviderAttempts();
+      expect(attempts.find((a) => a.provider === 'openrouter')).toMatchObject({ ok: false });
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 

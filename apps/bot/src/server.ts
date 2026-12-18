@@ -65,7 +65,7 @@ import {
 } from './access.js';
 import { statsStore } from '@vaporzr/core/stats';
 import { analyticsStore } from '@vaporzr/core/analytics';
-import { amokChat, amokProviderChain } from './amokProvider.js';
+import { amokChat, amokProviderAttempts, amokProviderChain } from './amokProvider.js';
 import { amokSettingsStatus, clearAmokSettings, saveAmokSettings } from './amokSettings.js';
 import { publicBackupStatus } from './backupState.js';
 import { allowedOrigin } from './cors.js';
@@ -365,11 +365,14 @@ export function startServer(sessions: SessionManager, perms: PermissionsManager)
         // all while the weekly job failed five weeks straight, so this is the
         // field an uptime monitor should alert on (stale: true).
         backup: publicBackupStatus(config.dataDir),
-        // Which AI provider AMOK will reach for, and whether one is configured
-        // at all. Names only — never the key or its hint.
+        // Which AI provider AMOK will reach for, whether one is configured, and
+        // the last outcome per provider. `ready` alone stayed true while every
+        // key was returning 401, which read as healthy during an outage. Names
+        // and timestamps only - never the key, hint or upstream error body.
         ai: {
           chain: amokProviderChain(),
           ready: amokProviderChain().length > 0,
+          attempts: amokProviderAttempts(),
         },
         memory: {
           heapUsedMb: Math.round(process.memoryUsage().heapUsed / 1024 / 1024),

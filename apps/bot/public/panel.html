@@ -2378,6 +2378,7 @@
               <option value="anthropic">Anthropic</option>
               <option value="groq">Groq</option>
               <option value="google">Google AI Studio</option>
+              <option value="cloudflare">Cloudflare Workers AI</option>
               <option value="vertex">Vertex (Google ADC)</option>
             </select>
             <input
@@ -2392,7 +2393,8 @@
             <button id="btn-amok-test" class="mini-btn" style="height: 30px">Test</button>
           </div>
           <div style="display: flex; gap: 6px; margin-top: 6px">
-            <input id="amok-model" placeholder="model (optional — blank uses the default)" style="flex: 1" />
+            <input id="amok-model" placeholder="model (optional - blank uses the default)" style="flex: 1" />
+            <input id="amok-fallback" placeholder="fallback (optional, e.g. cloudflare,google)" style="flex: 1" />
             <button id="btn-amok-clear" class="mini-btn">Clear</button>
           </div>
           <div style="font-size: 11px; color: var(--muted); margin-top: 6px">
@@ -2894,6 +2896,7 @@
           'amok-provider',
           'amok-key',
           'amok-model',
+          'amok-fallback',
           'btn-amok-save',
           'btn-amok-test',
           'btn-amok-clear',
@@ -4986,6 +4989,7 @@
           el['amok-badge'].className = 'badge' + (d.ready ? '' : ' warn');
           if (d.provider) el['amok-provider'].value = d.provider;
           el['amok-model'].value = d.model || '';
+          el['amok-fallback'].value = d.fallback || '';
           var bits = [];
           bits.push(chain.length ? 'chain: ' + chain.join(' → ') : 'no provider configured — AMOK answers offline');
           if (d.configured) bits.push('key ' + d.hint);
@@ -5024,6 +5028,7 @@
                 body: JSON.stringify({
                   provider: el['amok-provider'].value,
                   model: el['amok-model'].value.trim(),
+                  fallback: el['amok-fallback'].value.trim(),
                   apiKey: typed,
                 }),
               }).then(function (r) {
@@ -5066,7 +5071,11 @@
             });
         };
         el['btn-amok-save'].onclick = function () {
-          var body = { provider: el['amok-provider'].value, model: el['amok-model'].value.trim() };
+          var body = {
+            provider: el['amok-provider'].value,
+            model: el['amok-model'].value.trim(),
+            fallback: el['amok-fallback'].value.trim(),
+          };
           var key = el['amok-key'].value.trim();
           // Blank means "keep the key already saved" — the field is masked and
           // re-saving the form must not wipe a working credential.
@@ -5106,6 +5115,7 @@
             })
             .then(function (d) {
               el['amok-model'].value = '';
+              el['amok-fallback'].value = '';
               renderAmok(d);
               toast('info', 'Cleared the saved AI provider.');
             })
