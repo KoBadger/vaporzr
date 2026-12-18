@@ -27,11 +27,19 @@ beforeEach(() => {
   }
   delete process.env.OPENROUTER_API_KEY;
   delete process.env.OPENAI_API_KEY;
+  delete process.env.CLOUDFLARE_API_TOKEN;
+  delete process.env.CLOUDFLARE_ACCOUNT_ID;
 });
 
 afterEach(() => {
   vi.unstubAllGlobals();
-  for (const key of [...ENV_KEYS, 'OPENROUTER_API_KEY', 'OPENAI_API_KEY'] as const) {
+  for (const key of [
+    ...ENV_KEYS,
+    'OPENROUTER_API_KEY',
+    'OPENAI_API_KEY',
+    'CLOUDFLARE_API_TOKEN',
+    'CLOUDFLARE_ACCOUNT_ID',
+  ] as const) {
     if (key in saved) {
       if (saved[key] === undefined) delete process.env[key];
       else process.env[key] = saved[key];

@@ -14,7 +14,7 @@
  *
  * Configuration (all optional):
  *
- *   AMOK_PROVIDER   openrouter | openai | anthropic | groq | google | vertex
+ *   AMOK_PROVIDER   openrouter | openai | anthropic | groq | google | cloudflare | vertex
  *   AMOK_MODEL      model id for the primary provider
  *   AMOK_API_KEY    key for the primary provider (else the vendor's own var)
  *   AMOK_FALLBACK   comma-separated providers to try in order
@@ -30,7 +30,7 @@
 
 import { amokSettings } from './amokSettings.js';
 
-export type AmokProviderName = 'openrouter' | 'openai' | 'anthropic' | 'groq' | 'google' | 'vertex';
+export type AmokProviderName = 'openrouter' | 'openai' | 'anthropic' | 'groq' | 'google' | 'cloudflare' | 'vertex';
 
 export interface AmokChatMessage {
   role: 'system' | 'user' | 'assistant';
@@ -108,9 +108,16 @@ function vendorKey(name: string): string {
       return env('GROQ_API_KEY');
     case 'google':
       return env('GEMINI_API_KEY') || env('GOOGLE_AI_API_KEY') || env('GOOGLE_GENERATIVE_AI_API_KEY');
+    case 'cloudflare':
+      return env('CLOUDFLARE_API_TOKEN') || env('CF_API_TOKEN');
     default:
       return '';
   }
+}
+
+/** Cloudflare Workers AI needs the account id alongside the API token. */
+function cloudflareAccountId(): string {
+  return env('CLOUDFLARE_ACCOUNT_ID') || env('CF_ACCOUNT_ID');
 }
 
 /**
@@ -136,6 +143,7 @@ const DEFAULT_MODELS: Record<string, string> = {
   anthropic: 'claude-3-5-haiku-latest',
   groq: 'llama-3.3-70b-versatile',
   google: 'gemini-2.5-flash',
+  cloudflare: '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
   vertex: 'gemini-2.5-flash',
 };
 
@@ -148,7 +156,11 @@ export function amokProviderChain(): string[] {
   const primary = (setting('AMOK_PROVIDER') || '').toLowerCase();
   // With no explicit choice, prefer a non-Google vendor: the usual reason to
   // be reading this file is that Google is the thing that broke.
-  const fallbackDefault = vendorKey('openrouter') ? 'openrouter' : 'vertex,google';
+  const fallbackDefault = vendorKey('openrouter')
+    ? 'openrouter'
+    : vendorKey('cloudflare') && cloudflareAccountId()
+      ? 'cloudflare'
+      : 'vertex,google';
   const chain: string[] = [];
   const push = (name: string) => {
     const n = name.trim().toLowerCase();
@@ -157,6 +169,10 @@ export function amokProviderChain(): string[] {
     // credentials load, so presence in the map is the readiness check.
     if (n === 'vertex') {
       if (adapters.has('vertex')) chain.push(n);
+      return;
+    }
+    if (n === 'cloudflare') {
+      if (keyFor(n) && cloudflareAccountId()) chain.push(n);
       return;
     }
     if (keyFor(n)) chain.push(n);
@@ -360,6 +376,49 @@ function makeGoogleAdapter(): AmokAdapter {
   };
 }
 
+function makeCloudflareAdapter(): AmokAdapter {
+  const endpoint = (model: string) =>
+    `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(cloudflareAccountId())}` +
+    `/ai/run/${encodeURIComponent(model)}`;
+
+  return {
+    async chat(opts) {
+      const res = await fetch(endpoint(modelFor('cloudflare', opts.model)), {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${keyFor('cloudflare')}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          messages: opts.messages,
+          temperature: opts.temperature ?? 0.9,
+          max_tokens: opts.maxTokens ?? 220,
+        }),
+        signal: AbortSignal.timeout(timeoutFor(opts, 25_000)),
+      });
+      if (!res.ok) {
+        const detail = await res.text().catch(() => '');
+        throw new Error(`HTTP ${res.status}: ${detail.slice(0, 180)}`);
+      }
+      const data = (await res.json()) as {
+        success?: boolean;
+        result?: { response?: string };
+        errors?: Array<{ message?: string }>;
+      };
+      if (data.success === false) {
+        const detail = (data.errors ?? [])
+          .map((e) => e.message ?? '')
+          .filter(Boolean)
+          .join('; ');
+        throw new Error(detail || 'Cloudflare Workers AI returned an error');
+      }
+      const text = (data.result?.response ?? '').trim();
+      if (!text) throw new Error('empty completion');
+      return text;
+    },
+  };
+}
+
 /* ------------------------------------------------------- speech recognition */
 
 interface WhisperDialect {
@@ -405,8 +464,22 @@ for (const name of ['openrouter', 'openai', 'groq']) {
 }
 registerAmokAdapter('anthropic', makeAnthropicAdapter());
 registerAmokAdapter('google', makeGoogleAdapter());
+registerAmokAdapter('cloudflare', makeCloudflareAdapter());
 
 /* ------------------------------------------------------------------- calls */
+
+export interface AmokProviderAttempt {
+  provider: string;
+  ok: boolean;
+  at: number;
+}
+
+/** Last result per provider, so `/health` can distinguish "configured" from "answering". */
+const lastAttempts = new Map<string, AmokProviderAttempt>();
+
+export function amokProviderAttempts(): AmokProviderAttempt[] {
+  return [...lastAttempts.values()].sort((a, b) => a.provider.localeCompare(b.provider));
+}
 
 /**
  * Walk the provider chain until one answers.
@@ -429,11 +502,13 @@ export async function amokChat(opts: AmokChatOptions): Promise<string> {
     const started = Date.now();
     try {
       const text = await adapter.chat(opts);
+      lastAttempts.set(name, { provider: name, ok: true, at: Date.now() });
       console.log(
         `[amok-provider] ${name}·${modelFor(name, opts.model)} ok ${Date.now() - started}ms (${opts.label ?? 'chat'})`,
       );
       return text;
     } catch (err) {
+      lastAttempts.set(name, { provider: name, ok: false, at: Date.now() });
       const reason = err instanceof Error ? err.message : String(err);
       errors.push(`${name}: ${reason}`);
       console.warn(`[amok-provider] ${name} failed in ${Date.now() - started}ms: ${reason}`);

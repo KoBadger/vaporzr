@@ -33,6 +33,10 @@ const PROVIDER_ENV = [
   'ANTHROPIC_API_KEY',
   'GROQ_API_KEY',
   'GEMINI_API_KEY',
+  'CLOUDFLARE_API_TOKEN',
+  'CLOUDFLARE_ACCOUNT_ID',
+  'CF_API_TOKEN',
+  'CF_ACCOUNT_ID',
 ] as const;
 
 let saved: Record<string, string | undefined>;
@@ -93,6 +97,11 @@ describe('amokSettings', () => {
     const result = saveAmokSettings({ provider: 'myspace', apiKey: 'x' });
     expect(result.ok).toBe(false);
     expect(amokSettings().provider).toBeUndefined();
+  });
+
+  it('accepts Cloudflare Workers AI as a selectable provider', () => {
+    expect(saveAmokSettings({ provider: 'cloudflare', apiKey: 'cf-test' }).ok).toBe(true);
+    expect(amokSettings().provider).toBe('cloudflare');
   });
 
   it('normalises provider case and trims values', () => {
