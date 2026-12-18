@@ -202,6 +202,26 @@ export class SessionManager {
         );
         return;
       }
+      // Age is checked for every restored queue, not just paused ones: a
+      // mid-playback queue left from days ago is just as stale, and its resume
+      // attempt is already gated to 15 minutes downstream.
+      let fileMtimeMs = 0;
+      try {
+        fileMtimeMs = fs.statSync(file).mtimeMs;
+      } catch {
+        /* ignore — unknown age just means the age gate can't run */
+      }
+      if (config.staleQueueMaxAgeDays > 0 && fileMtimeMs > 0) {
+        const ageDays = (Date.now() - fileMtimeMs) / 86_400_000;
+        if (ageDays > config.staleQueueMaxAgeDays) {
+          s.queue.clear();
+          console.log(
+            `[vaporzr] ignoring stale queue for guild ${guildId} (${restored} track(s), ` +
+              `last touched ${ageDays.toFixed(1)}d ago)`,
+          );
+          return;
+        }
+      }
       console.log(
         `[vaporzr] restored ${restored} queued track(s) for guild ${guildId} (${wasPlaying ? 'was playing' : 'paused, kept'})`,
       );
@@ -223,12 +243,6 @@ export class SessionManager {
       // track back up). Fire-and-forget: the consumer decides whether the
       // interruption is recent enough and the channel is still worth joining.
       if (wasPlaying) {
-        let fileMtimeMs = 0;
-        try {
-          fileMtimeMs = fs.statSync(file).mtimeMs;
-        } catch {
-          /* ignore — unknown age just means the resume age gate can't run */
-        }
         for (const cb of this.restoredPlayingHooks) cb(s, { voiceChannelId: data.voiceChannelId, fileMtimeMs });
       }
     } catch (err) {
