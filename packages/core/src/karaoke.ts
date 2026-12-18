@@ -155,12 +155,32 @@ export class KaraokeQueue {
     this.seq = this.items.length;
   }
 
-  /** Move a singer's remaining song to the back of their own line. */
+  /**
+   * Move a singer's remaining song to the back of their own line — and, by
+   * stamping it later than every other song in the queue, to the back of the
+   * rotation too. The `+1` matters when a skip lands in the same millisecond
+   * as the next singer queued: a tie would leave the order to chance.
+   */
   requeue(id: string, at = Date.now()): void {
     const hit = this.items.find((e) => e.id === id);
     if (!hit) return;
-    hit.addedAt = at;
+    const latest = this.items.reduce((m, e) => Math.max(m, e.addedAt), 0);
+    hit.addedAt = Math.max(at, latest + 1);
     if (this.currentId === id) this.currentId = null;
+  }
+
+  /**
+   * Put one entry at the very front of the rotation (the host's "play this
+   * singer now"). Stamping it earlier than everything else makes its singer
+   * first in the round-robin and the entry their head song, whoever queued
+   * when. Returns false when the entry is gone.
+   */
+  prioritize(id: string): boolean {
+    const hit = this.items.find((e) => e.id === id);
+    if (!hit) return false;
+    hit.addedAt = Math.min(...this.items.map((e) => e.addedAt)) - 1;
+    this.currentId = null;
+    return true;
   }
 
   state(extra: {
@@ -168,10 +188,14 @@ export class KaraokeQueue {
     instrumental: boolean;
     deck?: KaraokeEntry['deck'];
     transpose?: number;
+    lyricOffsetMs?: number;
+    autoNext?: boolean;
   }): KaraokeState {
     return {
       open: extra.open,
       transpose: extra.transpose ?? 0,
+      lyricOffsetMs: extra.lyricOffsetMs ?? 0,
+      autoNext: extra.autoNext ?? true,
       instrumental: extra.instrumental,
       current: this.current(),
       entries: this.list(),
@@ -180,23 +204,32 @@ export class KaraokeQueue {
   }
 
   /**
-   * Round-robin order: one turn per singer, in the order they first joined,
-   * wrapping until every song is placed. The current turn stays first so the
-   * screen and the bot agree on who is up.
+   * Round-robin order: one turn per singer, in the order their *head* song
+   * joined, wrapping until every song is placed. Ordering singers by their
+   * head entry's `addedAt` (rather than by first appearance in the array) is
+   * what makes a skip work: `requeue()` stamps the skipped song "now", so
+   * that singer's head becomes the newest and they fall to the back of the
+   * rotation instead of being picked again instantly. The current turn
+   * stays first so the screen and the bot agree on who is up.
    */
   private ordered(): KaraokeEntry[] {
     const bySinger = new Map<string, KaraokeEntry[]>();
-    const order: string[] = [];
+    const firstSeen = new Map<string, number>();
     for (const entry of this.items) {
       let line = bySinger.get(entry.singerId);
       if (!line) {
         line = [];
         bySinger.set(entry.singerId, line);
-        order.push(entry.singerId);
+        firstSeen.set(entry.singerId, firstSeen.size);
       }
       line.push(entry);
     }
     for (const line of bySinger.values()) line.sort((a, b) => a.addedAt - b.addedAt);
+    const order = [...bySinger.keys()].sort((a, b) => {
+      const headA = bySinger.get(a)?.[0]?.addedAt ?? 0;
+      const headB = bySinger.get(b)?.[0]?.addedAt ?? 0;
+      return headA - headB || (firstSeen.get(a) ?? 0) - (firstSeen.get(b) ?? 0);
+    });
     const out: KaraokeEntry[] = [];
     let placed = true;
     while (placed) {

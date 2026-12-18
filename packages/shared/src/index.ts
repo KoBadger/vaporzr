@@ -296,6 +296,18 @@ export interface KaraokeState {
   open: boolean;
   /** Key change for the whole night, in semitones (0 = original key). */
   transpose: number;
+  /**
+   * Shared lyric-sync nudge in ms, set once by the host and applied by every
+   * screen, so all of them show the same line at the same moment. Absent in
+   * snapshots saved before shared sync existed.
+   */
+  lyricOffsetMs?: number;
+  /**
+   * Whether the next turn starts by itself when the current one ends. Off =
+   * the host presses Start next between singers (intros, breaks). Absent in
+   * snapshots saved before the toggle existed (treated as on).
+   */
+  autoNext?: boolean;
   /** True when the vocal lane is muted for the current turn. */
   instrumental: boolean;
   current: KaraokeEntry | null;
@@ -504,7 +516,7 @@ export type InboundMessage =
       text?: string;
       /** Stem lane name for 'stemGain' (e.g. 'vocals', 'drums', 'music'). */
       lane?: string;
-      /** Sub-action for 'karaoke': add | skip | clear | open | close | remove | list. */
+      /** Sub-action for 'karaoke'. */
       op?:
         | 'add'
         | 'skip'
@@ -513,11 +525,21 @@ export type InboundMessage =
         | 'close'
         | 'remove'
         | 'list'
+        /** Start the front of the queue now (the host's manual handoff). */
+        | 'start'
+        /** End the current turn for good (unlike 'skip', which keeps their place). */
+        | 'finish'
+        /** Jump one queued entry to the front and start it (`entryId`). */
+        | 'playnow'
+        /** Auto-next on/off for the night (`on`). */
+        | 'autonext'
         /** Key change for the night, in `semitones`. */
         | 'transpose'
+        /** Shared lyric-sync nudge for the night, in `offsetMs`. */
+        | 'offset'
         /** Move the stage deck to `deck`. */
         | 'deck';
-      /** Entry id for karaoke 'remove'. */
+      /** Entry id for karaoke 'remove' / 'playnow'. */
       entryId?: string;
       /** Singer display name for karaoke 'add'. */
       singer?: string;
@@ -525,6 +547,8 @@ export type InboundMessage =
       singerId?: string;
       /** Song title or link for karaoke 'add'. */
       title?: string;
+      /** Shared lyric-sync nudge for karaoke 'offset', in ms (-5000..5000). */
+      offsetMs?: number;
       guildId?: string;
     }
   /** Ask for the current deck state (sent on connect). */

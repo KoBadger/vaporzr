@@ -250,4 +250,173 @@ describe('karaoke night', () => {
     await night.advance();
     expect(deck.load).toHaveBeenCalledWith('a', 'One');
   });
+
+  it('a skip hands the stage to the next singer, not a replay', async () => {
+    const { decks, deck, slot } = fakeDecks();
+    deck.load.mockImplementation(async () => {
+      Object.assign(slot, staged({ lanes: ['vocals'], gains: [1] }));
+      return { ok: true, message: 'loaded' };
+    });
+    const night = new KaraokeNight({ decks, onState: () => {} });
+    night.openNight();
+    night.add('Ana', 'web:ana', 'One');
+    await vi.waitFor(() => expect(deck.play).toHaveBeenCalledTimes(1));
+    night.add('Ben', 'web:ben', 'Two');
+    night.skip();
+    await vi.waitFor(() => expect(deck.play).toHaveBeenCalledTimes(2));
+    expect(deck.load).toHaveBeenLastCalledWith('a', 'Two');
+    // Ana keeps her song, at the back of the rotation.
+    expect(night.state().entries.map((e) => e.singer)).toEqual(['Ben', 'Ana']);
+  });
+
+  it('waits for the instrumental when the stage is empty, instead of baking in vocals', async () => {
+    const { decks, deck, slot } = fakeDecks();
+    deck.load.mockImplementation(async () => {
+      Object.assign(slot, staged({ lanes: ['vocals', 'drums'], gains: [1, 1] }));
+      return { ok: true, message: 'loaded' };
+    });
+    let resolvePrep!: (v: 'ready' | 'none') => void;
+    const prepare = vi.fn(
+      () =>
+        new Promise<'ready' | 'none'>((res) => {
+          resolvePrep = res;
+        }),
+    );
+    const night = new KaraokeNight({ decks, onState: () => {}, prepare });
+    night.openNight();
+    night.add('Ana', 'web:ana', 'One');
+    await vi.waitFor(() => expect(prepare).toHaveBeenCalledWith('One'));
+    // Give the fast path every chance to (wrongly) load: it must not.
+    await new Promise((r) => setTimeout(r, 40));
+    expect(deck.load).not.toHaveBeenCalled();
+    expect(night.state().current?.detail).toContain('separating');
+    resolvePrep('ready');
+    await vi.waitFor(() => expect(deck.play).toHaveBeenCalledTimes(1));
+    expect(night.state().instrumental).toBe(true);
+    expect(night.state().current?.stems).toBe('ready');
+  });
+
+  it('stops waiting after the prep budget and plays anyway', async () => {
+    const { decks, deck, slot } = fakeDecks();
+    deck.load.mockImplementation(async () => {
+      Object.assign(slot, staged(null, 'Live take'));
+      return { ok: true, message: 'loaded' };
+    });
+    const prepare = vi.fn(() => new Promise<'ready' | 'none'>(() => {}));
+    const night = new KaraokeNight({ decks, onState: () => {}, prepare, prepWaitMs: 30 });
+    night.openNight();
+    night.add('Ana', 'web:ana', 'One');
+    await vi.waitFor(() => expect(deck.play).toHaveBeenCalledTimes(1), { timeout: 3000 });
+    expect(night.state().current?.detail).toContain('vocals still audible');
+  });
+
+  it('queues without playing while the bot has no voice, then starts when it does', async () => {
+    const { decks, deck, slot } = fakeDecks();
+    deck.load.mockImplementation(async () => {
+      Object.assign(slot, staged({ lanes: ['vocals'], gains: [1] }));
+      return { ok: true, message: 'loaded' };
+    });
+    let audible = false;
+    const night = new KaraokeNight({
+      decks,
+      onState: () => {},
+      watchMs: 10,
+      voiceReady: () => audible,
+    });
+    night.openNight();
+    night.add('Ana', 'web:ana', 'One');
+    await new Promise((r) => setTimeout(r, 60));
+    expect(deck.load).not.toHaveBeenCalled();
+    audible = true;
+    await vi.waitFor(() => expect(deck.play).toHaveBeenCalledTimes(1), { timeout: 3000 });
+    night.dispose();
+  });
+
+  it('carries one shared lyric-sync offset, clamped and restored', () => {
+    const { decks } = fakeDecks();
+    const night = new KaraokeNight({ decks, onState: () => {} });
+    night.setLyricOffset(250);
+    expect(night.state().lyricOffsetMs).toBe(250);
+    night.setLyricOffset(999_999);
+    expect(night.state().lyricOffsetMs).toBe(5000);
+
+    const revived = new KaraokeNight({ decks, onState: () => {} });
+    revived.restore({ ...night.state(), open: true });
+    expect(revived.state().lyricOffsetMs).toBe(5000);
+    revived.dispose();
+  });
+
+  it('finish ends the turn for good and starts the next singer', async () => {
+    const { decks, deck, slot } = fakeDecks();
+    deck.load.mockImplementation(async () => {
+      Object.assign(slot, staged({ lanes: ['vocals'], gains: [1] }));
+      return { ok: true, message: 'loaded' };
+    });
+    const night = new KaraokeNight({ decks, onState: () => {} });
+    night.openNight();
+    night.add('Ana', 'web:ana', 'One');
+    await vi.waitFor(() => expect(deck.play).toHaveBeenCalledTimes(1));
+    night.add('Ben', 'web:ben', 'Two');
+    expect(night.finish()).toContain('Finished **Ana**');
+    await vi.waitFor(() => expect(deck.play).toHaveBeenCalledTimes(2));
+    // Ana is gone entirely (unlike skip, she does not keep her place).
+    expect(night.state().entries.map((e) => e.singer)).toEqual(['Ben']);
+    expect(night.state().current?.singer).toBe('Ben');
+  });
+
+  it('playNow jumps a queued singer to the front and starts them', async () => {
+    const { decks, deck, slot } = fakeDecks();
+    deck.load.mockImplementation(async () => {
+      Object.assign(slot, staged({ lanes: ['vocals'], gains: [1] }));
+      return { ok: true, message: 'loaded' };
+    });
+    const night = new KaraokeNight({ decks, onState: () => {} });
+    night.openNight();
+    night.add('Ana', 'web:ana', 'One');
+    await vi.waitFor(() => expect(deck.play).toHaveBeenCalledTimes(1));
+    night.add('Ben', 'web:ben', 'Two');
+    night.add('Cara', 'web:cara', 'Three');
+    const cara = night.state().entries.find((e) => e.singer === 'Cara')!;
+    expect(night.playNow(cara.id)).toContain('Cara');
+    await vi.waitFor(() => expect(deck.play).toHaveBeenCalledTimes(2));
+    expect(deck.load).toHaveBeenLastCalledWith('a', 'Three');
+    // Cara jumped the queue; Ana (cut off) keeps her place at the back.
+    expect(night.state().entries.map((e) => e.singer)).toEqual(['Cara', 'Ben', 'Ana']);
+  });
+
+  it('auto-next off holds the stage between singers until started', async () => {
+    const { decks, deck, slot } = fakeDecks();
+    deck.load.mockImplementation(async () => {
+      Object.assign(slot, staged({ lanes: ['vocals'], gains: [1] }));
+      return { ok: true, message: 'loaded' };
+    });
+    const night = new KaraokeNight({ decks, onState: () => {}, watchMs: 10 });
+    night.openNight();
+    night.setAutoNext(false);
+    night.add('Ana', 'web:ana', 'One');
+    await vi.waitFor(() => expect(deck.play).toHaveBeenCalledTimes(1));
+    night.add('Ben', 'web:ben', 'Two');
+    slot.ended = true;
+    // Ana leaves, but Ben does NOT start by himself.
+    await vi.waitFor(() => expect(night.state().current).toBeNull());
+    await new Promise((r) => setTimeout(r, 80));
+    expect(deck.play).toHaveBeenCalledTimes(1);
+    expect(night.state().entries.map((e) => e.singer)).toEqual(['Ben']);
+    // The host presses Start next (finish with nobody on stage starts the front).
+    night.finish();
+    await vi.waitFor(() => expect(deck.play).toHaveBeenCalledTimes(2));
+    expect(night.state().current?.singer).toBe('Ben');
+    night.dispose();
+  });
+
+  it('auto-next survives a restore', () => {
+    const { decks } = fakeDecks();
+    const night = new KaraokeNight({ decks, onState: () => {} });
+    night.setAutoNext(false);
+    expect(night.state().autoNext).toBe(false);
+    const revived = new KaraokeNight({ decks, onState: () => {} });
+    revived.restore({ ...night.state(), open: true });
+    expect(revived.state().autoNext).toBe(false);
+    revived.dispose();
+  });
 });

@@ -67,6 +67,29 @@ describe('KaraokeQueue', () => {
     expect(q.list().map((e) => e.title)).toEqual(['A2', 'B1', 'A1']);
   });
 
+  it('moves a skipped single-song singer behind the next singer', () => {
+    const q = new KaraokeQueue();
+    q.add(singer('a', 'A1', 1));
+    q.add(singer('b', 'B1', 2));
+    const turn = q.next();
+    expect(turn?.title).toBe('A1');
+    q.requeue(turn!.id, 3);
+    // Not A1 again: the skip put Ana at the back of the rotation.
+    expect(q.next()?.title).toBe('B1');
+    expect(q.list().map((e) => e.title)).toEqual(['B1', 'A1']);
+  });
+
+  it('prioritizes one entry to the front of the rotation', () => {
+    const q = new KaraokeQueue();
+    q.add(singer('a', 'A1', 1));
+    q.add(singer('b', 'B1', 2));
+    const c1 = q.add(singer('c', 'C1', 3)).entry!;
+    expect(q.prioritize(c1.id)).toBe(true);
+    expect(q.list().map((e) => e.title)).toEqual(['C1', 'A1', 'B1']);
+    expect(q.next()?.title).toBe('C1');
+    expect(q.prioritize('gone')).toBe(false);
+  });
+
   it('removes an entry and forgets it as the current turn', () => {
     const q = new KaraokeQueue();
     const a1 = q.add(singer('a', 'A1', 1)).entry!;
