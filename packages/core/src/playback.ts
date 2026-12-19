@@ -677,7 +677,15 @@ export class PlaybackController {
     // preload only resolves it shortly before it plays, so waiting until the
     // blend to look it up meant it was never there. Resolving early is free:
     // the resolver dedupes by query, so play() reuses this exact result.
-    if (!this.streamCache.has(next.uri) && next.source !== 'local') this.prefetchStream(next);
+    if (!this.streamCache.has(next.uri) && next.source !== 'local') {
+      // prefetchStream deliberately skips Spotify tracks while librespot is
+      // running (the device plays them natively) — but a Spotify→Spotify
+      // blend needs a decodable head, and only the YouTube match provides
+      // one. Warm that explicitly, minutes ahead, so the blend fires instead
+      // of always degrading to the sequential dip.
+      if (next.source === 'spotify') this.prefetchYoutubeMatch(next);
+      else this.prefetchStream(next);
+    }
     const outgoingUri = this.queue.getCurrentTrack()?.uri ?? null;
     const plan = planCrossfade(durationMs, positionMs, this.currentStartOffsetMs, xfadeMs);
     if (!plan) return;
@@ -745,7 +753,7 @@ export class PlaybackController {
     const known = next.source === 'local' ? next.filePath : this.streamCache.get(next.uri)?.streamUrl;
     if (!known && next.source === 'spotify') {
       console.log(`[playback] crossfade: sequential fade for "${next.name}" (librespot has one stream)`);
-      this.voice.fadeOutResource(xfadeMs, () => this.handoffAfterFade(next));
+      this.sequentialFade(next, xfadeMs, outgoingUri);
       return;
     }
     const url = await this.resolveBlendUrl(outgoingUri, next);
@@ -760,7 +768,7 @@ export class PlaybackController {
       // would grab the freshly started incoming resource and mute it — only fade
       // while the outgoing track is still the current one.
       if (this.queue.getCurrentTrack()?.uri === outgoingUri) {
-        this.voice.fadeOutResource(xfadeMs, () => this.handoffAfterFade(next));
+        this.sequentialFade(next, xfadeMs, outgoingUri);
       }
       return;
     }
@@ -797,6 +805,50 @@ export class PlaybackController {
       `[playback] crossfade: blending "${next.name}" over the last ${(xfadeMs / 1000).toFixed(1)}s` +
         `${ratio !== 1 ? ` (tempo x${ratio.toFixed(3)})` : ''} — next starts ${(this.pendingXfadeSeekMs / 1000).toFixed(1)}s in`,
     );
+  }
+
+  /**
+   * No decodable head to blend with (the usual Spotify→Spotify case): ramp
+   * the outgoing track toward silence and hand off the moment it lands. For
+   * a Spotify next track that dip is kept SHORT — at most 900ms, timed to
+   * end at the track's end — because a full-length fade to zero plus
+   * librespot's start latency is the "song dies, quiet gap, next song" the
+   * room hears. The delay only applies when this blend really was armed
+   * near the end (remaining within a few fade windows); anything else
+   * starts the fade now. Never fades a track that is no longer current.
+   */
+  private sequentialFade(next: TrackInfo, xfadeMs: number, outgoingUri: string | null): void {
+    const fadeMs = next.source === 'spotify' ? Math.min(xfadeMs, 900) : xfadeMs;
+    const start = (): void => {
+      if (outgoingUri && this.queue.getCurrentTrack()?.uri !== outgoingUri) return;
+      this.voice.fadeOutResource(fadeMs, () => this.handoffAfterFade(next));
+    };
+    if (next.source !== 'spotify' || fadeMs >= xfadeMs) {
+      start();
+      return;
+    }
+    const outgoing = this.queue.getCurrentTrack();
+    const remaining = (outgoing?.durationMs ?? 0) - (this.queue.getState().positionMs ?? 0);
+    const delay = remaining > fadeMs && remaining < xfadeMs * 3 ? remaining - fadeMs : 0;
+    if (delay > 0) {
+      const t = setTimeout(start, delay);
+      t.unref?.();
+    } else {
+      start();
+    }
+  }
+
+  /**
+   * After a blended handoff onto a Spotify track, seek the device past the
+   * head that was already heard as the overlay — otherwise the intro plays
+   * twice (once from YouTube, once from Spotify). Best-effort: backends
+   * without seek simply replay the head.
+   */
+  private seekAfterCrossfade(xfadeSeekMs: number): void {
+    if (xfadeSeekMs <= 0 || !this.librespot?.seekMs) return;
+    void this.librespot.seekMs(xfadeSeekMs).catch((err: unknown) => {
+      console.warn(`[playback] crossfade seek failed: ${err instanceof Error ? err.message : err}`);
+    });
   }
 
   /**
@@ -1130,6 +1182,12 @@ export class PlaybackController {
     // Measure this track from scratch (see flushLocalFeatures).
     this.featureCollector.reset();
     const generation = ++this.playGeneration;
+    // The queue is taking the sink back. Decks set this flag while they own
+    // the PCM feed, and nothing cleared it when the user returned to the
+    // queue — so stall recovery, the feed supervisor and the orphan rebuild
+    // all stayed disabled and a feed that died at a handoff stayed silent
+    // until someone pressed play again (2026-12-19 live logs).
+    this.voice.setDeckEngaged?.(false);
     this.stopAmbient();
     this.clearSpotifyRetry();
     this.applyAudioFx();
@@ -1138,8 +1196,9 @@ export class PlaybackController {
     // overlay on the outgoing track.
     const xfadeSeek = this.pendingXfadeSeekMs;
     this.pendingXfadeSeekMs = 0;
-    this.currentStartOffsetMs = xfadeSeek > 0 && current.source !== 'spotify' ? xfadeSeek : 0;
-    if (this.currentStartOffsetMs > 0) this.voice.setStreamOffset(this.currentStartOffsetMs);
+    this.currentStartOffsetMs = xfadeSeek > 0 ? xfadeSeek : 0;
+    if (this.currentStartOffsetMs > 0 && current.source !== 'spotify')
+      this.voice.setStreamOffset(this.currentStartOffsetMs);
     if (!this.voice.isJoined()) {
       throw new Error("I'm not in a voice channel. Join one and try again.");
     }
@@ -1231,6 +1290,7 @@ export class PlaybackController {
         }
         this.spotifyRetryAttempts = 0;
         this.seekStallResume(current.uri);
+        this.seekAfterCrossfade(xfadeSeek);
       } catch (err) {
         if (err instanceof SpotifyError && err.status === 404 && this.librespot?.ensureDevice) {
           // Device not registered (usually librespot mid-reconnect). Re-register
@@ -1250,6 +1310,7 @@ export class PlaybackController {
             }
             this.spotifyRetryAttempts = 0;
             this.seekStallResume(current.uri);
+            this.seekAfterCrossfade(xfadeSeek);
           } catch (retryErr) {
             this.stopSpotifyFeed();
             this.voice.stopStream();
@@ -2755,6 +2816,9 @@ export class PlaybackController {
       console.warn('[playback] resume ignored — not in a voice channel');
       return;
     }
+    // Same takeover as play(): resuming the queue means the queue owns the
+    // sink again, so a stale deck flag must not keep recovery disabled.
+    this.voice.setDeckEngaged?.(false);
     // Stall recovery: stream died but voice is still connected — re-play from position.
     // (Position 0 counts too — a track that never produced audio must restart.)
     if (this.voice.isStalled()) {

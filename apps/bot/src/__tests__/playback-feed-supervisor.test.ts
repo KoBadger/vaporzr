@@ -87,7 +87,7 @@ describe('Spotify feed supervisor', () => {
     });
 
     const orphan: { cb: (() => void) | null } = { cb: null };
-    const fade: { cb: (() => void) | null } = { cb: null };
+    const fade: { cb: (() => void) | null; ms: number } = { cb: null, ms: 0 };
     const voice = {
       setOnVoiceReconnect: () => {},
       setFeatureTap: () => {},
@@ -96,11 +96,15 @@ describe('Spotify feed supervisor', () => {
       setSpectrumTap: () => {},
       setStreamDrain: () => {},
       setExpectingPcm: () => {},
+      setAudioFx: () => {},
+      setStreamOffset: () => {},
+      setDeckEngaged: vi.fn(),
       setOnFeedOrphaned: (cb: (() => void) | null) => {
         orphan.cb = cb;
       },
-      fadeOutResource: (_ms: number, cb?: () => void) => {
+      fadeOutResource: (ms: number, cb?: () => void) => {
         fade.cb = cb ?? null;
+        fade.ms = ms;
       },
       setVolume: vi.fn(),
       wasFadedOut: () => opts.fadedOut ?? false,
@@ -128,6 +132,7 @@ describe('Spotify feed supervisor', () => {
       hasPcmHandler: vi.fn(() => false),
       resumeSocket: vi.fn(),
       pauseSocket: vi.fn(),
+      seekMs: vi.fn(async () => {}),
       getPositionMs: () => 30_000,
       getPcmBytes: () => 0,
       setVolume: vi.fn(async () => {}),
@@ -311,5 +316,68 @@ describe('Spotify feed supervisor', () => {
 
     expect((controller as unknown as { feedSupervisor: unknown }).feedSupervisor).toBeNull();
     expect(vi.mocked(librespot.setPcmHandler).mock.calls.length).toBe(callsAfterStop);
+  });
+
+  it('clears a stale deck flag when queue playback starts or resumes', async () => {
+    const { controller, voice } = build({ deckEngaged: true });
+    const internal = controller as unknown as {
+      resolveSpotifyDevice(): Promise<null>;
+      playYoutubeFallback(): Promise<void>;
+    };
+    internal.resolveSpotifyDevice = vi.fn(async () => null);
+    internal.playYoutubeFallback = vi.fn(async () => {});
+
+    const setDeckEngaged = voice.setDeckEngaged as unknown as ReturnType<typeof vi.fn>;
+    await controller.play();
+    expect(setDeckEngaged).toHaveBeenCalledWith(false);
+
+    setDeckEngaged.mockClear();
+    (controller as unknown as { play(): Promise<void> }).play = vi.fn(async () => {});
+    await controller.resume();
+    expect(setDeckEngaged).toHaveBeenCalledWith(false);
+  });
+
+  it('keeps the Spotify sequential fade short instead of a full-length dip to silence', async () => {
+    const { controller, queue, fade } = build({});
+    const nextTrack = queue.getSnapshot().tracks[1];
+
+    await (
+      controller as unknown as { startCrossfade(a: string | null, b: TrackInfo, ms: number): Promise<void> }
+    ).startCrossfade(queue.getCurrentTrack()!.uri, nextTrack, 3000);
+
+    // The blend was armed far from the end (position 30s of 180s), so the
+    // short fade starts now — at 900ms, not the full 3s window.
+    expect(fade.ms).toBe(900);
+    expect(fade.cb).toBeTypeOf('function');
+  });
+
+  it('times the short Spotify fade to land at the end of the outgoing track', async () => {
+    const { controller, queue, fade } = build({});
+    queue.setState({ positionMs: 177_500 }); // 2.5s left of the 180s track
+    const nextTrack = queue.getSnapshot().tracks[1];
+
+    await (
+      controller as unknown as { startCrossfade(a: string | null, b: TrackInfo, ms: number): Promise<void> }
+    ).startCrossfade(queue.getCurrentTrack()!.uri, nextTrack, 2500);
+
+    // Nothing fades yet: the outgoing tail stays at full level until the
+    // last 900ms, so the room does not hear the song die 2.5s early.
+    expect(fade.cb).toBeNull();
+    vi.advanceTimersByTime(1600);
+    expect(fade.ms).toBe(900);
+    expect(fade.cb).toBeTypeOf('function');
+  });
+
+  it('seeks a blended Spotify track past the overlay head, and only then', () => {
+    const { controller, librespot } = build({});
+    const internal = controller as unknown as { seekAfterCrossfade(ms: number): void };
+
+    const seekMs = librespot.seekMs as unknown as ReturnType<typeof vi.fn>;
+    internal.seekAfterCrossfade(2500);
+    expect(seekMs).toHaveBeenCalledWith(2500);
+
+    seekMs.mockClear();
+    internal.seekAfterCrossfade(0);
+    expect(seekMs).not.toHaveBeenCalled();
   });
 });

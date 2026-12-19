@@ -824,6 +824,12 @@ export class VoiceManager implements AudioTransport {
             }
             this.stream = null;
             this.resource = null;
+            // Tell playback right away instead of waiting for the next PCM
+            // chunk to trip the orphaned-feed signal: at a track handoff the
+            // resource can end while the new track's feed is already flowing,
+            // and those chunks were dropped (and logged as orphaned) while
+            // the room heard silence until the supervisor's next tick.
+            if (this.expectingPcm) this.onFeedOrphaned?.();
           } else if (endedResource && endedResource === this.standaloneSfxResource) {
             // A one-shot SFX (or mic drop) played on its own resource while the
             // music stream was not flowing. When it ends, hand the player back
