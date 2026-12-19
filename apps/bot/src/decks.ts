@@ -1236,7 +1236,11 @@ export class DeckController {
 
   /** Take the voice stream over from the queue. */
   private engage(): void {
-    if (this.engaged) return;
+    // A queue play/resume clears the voice-side deck flag (the queue took the
+    // sink back). If that happened, this controller still thinks it is engaged
+    // — falling through re-asserts ownership instead of writing into a stream
+    // the queue now owns.
+    if (this.engaged && this.opts.voice.isDeckEngaged?.()) return;
     try {
       this.opts.pauseQueue();
     } catch {
