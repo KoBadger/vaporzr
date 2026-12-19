@@ -377,9 +377,11 @@ function makeGoogleAdapter(): AmokAdapter {
 }
 
 function makeCloudflareAdapter(): AmokAdapter {
+  // Model ids contain slashes (`@cf/meta/llama-3.3-70b-instruct-fp8-fast`).
+  // `encodeURIComponent` would turn them into `%2F`, which Cloudflare answers
+  // with 7000 "No route for ...", so only the account id gets escaped.
   const endpoint = (model: string) =>
-    `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(cloudflareAccountId())}` +
-    `/ai/run/${encodeURIComponent(model)}`;
+    `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(cloudflareAccountId())}` + `/ai/run/${model}`;
 
   return {
     async chat(opts) {

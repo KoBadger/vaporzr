@@ -1135,10 +1135,64 @@ async function synthClonedHalVoice(text: string): Promise<{ pcm: Buffer; duratio
 }
 
 /**
+ * Cloudflare Workers AI Aura-2 TTS.
+ *
+ * Returns 48 kHz stereo PCM or null. Uses the same account id + API token as
+ * the chat fallback, so a deployment that already configured Cloudflare gets a
+ * voice that keeps working when Google billing is off and Replicate is dead.
+ */
+async function synthCloudflareAuraVoice(
+  text: string,
+  started: number,
+): Promise<{ pcm: Buffer; durationMs: number } | null> {
+  const accountId = (process.env.CLOUDFLARE_ACCOUNT_ID ?? '').trim();
+  const token = (process.env.CLOUDFLARE_API_TOKEN ?? '').trim();
+  if (!accountId || !token) return null;
+  const speaker = (process.env.AMOK_AURA_VOICE ?? '').trim() || 'hermes';
+  try {
+    const res = await fetch(
+      `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/ai/run/@cf/deepgram/aura-2-en`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          text,
+          speaker,
+          encoding: 'linear16',
+          container: 'wav',
+          sample_rate: 24_000,
+        }),
+        signal: AbortSignal.timeout(15_000),
+      },
+    );
+    if (!res.ok) {
+      const detail = await res.text().catch(() => '');
+      console.warn(`[weasel-voice] aura ${res.status}: ${detail.slice(0, 160)}`);
+      return null;
+    }
+    const decoded = await decodeAudioToStereo48k(Buffer.from(await res.arrayBuffer()));
+    if (!decoded) return null;
+    const pcm = softenWeaselPcm(decoded.pcm);
+    console.log(
+      `[weasel-voice] aura·${speaker} · ${Math.round(pcm.length / 192000) / 10}s clip · ${Date.now() - started}ms`,
+    );
+    return { pcm, durationMs: Math.round((pcm.length / (48_000 * 4)) * 1000) };
+  } catch (err) {
+    console.warn(`[weasel-voice] aura failed: ${err instanceof Error ? err.message : err}`);
+    return null;
+  }
+}
+
+/**
  * Synthesize spoken AMOK 9000 audio:
  * 1. Primary: Zero-Shot Voice Cloning (`resemble-ai/chatterbox`) using the HAL
  *    reference clip (`/app/data/hal-voice-ref.wav`).
- * 2. Fallback: Google Cloud TTS (Chirp3 HD by default) with light SSML shaping.
+ * 2. Fallback: Cloudflare Workers AI Aura-2 TTS (Deepgram). Cheap, no Google
+ *    billing, and it survives a Vertex/Cloud-TTS outage.
+ * 3. Last: Google Cloud TTS (Chirp3 HD by default) with light SSML shaping.
  */
 export async function synthWeaselVoice(text: string): Promise<{ pcm: Buffer; durationMs: number } | null> {
   const clean = cleanWeaselSpeechText(text);
@@ -1152,6 +1206,9 @@ export async function synthWeaselVoice(text: string): Promise<{ pcm: Buffer; dur
     );
     return cloned;
   }
+
+  const aura = await synthCloudflareAuraVoice(clean, started);
+  if (aura) return aura;
 
   const projectId = (process.env.AMOK_PROJECT_ID ?? DEFAULT_PROJECT_ID).trim();
   const configured = (process.env.AMOK_TTS_VOICE ?? '').trim();
