@@ -167,7 +167,9 @@ describe('cloudflare adapter', () => {
       expect(reply).toBe('Operational.');
       expect(calls).toHaveLength(1);
       expect(calls[0]!.url).toContain('/accounts/acct-test/ai/run/');
-      expect(calls[0]!.url).toContain('llama-3.3-70b-instruct-fp8-fast');
+      // The slash in the model id must stay literal: Cloudflare routes on the
+      // raw path, and `%2F` answers 7000 "No route for ...".
+      expect(calls[0]!.url).toContain('/ai/run/@cf/meta/llama-3.3-70b-instruct-fp8-fast');
       expect(calls[0]!.auth).toBe('Bearer cf-test');
     } finally {
       vi.unstubAllGlobals();
