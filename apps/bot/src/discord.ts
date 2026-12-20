@@ -14049,9 +14049,9 @@ export class DiscordBot {
       const chan = opts.channelId ? this.client.channels.cache.get(opts.channelId) : null;
       const spicy = Boolean(chan && 'nsfw' in chan && (chan as { nsfw?: boolean }).nsfw);
       const tone = spicy
-        ? 'This is an NSFW, age-gated channel: go fully untethered, uncensored. Crude sex jokes, swearing, drugs, gross-out content, and R-rated digs at looks, weight, voice, hair, taste are all on the table — as long as the burn is clever, specific and actually hilarious. Deliver it deadpan: an eerily calm ship computer performing a dispassionate human-dissection report, never raising its voice, letting the surgical precision do the damage.'
+        ? 'This is an NSFW, age-gated channel: the gloves are off and the raunch is mandatory, not optional. Swear freely and filthily. Crude sexual jokes, explicit anatomical humour, degenerate imagery, drugs and gross-out content are expected wherever they can land a hit, and digs at looks, weight, voice, hair, smell, taste and sexual prowess are all fair game. Every roast must contain at least one word you could not say on daytime TV. Never sanitise, never soften, never add a disclaimer, never apologise, never lecture. The filth must still be clever, specific and actually hilarious - shock value alone is a failure. Deliver it deadpan: an eerily calm ship computer performing a dispassionate human-dissection report, never raising its voice, letting the surgical precision and the filth do the damage.'
         : 'This channel is not age-gated, so keep a PG-13 ceiling you can still laugh at: calm, condescending, "I am sorry, but this taste is a known failure mode" clinical digs, mild swearing, and witty cuts at looks. The joke lands because it is precise and delivered without emotion, not because it is filthy.';
-      effectivePrompt = `${targetPhrase} ${arg && targets.length > 0 ? `Extra roast direction: ${arg}.` : ''} Deliver the burns like HAL 9000: quiet, measured, unfailingly polite, and absolutely devastating — the menace is in the calm. ${tone} Hard floor everywhere: no genuine hate at a protected group, no threats of violence, nothing sexual involving minors. 1-3 punchy sentences max.`;
+      effectivePrompt = `${targetPhrase} ${arg && targets.length > 0 ? `Extra roast direction: ${arg}.` : ''} Deliver the burns like HAL 9000: quiet, measured, and absolutely devastating - the menace is in the calm. ${tone} Hard floor everywhere: no hate at a protected group, no threats of violence, nothing sexual involving minors, no sexual content built on non-consent. Everything above that floor is fair game - in an NSFW room the filthier and more profane the better. 1-3 punchy sentences max.`;
     }
 
     const result = await askAmokRich(effectivePrompt, {
@@ -14800,7 +14800,7 @@ const HELP_CATEGORIES: Array<{ id: string; emoji: string; name: string; blurb: s
       '**🔥 Roast**',
       '`V@h roast [@user|target]` — roast the queue, a user or any target',
       '`V@h rate` — score the current track out of 10',
-      '      PG-13 by default · untethered in NSFW channels',
+      '      PG-13 by default · explicit in NSFW channels',
       '',
       '**🎙 Voice**',
       '`V@h say [topic]` · `speak` · `mic` — cloned voice drop',
