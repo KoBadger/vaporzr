@@ -284,6 +284,10 @@ export class VoiceManager implements AudioTransport {
   private bytesSinceLog = 0;
   /** True while the playback feed is expected to push PCM (arm/disarm from playback.ts). */
   private expectingPcm = false;
+  /** The mix stream's DAVE output gate is holding audio for the E2EE handshake.
+   *  That is silence by design, not a stalled feed: the watchdog must not
+   *  "recover" it by re-issuing the track (which restarts the handshake). */
+  private daveHolding = false;
   /** Whether the CURRENT feed has ever delivered a PCM chunk. A track that has
    *  produced nothing never actually started, so it gets a shorter stall window. */
   private everGotPcm = false;
@@ -1124,7 +1128,11 @@ export class VoiceManager implements AudioTransport {
             /* already gone; the exit handler still runs */
           }
         }
-      } else if (this.expectingPcm && Date.now() - this.lastChunkAt > (this.everGotPcm ? 10_000 : 8_000)) {
+      } else if (
+        this.expectingPcm &&
+        !this.daveHolding &&
+        Date.now() - this.lastChunkAt > (this.everGotPcm ? 10_000 : 8_000)
+      ) {
         // The Spotify FIFO feed has no ffmpeg onEnd and briefly runs dry at
         // track boundaries; a short gap is normal once audio has started, so a
         // track that HAS played waits for a sustained outage (2 warnings) before
@@ -1441,6 +1449,7 @@ export class VoiceManager implements AudioTransport {
     this.streamStartTime = Date.now();
     this.pausedPositionMs = 0;
     this.everGotPcm = false;
+    this.daveHolding = false;
     const resource = this.makeResource(stream);
     this.resource = resource;
     this.applyVolumeToResource();
@@ -1916,6 +1925,7 @@ export class VoiceManager implements AudioTransport {
           );
         }
         emit(gate.drain());
+        this.daveHolding = gate.holding;
         if (gate.holding) armGate();
       }, 100);
       gateTimer.unref?.();
@@ -1931,6 +1941,7 @@ export class VoiceManager implements AudioTransport {
           return;
         }
         const out = gate.push(chunk as Buffer);
+        this.daveHolding = gate.holding;
         if (out.length === 0) {
           if (holdSince === 0) holdSince = Date.now();
           armGate();
@@ -2953,6 +2964,7 @@ export class VoiceManager implements AudioTransport {
     }
     this.resource = null;
     this.standaloneSfxResource = null;
+    this.daveHolding = false;
     // Drop any pending SFX overlay (TTS/crossfade head) with the old stream so it
     // can't bleed into the next track as a doubled/loud burst.
     this.sfxBuffer = null;

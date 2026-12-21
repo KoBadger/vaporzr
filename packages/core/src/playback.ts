@@ -211,6 +211,22 @@ export class PlaybackController {
   private pcmBound = new WeakSet<ChildProcess>();
   /** The PCM writer belonging to each bound resampler, so it can be re-installed. */
   private pcmWriters = new WeakMap<ChildProcess, (data: Buffer) => boolean>();
+  /** Which resampler's writer is currently installed on librespot (see setPcmHandler). */
+  private pcmHandlerOwner: ChildProcess | null = null;
+  /**
+   * Generation of the resampler that SHOULD be current. A spawn resolves
+   * asynchronously; without this a second startSpotifyFeed() while the first
+   * spawn is in flight spawned a second ffmpeg. Only `this.resampler` was ever
+   * killed, so the extra one lived (and held a live-audio slot) until the
+   * process restarted, and whichever resolved last owned the PCM handler.
+   */
+  private resamplerGen = 0;
+  /** A resampler spawn is in flight; don't start another one. */
+  private resamplerStarting = false;
+  /** Rate limit for "PCM written to a stale resampler" diagnostics. */
+  private lastStaleResamplerWarnAt = 0;
+  /** Rate limit for forwarding the resampler's stderr. */
+  private lastResamplerStderrAt = 0;
   /** Frame-aligns the decoder byte stream before the resampler writer (see
    *  pcmFrames.ts). Controller-level, NOT per-resampler: alignment is a
    *  property of the continuous decoder stream, and must survive a resampler
@@ -2043,14 +2059,45 @@ export class PlaybackController {
         if (this.resampler === ff) this.resampler = null;
         this.librespot?.pauseSocket();
       });
+      // ffmpeg's stderr was discarded, so a resampler that died on a bad pipe
+      // or an unsupported sample format left no trace at all. Keep a throttled
+      // line so the next incident names its cause.
+      ff.stderr?.on('data', (d: Buffer) => {
+        const line = d.toString().trim();
+        if (!line) return;
+        const now = Date.now();
+        if (now - this.lastResamplerStderrAt < 10_000) return;
+        this.lastResamplerStderrAt = now;
+        console.warn(`[playback] resampler: ${line.slice(0, 200)}`);
+      });
       fIn.on('drain', () => this.librespot?.resumeSocket());
       fOut.on('data', (d) => {
         const ok = this.voice.feedPcm(d);
         if (!ok) fOut.pause();
       });
       ff.on('error', (err) => console.warn(`[playback] resampler error: ${err.message}`));
-      ff.on('exit', () => {
+      ff.on('exit', (code, signal) => {
+        this.pcmWriters.delete(ff);
         if (this.resampler === ff) this.resampler = null;
+        // The handler installed on librespot may still belong to this dead
+        // child: every later PCM chunk is then written into a destroyed pipe
+        // and silently dropped (the old writer returned true for a stale ff),
+        // while go-librespot's position keeps climbing and the room hears
+        // nothing. Name it and let the feed re-arm instead.
+        if (this.pcmHandlerOwner === ff) {
+          this.pcmHandlerOwner = null;
+          console.warn(`[playback] Spotify resampler exited (code ${code ?? signal ?? '?'}) - re-arming the feed`);
+          this.librespot?.setPcmHandler(null);
+          const t = setTimeout(() => {
+            const st = this.queue.getState();
+            if (!st.playing) return;
+            if ((st.track?.source ?? 'spotify') !== 'spotify' || this.spotifyFallback) return;
+            this.startSpotifyFeed();
+          }, 0);
+          t.unref?.();
+        } else {
+          console.log(`[playback] Spotify resampler exited (code ${code ?? signal ?? '?'})`);
+        }
       });
       // Set up stream drain handler now that ff is available
       this.voice.setStreamDrain(() => {
@@ -2065,16 +2112,28 @@ export class PlaybackController {
         // noise. Aligned chunks can be dropped whole safely.
         data = this.pcmAligner.push(data);
         if (data.length === 0) return true;
-        // A stale handler (resampler replaced/killed during a skip) must not write
-        // into a dead ffmpeg's stdin.
-        const currentFf = this.resampler;
-        if (currentFf !== ff) return true;
         if (ff.stdin?.destroyed) return true;
+        // A resampler that is no longer the current one is normally a skip's
+        // leftover and gets killed by stopSpotifyFeed. But if it is still
+        // ALIVE, its stdout is wired to the voice stream too: feeding it keeps
+        // audio flowing instead of silently discarding everything (the old
+        // behaviour here left the room quiet with the position still moving).
+        if (this.resampler !== ff) {
+          const now = Date.now();
+          if (now - this.lastStaleResamplerWarnAt > 30_000) {
+            this.lastStaleResamplerWarnAt = now;
+            console.warn('[playback] PCM is being written to a resampler that is no longer current - re-arming');
+            this.startSpotifyFeed();
+          }
+        }
         return ff.stdin?.write(data) ?? true;
       });
     }
     const writer = this.pcmWriters.get(ff);
-    if (writer) this.librespot?.setPcmHandler(writer);
+    if (writer) {
+      this.librespot?.setPcmHandler(writer);
+      this.pcmHandlerOwner = ff;
+    }
   }
 
   /** Resample librespot's 44.1 kHz PCM to 48 kHz and feed the voice channel. */
@@ -2122,30 +2181,47 @@ export class PlaybackController {
     // every track start.
     if (this.spotifyDeviceId) void spotifySetVolume(this.spotifyDeviceId, vol).catch(() => {});
     let ff = this.resampler;
-    if (!ff) {
+    // One spawn at a time: the old code checked only `this.resampler`, which is
+    // null until the async spawn resolves, so overlapping starts spawned
+    // several ffmpeg resamplers. Only the last was ever tracked/killed.
+    if (!ff && !this.resamplerStarting) {
+      this.resamplerStarting = true;
+      const gen = ++this.resamplerGen;
       spawnFfmpeg(
         RESAMPLE_ARGS(this.audioFxFilter()),
         {
           windowsHide: true,
-          stdio: ['pipe', 'pipe', 'ignore'],
+          stdio: ['pipe', 'pipe', 'pipe'],
         },
         // The resampler is a live pipeline for the whole Spotify session, not a
         // transcode job: keep it out of the transcode pool.
         liveAudioLimiter,
       )
         .then((spawnedFf) => {
+          this.resamplerStarting = false;
+          // A stop (or a newer start) happened while spawning: this child is
+          // already obsolete, and installing it would hijack the PCM handler.
+          if (gen !== this.resamplerGen || this.resampler) {
+            try {
+              spawnedFf.kill();
+            } catch {
+              /* already gone */
+            }
+            return;
+          }
           ff = spawnedFf;
           this.resampler = ff;
           this.attachSpotifyPcm(ff);
         })
         .catch((err: unknown) => {
+          this.resamplerStarting = false;
           // A full live pool must not become an unhandled rejection; Spotify will
           // fall through to its normal stall/re-issue handling.
           const msg = err instanceof Error ? err.message : String(err);
           console.warn(`[playback] could not start the Spotify resampler: ${msg}`);
           this.resampler = null;
         });
-    } else {
+    } else if (ff) {
       // A live resampler whose consumer went away (a handled stdout error, a
       // cleared handler) drops every chunk while librespot keeps decoding — the
       // panel counts the song as playing and the room hears nothing. Re-attach
@@ -2256,6 +2332,11 @@ export class PlaybackController {
   private stopSpotifyFeed(): void {
     this.voice.setOnFeedOrphaned?.(null);
     this.librespot?.setPcmHandler(null);
+    this.pcmHandlerOwner = null;
+    // Invalidate any spawn still in flight: it resolves after this stop and
+    // would otherwise install itself as the resampler (and re-take the PCM
+    // handler) of a feed that was deliberately torn down.
+    this.resamplerGen++;
     // The decoder stream is being torn down; a carried partial frame from it
     // must not prepend itself to the next stream's first chunk.
     this.pcmAligner.reset();
@@ -2414,7 +2495,12 @@ export class PlaybackController {
       this.queue.setState({ positionMs: pos });
       // Only advance once librespot has actually stopped producing (track
       // genuinely ended) — the position catches the real end, not 2s early.
-      if (dur > 0 && pos >= dur - 2000 && bytes === this.lastSpotifyBytes) {
+      // And only when the WALL CLOCK agrees the track is nearly over: the byte
+      // counter can outrun the listener (a rebuilt feed, a stale counter from a
+      // previous track), and advancing on it alone cut the song off ~40s in
+      // (2026-12-21: "queue ended" while "Hook" was still playing).
+      const wallNearEnd = elapsed >= 0 && elapsed >= dur - 3000;
+      if (dur > 0 && pos >= dur - 2000 && bytes === this.lastSpotifyBytes && wallNearEnd) {
         this.clearEndTimer();
         console.log(
           `[playback] Spotify track ended — position ${Math.round(pos / 1000)}s of ${Math.round(dur / 1000)}s (natural end)`,
@@ -2511,7 +2597,8 @@ export class PlaybackController {
     const dryFor = age === null || !Number.isFinite(age) ? 'no stream' : `${Math.round(age / 1000)}s`;
     console.warn(
       `[playback] Spotify feed is dry (${dryFor}) on "${track.name}" — repair attempt ${attempt}` +
-        `${live ? '' : ' (stream missing)'}`,
+        `${live ? '' : ' (stream missing)'}` +
+        ` (resampler ${this.resampler ? 'alive' : 'none'}, handler ${this.pcmHandlerOwner ? 'bound' : 'none'})`,
     );
     if (attempt === 1) {
       if (!live) {

@@ -380,4 +380,40 @@ describe('Spotify feed supervisor', () => {
     internal.seekAfterCrossfade(0);
     expect(seekMs).not.toHaveBeenCalled();
   });
+
+  it('re-arms the feed when the bound resampler exits', () => {
+    const { controller, librespot, ff } = build({});
+    const internal = controller as unknown as {
+      attachSpotifyPcm(child: unknown): void;
+      startSpotifyFeed(): void;
+    };
+    internal.attachSpotifyPcm(ff);
+    const handler = librespot.setPcmHandler as unknown as ReturnType<typeof vi.fn>;
+    expect(handler).toHaveBeenCalledTimes(1);
+    const rearm = vi.spyOn(internal, 'startSpotifyFeed').mockImplementation(() => {});
+
+    // ffmpeg died (an fx change, a bad pipe, a killed child): the handler
+    // installed on librespot belongs to a dead process and would swallow
+    // every later chunk while the position keeps climbing.
+    (ff as EventEmitter).emit('exit', 1, null);
+
+    expect(handler).toHaveBeenLastCalledWith(null);
+    vi.advanceTimersByTime(0);
+    expect(rearm).toHaveBeenCalled();
+  });
+
+  it('keeps feeding a stale-but-alive resampler instead of dropping its PCM', () => {
+    const { controller, librespot, ff } = build({});
+    const { ff: current } = fakeResampler();
+    // The tracked resampler is a DIFFERENT live child; `ff` is the leftover.
+    (controller as unknown as { resampler: unknown }).resampler = current;
+    const internal = controller as unknown as { attachSpotifyPcm(child: unknown): void };
+    internal.attachSpotifyPcm(ff);
+    const writer = (librespot.setPcmHandler as unknown as ReturnType<typeof vi.fn>).mock.calls[0][0] as (
+      data: Buffer,
+    ) => boolean;
+
+    expect(writer(Buffer.alloc(8))).toBe(true);
+    expect((ff as EventEmitter & { stdin: { write: unknown } }).stdin.write).toHaveBeenCalled();
+  });
 });
