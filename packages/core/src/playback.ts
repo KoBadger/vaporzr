@@ -17,7 +17,8 @@ import { LocalFeatureCollector, toAudioFeatures } from './audioFeatures.js';
 import { rememberMeasuredFeatures } from './featureStore.js';
 import { writeJsonAtomicSync } from './jsonFile.js';
 import { buildAudioFxChain, isEqPreset } from './audiofx.js';
-import { canCrossfade, fadeInPcm, handoffBufferMs, planCrossfade, tempoMatchRatio } from './crossfade.js';
+import { beatPadMs, canCrossfade, fadeInPcm, handoffBufferMs, planCrossfade, tempoMatchRatio } from './crossfade.js';
+import { bestBeatPhaseMs, onsetEnvelopePcm } from './tempo.js';
 import { PcmFrameAligner } from './pcmFrames.js';
 import { youtubeFallbackResumeMs } from './fallbackResume.js';
 import * as EW from '@vaporzr/core/endlesswave';
@@ -149,6 +150,8 @@ export class PlaybackController {
   private bridgeUri: string | null = null;
   private bridgeTimer: NodeJS.Timeout | null = null;
   private bridgeFadeLeft = 0;
+  /** The device has been re-issued for this track: PCM from now on is the incoming one. */
+  private bridgeArmed = false;
   /** Last time the Spotify resampler delivered PCM (bridge hand-over signal). */
   private lastSpotifyPcmAt = 0;
   /** 20 ms of 48 kHz stereo s16. */
@@ -840,16 +843,35 @@ export class PlaybackController {
     }
     // 48 kHz stereo s16 = 192 bytes per millisecond.
     const blendBytes = Math.min(head.length, Math.round(xfadeMs * 192));
-    this.voice.queueSfxPcm(fadeInPcm(head.subarray(0, blendBytes), xfadeMs));
-    // Stretching consumed `xfadeMs * ratio` of the incoming track's native time.
-    this.pendingXfadeSeekMs = Math.round(xfadeMs * ratio);
+    const blend = head.subarray(0, blendBytes);
+    // Beat-align the incoming head to the outgoing track's grid. Tempo
+    // matching alone leaves two tracks at the same BPM half a beat apart,
+    // which listeners hear as "sloppy" rather than "blended".
+    let padMs = 0;
+    if (outTempo) {
+      const firstBeat = bestBeatPhaseMs(onsetEnvelopePcm(blend, 48_000, 2), outTempo);
+      const st = this.queue.getState();
+      const pos = (st.positionMs ?? 0) + Math.max(0, Date.now() - (st.updatedAt || Date.now()));
+      padMs = beatPadMs({ outgoingPositionMs: pos, bpm: outTempo, incomingFirstBeatMs: firstBeat });
+    }
+    const faded = fadeInPcm(blend, xfadeMs);
+    const padBytes = Math.round(padMs * 192);
+    this.voice.queueSfxPcm(
+      padBytes >= 0
+        ? Buffer.concat([Buffer.alloc(padBytes), faded])
+        : faded.subarray(Math.min(faded.length, -padBytes)),
+    );
+    // Stretching consumed `xfadeMs * ratio` of the incoming track's native
+    // time, less whatever the beat alignment shifted.
+    this.pendingXfadeSeekMs = Math.round(Math.max(0, xfadeMs - Math.abs(padMs)) * ratio);
     // Keep the rest of the head: it covers librespot's start latency once the
     // outgoing tail is gone (see startBridgeFor).
     this.pendingBridge =
       bridgeMs > 0 && head.length > blendBytes ? { uri: next.uri, pcm: head.subarray(blendBytes) } : null;
     console.log(
       `[playback] crossfade: blending "${next.name}" over the last ${(xfadeMs / 1000).toFixed(1)}s` +
-        `${ratio !== 1 ? ` (tempo x${ratio.toFixed(3)})` : ''} — next starts ${(this.pendingXfadeSeekMs / 1000).toFixed(1)}s in` +
+        `${ratio !== 1 ? ` (tempo x${ratio.toFixed(3)})` : ''}` +
+        `${padMs !== 0 ? ` (beat-aligned ${padMs > 0 ? '+' : ''}${padMs}ms)` : ''} — next starts ${(this.pendingXfadeSeekMs / 1000).toFixed(1)}s in` +
         `${this.pendingBridge ? ` + ${Math.round(this.pendingBridge.pcm.length / 192)}ms bridge` : ''}`,
     );
   }
@@ -915,6 +937,7 @@ export class PlaybackController {
     this.bridgePcm = pb.pcm;
     this.bridgeUri = current.uri;
     this.bridgeFadeLeft = 0;
+    this.bridgeArmed = false;
     const t = setInterval(() => this.bridgeTick(), 20);
     t.unref?.();
     this.bridgeTimer = t;
@@ -933,7 +956,12 @@ export class PlaybackController {
     // A user pause must not burn the bridge away silently.
     if (this.voice.isPaused?.()) return;
     // Spotify has started delivering PCM: fade the bridge out under it.
-    if (this.bridgeFadeLeft === 0 && this.lastSpotifyPcmAt > 0 && Date.now() - this.lastSpotifyPcmAt < 400) {
+    if (
+      this.bridgeArmed &&
+      this.bridgeFadeLeft === 0 &&
+      this.lastSpotifyPcmAt > 0 &&
+      Date.now() - this.lastSpotifyPcmAt < 400
+    ) {
       this.bridgeFadeLeft = PlaybackController.BRIDGE_FADE_MS;
     }
     const slice = this.bridgePcm.subarray(0, PlaybackController.BRIDGE_SLICE_BYTES);
@@ -952,6 +980,13 @@ export class PlaybackController {
     if (this.bridgePcm.length === 0 || (wasFading && this.bridgeFadeLeft <= 0)) this.stopBridge();
   }
 
+  /** The device has been re-issued for the bridged track: later PCM is the incoming one. */
+  private armBridge(): void {
+    if (!this.bridgePcm) return;
+    this.bridgeArmed = true;
+    this.lastSpotifyPcmAt = 0;
+  }
+
   /** Stop the bridge (a skip, a stop, or a completed hand-over). */
   private stopBridge(): void {
     if (this.bridgeTimer) clearInterval(this.bridgeTimer);
@@ -959,6 +994,7 @@ export class PlaybackController {
     this.bridgePcm = null;
     this.bridgeUri = null;
     this.bridgeFadeLeft = 0;
+    this.bridgeArmed = false;
   }
 
   /**
@@ -1021,6 +1057,14 @@ export class PlaybackController {
     // still play via YouTube, so they need the same preload warming.
     const nextIsSpotifyFallback =
       nextTrack.source === 'spotify' && (config.spotifyPreferYoutube || !this.librespot?.isRunning());
+    // A crossfade into a Spotify track blends its YouTube head (and bridges the
+    // start with it). Warm that match HERE, at the start of the current track,
+    // leaving minutes for a proxied resolve instead of the seconds the blend
+    // itself has.
+    if (nextTrack.source === 'spotify' && this.xfadeMs > 0 && this.librespot?.isRunning()) {
+      this.prefetchYoutubeMatch(nextTrack);
+      return;
+    }
     if (!nextIsYt && !nextIsSpotifyFallback) return;
     // Warm it NOW rather than only shortly before the handoff. A proxied resolve
     // routinely takes 20-30s, so starting it at PRELOAD_LEAD_MS often finished
@@ -1090,7 +1134,9 @@ export class PlaybackController {
       return;
     }
     this.naturalAdvance = true;
-    this.next();
+    // A natural end must keep the blend's seek: the incoming head already
+    // played as an overlay, and dropping the seek replays it from 0.
+    this.next(true);
     this.naturalAdvance = false;
     if (this.onTrackEnd) this.onTrackEnd(ended);
   }
@@ -1327,6 +1373,10 @@ export class PlaybackController {
       `[playback] start "${current.name}" (source=${current.source ?? '?'}${this.currentStartOffsetMs > 0 ? `, offset=${this.currentStartOffsetMs}ms` : ''})`,
     );
     this.tracksPlayed++;
+    // If the crossfade decoded a bridge for this track, start it NOW: the gap
+    // it covers begins here (the outgoing tail is at its end), not after the
+    // Spotify device round-trips. It is a no-op for every other source.
+    this.startBridgeFor(current);
 
     if (current.source === 'youtube') {
       await this.playYoutube(current, generation);
@@ -1401,7 +1451,7 @@ export class PlaybackController {
         this.spotifyRetryAttempts = 0;
         this.seekStallResume(current.uri);
         this.seekAfterCrossfade(xfadeSeek);
-        this.startBridgeFor(current);
+        this.armBridge();
       } catch (err) {
         if (err instanceof SpotifyError && err.status === 404 && this.librespot?.ensureDevice) {
           // Device not registered (usually librespot mid-reconnect). Re-register
@@ -1422,7 +1472,7 @@ export class PlaybackController {
             this.spotifyRetryAttempts = 0;
             this.seekStallResume(current.uri);
             this.seekAfterCrossfade(xfadeSeek);
-            this.startBridgeFor(current);
+            this.armBridge();
           } catch (retryErr) {
             this.stopSpotifyFeed();
             this.voice.stopStream();
@@ -2429,6 +2479,7 @@ export class PlaybackController {
   }
 
   private stopSpotifyFeed(): void {
+    this.stopBridge();
     this.voice.setOnFeedOrphaned?.(null);
     this.librespot?.setPcmHandler(null);
     this.pcmHandlerOwner = null;
@@ -2606,7 +2657,7 @@ export class PlaybackController {
         );
         this.resyncCursorToPlaying();
         this.naturalAdvance = true;
-        this.next();
+        this.next(true);
         this.naturalAdvance = false;
         if (this.onTrackEnd) this.onTrackEnd(playing);
         return;

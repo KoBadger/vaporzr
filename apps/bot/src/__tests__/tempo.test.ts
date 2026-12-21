@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { onsetEnvelope, bestTempo, alignLagFrames } from '@vaporzr/core/tempo';
+import { onsetEnvelope, bestTempo, alignLagFrames, onsetEnvelopePcm, bestBeatPhaseMs } from '@vaporzr/core/tempo';
 
 const RATE = 8000;
 const HOP = 80; // 10 ms
@@ -54,5 +54,35 @@ describe('beat-phase alignment', () => {
   it('resolves periodic ties to the smallest correction', () => {
     // A 20-frame period ties at 0, ±20, ±40 within the window; 0 must win.
     expect(alignLagFrames(pulses(400, 20), pulses(400, 20), 40)).toBe(0);
+  });
+});
+
+describe('in-memory beat phase (crossfade)', () => {
+  it('builds a 10 ms onset envelope from 48 kHz stereo PCM', () => {
+    // 2 s of stereo silence with a click at 0 s and 1 s.
+    const pcm = Buffer.alloc(48_000 * 2 * 2 * 2);
+    for (const start of [0, 48_000]) {
+      for (let i = 0; i < 480; i++) {
+        pcm.writeInt16LE(20_000, (start + i) * 4);
+        pcm.writeInt16LE(20_000, (start + i) * 4 + 2);
+      }
+    }
+    const env = onsetEnvelopePcm(pcm, 48_000, 2);
+    expect(env.length).toBe(200);
+    // The click at 1 s shows up as an onset on its 10 ms frame, and nowhere else.
+    expect(env[100]).toBeGreaterThan(0);
+    expect(env[50]).toBe(0);
+    expect(env[110]).toBe(0);
+  });
+
+  it('finds the first beat of a click grid', () => {
+    // 120 BPM = 500 ms = 50 frames, clicks 7 frames in.
+    const env = new Float64Array(400);
+    for (let i = 7; i < env.length; i += 50) env[i] = 1;
+    expect(bestBeatPhaseMs(env, 120)).toBe(70);
+  });
+
+  it('is zero without a tempo', () => {
+    expect(bestBeatPhaseMs(new Float64Array(10), 0)).toBe(0);
   });
 });

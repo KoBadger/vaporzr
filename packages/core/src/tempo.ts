@@ -177,3 +177,59 @@ export async function beatAlignLagMs(
     return 0;
   }
 }
+
+/**
+ * Onset strength envelope for interleaved s16 PCM at any sample rate, in 10 ms
+ * frames. `onsetEnvelope` above is fixed to 8 kHz mono because it reads files
+ * for a mashup; the crossfade already holds decoded 48 kHz stereo in memory and
+ * must not pay for a second decode just to find a beat.
+ */
+export function onsetEnvelopePcm(pcm: Buffer, sampleRate: number, channels = 2): Float64Array {
+  const frameSamples = Math.round(sampleRate / 100); // 10 ms
+  const frameBytes = frameSamples * channels * 2;
+  const frames = Math.floor(pcm.length / frameBytes);
+  const rms = new Float64Array(frames);
+  for (let f = 0; f < frames; f++) {
+    const base = f * frameBytes;
+    let sum = 0;
+    for (let i = 0; i < frameSamples; i++) {
+      for (let c = 0; c < channels; c++) {
+        const s = pcm.readInt16LE(base + (i * channels + c) * 2) / 32768;
+        sum += s * s;
+      }
+    }
+    rms[f] = Math.sqrt(sum / (frameSamples * channels));
+  }
+  const env = new Float64Array(frames);
+  for (let f = 1; f < frames; f++) env[f] = Math.max(0, rms[f] - rms[f - 1]);
+  return env;
+}
+
+/**
+ * Offset (ms) of the first beat in an onset envelope, given a BPM. Returns a
+ * value in `[0, beatPeriod)`: the phase that puts the most onset energy on the
+ * beat grid. Used to line an incoming head up with the outgoing track.
+ */
+export function bestBeatPhaseMs(env: Float64Array, bpm: number): number {
+  if (!(bpm > 0) || env.length === 0) return 0;
+  const periodFrames = 60 / bpm / 0.01; // 10 ms frames per beat
+  if (!Number.isFinite(periodFrames) || periodFrames < 2) return 0;
+  let best = 0;
+  let bestScore = -Infinity;
+  const steps = Math.max(1, Math.round(periodFrames));
+  for (let p = 0; p < steps; p++) {
+    let score = 0;
+    let n = 0;
+    for (let k = 0; ; k++) {
+      const idx = Math.round(p + k * periodFrames);
+      if (idx >= env.length) break;
+      score += env[idx];
+      n++;
+    }
+    if (n >= 4 && score / n > bestScore) {
+      bestScore = score / n;
+      best = p;
+    }
+  }
+  return best * 10;
+}
