@@ -20,6 +20,10 @@ export const WHATS_NEW: WhatsNew = {
   version: '2026-12-21',
   items: [
     {
+      title: 'Mix your playlists',
+      body: 'V@mix <playlist> splits a saved playlist into vibe groups and can queue them as Flow, Harmonic, Energy or a Full blended mix.',
+    },
+    {
       title: 'Crossfades bridge the gap',
       body: 'When a Spotify song hands off, the next track keeps playing from its YouTube match until Spotify takes over — no more awkward pause.',
     },
@@ -30,10 +34,6 @@ export const WHATS_NEW: WhatsNew = {
     {
       title: 'Playlists play next',
       body: 'Playlists queue right after the current song, and single requests jump ahead while a playlist is still queued.',
-    },
-    {
-      title: 'The queue editor reaches everything',
-      body: 'V@qa now pages through the whole queue, V@qa <number> jumps to a track, and V@q has an Adjust button.',
     },
     {
       title: 'Quieter failures, faster recovery',
