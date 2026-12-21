@@ -17,8 +17,16 @@ export interface WhatsNew {
 }
 
 export const WHATS_NEW: WhatsNew = {
-  version: '2026-12-17',
+  version: '2026-12-21',
   items: [
+    {
+      title: 'Crossfades bridge the gap',
+      body: 'When a Spotify song hands off, the next track keeps playing from its YouTube match until Spotify takes over — no more awkward pause.',
+    },
+    {
+      title: 'Play a search pick right away',
+      body: 'Picking a different result from a V@p search now offers a ▶ Play now button to switch to it immediately, not just queue it.',
+    },
     {
       title: 'Playlists play next',
       body: 'Playlists queue right after the current song, and single requests jump ahead while a playlist is still queued.',
@@ -26,14 +34,6 @@ export const WHATS_NEW: WhatsNew = {
     {
       title: 'The queue editor reaches everything',
       body: 'V@qa now pages through the whole queue, V@qa <number> jumps to a track, and V@q has an Adjust button.',
-    },
-    {
-      title: 'Mood is one command',
-      body: 'V@vibe and V@mood are the same flow now: set a mood, hear it now, and keep it going.',
-    },
-    {
-      title: 'Autoplay stays on-vibe',
-      body: 'Endless Wave prefers measured audio features over AI guesses, so picks match the set better.',
     },
     {
       title: 'Quieter failures, faster recovery',

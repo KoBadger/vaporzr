@@ -113,7 +113,7 @@ describe('Spotify feed supervisor', () => {
       startStream: vi.fn(),
       resume: vi.fn(),
       stopStream: vi.fn(),
-      feedPcm: () => true,
+      feedPcm: vi.fn(() => true),
       cancelIdleLeave: () => {},
       getPositionMs: () => 30_000,
       isStalled: () => false,
@@ -415,5 +415,57 @@ describe('Spotify feed supervisor', () => {
 
     expect(writer(Buffer.alloc(8))).toBe(true);
     expect((ff as EventEmitter & { stdin: { write: unknown } }).stdin.write).toHaveBeenCalled();
+  });
+
+  it('crossfade bridge: keeps playing the incoming head until Spotify PCM arrives', () => {
+    const { controller, queue, voice } = build({});
+    const internal = controller as unknown as {
+      pendingBridge: { uri: string; pcm: Buffer } | null;
+      startBridgeFor(track: TrackInfo): void;
+      bridgeTimer: unknown;
+      lastSpotifyPcmAt: number;
+    };
+    const track = queue.getCurrentTrack()!;
+    // Enough 20 ms slices that the fade, not the buffer, decides the stop.
+    internal.pendingBridge = { uri: track.uri, pcm: Buffer.alloc(60 * 3840) };
+    internal.startBridgeFor(track);
+    const feed = voice.feedPcm as unknown as ReturnType<typeof vi.fn>;
+
+    vi.advanceTimersByTime(60);
+    expect(feed).toHaveBeenCalledTimes(3);
+    expect(internal.bridgeTimer).not.toBeNull();
+
+    // Spotify starts producing: the bridge fades out and disarms.
+    internal.lastSpotifyPcmAt = Date.now();
+    vi.advanceTimersByTime(1000);
+    expect(internal.bridgeTimer).toBeNull();
+  });
+
+  it('crossfade bridge: stops at the end of the head', () => {
+    const { controller, queue } = build({});
+    const internal = controller as unknown as {
+      pendingBridge: { uri: string; pcm: Buffer } | null;
+      startBridgeFor(track: TrackInfo): void;
+      bridgeTimer: unknown;
+    };
+    const track = queue.getCurrentTrack()!;
+    internal.pendingBridge = { uri: track.uri, pcm: Buffer.alloc(3840) };
+    internal.startBridgeFor(track);
+
+    vi.advanceTimersByTime(40);
+    expect(internal.bridgeTimer).toBeNull();
+  });
+
+  it('crossfade bridge: never covers a different track than the one decoded for', () => {
+    const { controller, queue, voice } = build({});
+    const internal = controller as unknown as {
+      pendingBridge: { uri: string; pcm: Buffer } | null;
+      startBridgeFor(track: TrackInfo): void;
+    };
+    internal.pendingBridge = { uri: 'spotify:track:someone-else', pcm: Buffer.alloc(3840 * 3) };
+    internal.startBridgeFor(queue.getCurrentTrack()!);
+
+    vi.advanceTimersByTime(100);
+    expect(voice.feedPcm).not.toHaveBeenCalled();
   });
 });

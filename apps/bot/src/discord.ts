@@ -1050,6 +1050,13 @@ export class DiscordBot {
     string,
     { guildId: string; userId: string; candidates: ResolvedTrack[]; query?: string; createdAt: number }
   >();
+  /**
+   * token -> a track just added from the search dropdown, waiting on the
+   * optional "Play now" button. Picking an alternative used to only queue it,
+   * so the room kept hearing the previous song even though the picker said the
+   * choice had been taken.
+   */
+  private pendingPlayNow = new Map<string, { guildId: string; userId: string; uri: string; name: string }>();
   /** token -> pending /skipto picker. */
   private pendingSkipTo = new Map<string, { guildId: string; createdAt: number }>();
   /**
@@ -2856,6 +2863,8 @@ export class DiscordBot {
         await this.handleMashRepickClose(interaction);
       } else if (interaction.customId.startsWith('swap:')) {
         await this.handleSwapButton(interaction);
+      } else if (interaction.customId.startsWith('vzplaynow:')) {
+        await this.handlePlayNowButton(interaction);
       } else if (interaction.customId.startsWith('vz:k-')) {
         await this.handleKaraokeButton(interaction);
       } else if (interaction.customId.startsWith('vzhelp:')) {
@@ -7784,7 +7793,7 @@ export class DiscordBot {
 
   /** Auto-join the author's voice channel before playback, Luna/Jockie-style. */
   private async ensureJoinedForPlayback(
-    interaction: ChatInputCommandInteraction | StringSelectMenuInteraction,
+    interaction: ChatInputCommandInteraction | StringSelectMenuInteraction | ButtonInteraction,
     s: Session,
   ): Promise<boolean> {
     // Same Ready-only rule as the message variant — a non-Ready link must not
@@ -10778,7 +10787,83 @@ export class DiscordBot {
         },
       ],
     });
-    await interaction.editReply({ embeds: [embed], components: row }).catch(() => {});
+    // The pick that just landed is queued, not playing. Offer a one-tap switch
+    // so choosing a different result can take over the room immediately.
+    const nowToken = randomBytes(6).toString('hex');
+    this.pendingPlayNow.set(nowToken, {
+      guildId: interaction.guildId ?? '',
+      userId: interaction.user.id,
+      uri: track.uri,
+      name: track.name,
+    });
+    const expire = setTimeout(() => this.pendingPlayNow.delete(nowToken), 5 * 60_000);
+    expire.unref?.();
+    const playNow = new ActionRowBuilder<ButtonBuilder>().addComponents(
+      new ButtonBuilder().setCustomId(`vzplaynow:${nowToken}`).setLabel('▶ Play now').setStyle(ButtonStyle.Primary),
+    );
+    await interaction.editReply({ embeds: [embed], components: [...row, playNow] }).catch(() => {});
+  }
+
+  /** "▶ Play now" on a search pick: jump the queue to the track just added. */
+  private async handlePlayNowButton(i: ButtonInteraction): Promise<void> {
+    const token = i.customId.slice('vzplaynow:'.length);
+    const pending = this.pendingPlayNow.get(token);
+    if (!pending) {
+      await i
+        .reply({ content: '⌛ That offer expired — the track is still in the queue.', flags: MessageFlags.Ephemeral })
+        .catch(() => {});
+      return;
+    }
+    if (i.user.id !== pending.userId) {
+      await i
+        .reply({ content: '❌ Only the person who picked that track can switch to it.', flags: MessageFlags.Ephemeral })
+        .catch(() => {});
+      return;
+    }
+    const s = this.sessionFor(pending.guildId);
+    const snap = s.queue.getSnapshot();
+    const idx = snap.tracks.findIndex((t) => t.uri === pending.uri);
+    if (idx < 0) {
+      this.pendingPlayNow.delete(token);
+      await i
+        .update({ content: '⌛ That track left the queue before it could play.', embeds: [], components: [] })
+        .catch(() => {});
+      return;
+    }
+    this.pendingPlayNow.delete(token);
+    await i.deferUpdate().catch(() => {});
+    if (idx !== snap.currentIndex) {
+      try {
+        const joined = await this.ensureJoinedForPlayback(i, s);
+        if (!joined) return;
+      } catch (err) {
+        await i
+          .editReply({
+            content: `❌ ${err instanceof Error ? err.message : 'Could not join the voice channel.'}`,
+            embeds: [],
+            components: [],
+          })
+          .catch(() => {});
+        return;
+      }
+      if (!s.playback.playAt(idx)) {
+        await i
+          .editReply({ content: '⌛ That track left the queue before it could play.', embeds: [], components: [] })
+          .catch(() => {});
+        return;
+      }
+    }
+    await i
+      .editReply({
+        embeds: [
+          new EmbedBuilder()
+            .setTitle('▶ Now playing')
+            .setDescription(`**${truncate(pending.name, 80)}**`)
+            .setColor(this.themeColor()),
+        ],
+        components: [],
+      })
+      .catch(() => {});
   }
 
   /** Whether a member may control playback as DJ (owner/mod/admin or DJ role holder). */

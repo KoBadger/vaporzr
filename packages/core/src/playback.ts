@@ -136,6 +136,27 @@ export class PlaybackController {
   private pendingXfadeSeekMs = 0;
   /** Offset the CURRENT stream started at (crossfade handoff); 0 for normal starts. */
   private currentStartOffsetMs = 0;
+  /**
+   * Incoming-head PCM decoded during a crossfade, kept to cover librespot's
+   * start latency after the handoff. Spotify Connect has no second stream: the
+   * blend overlay ends exactly when the outgoing track does, and the next
+   * Spotify track then takes 1-3s to actually produce PCM. That silence is the
+   * "awkward pause" the room hears. The bridge plays the same head content from
+   * the cached YouTube match at realtime pace until Spotify's own PCM arrives.
+   */
+  private pendingBridge: { uri: string; pcm: Buffer } | null = null;
+  private bridgePcm: Buffer | null = null;
+  private bridgeUri: string | null = null;
+  private bridgeTimer: NodeJS.Timeout | null = null;
+  private bridgeFadeLeft = 0;
+  /** Last time the Spotify resampler delivered PCM (bridge hand-over signal). */
+  private lastSpotifyPcmAt = 0;
+  /** 20 ms of 48 kHz stereo s16. */
+  private static readonly BRIDGE_SLICE_BYTES = 3_840;
+  /** How much incoming head to keep for covering the Spotify start. */
+  private static readonly BRIDGE_MAX_MS = 6_000;
+  /** Fade applied when Spotify's own PCM takes over. */
+  private static readonly BRIDGE_FADE_MS = 300;
   /** Consecutive track-start failures, to avoid silently draining the queue. */
   private playFailures = 0;
   /** Tracks skipped in a row because they could not start (backend down). */
@@ -796,7 +817,10 @@ export class PlaybackController {
       this.trackTempo(next),
     ]);
     const ratio = tempoMatchRatio(outTempo, inTempo);
-    const head = await this.voice.decodeHeadPcm(url, xfadeMs, ratio);
+    // A Spotify handoff has no second stream: decode a little extra head so it
+    // can keep playing while librespot loads and starts the next track.
+    const bridgeMs = next.source === 'spotify' && !this.spotifyFallback ? PlaybackController.BRIDGE_MAX_MS : 0;
+    const head = await this.voice.decodeHeadPcm(url, xfadeMs + bridgeMs, ratio);
     if (!head) {
       console.log(`[playback] crossfade skipped — could not decode the head of "${next.name}"`);
       return;
@@ -814,12 +838,19 @@ export class PlaybackController {
       }
       return;
     }
-    this.voice.queueSfxPcm(fadeInPcm(head, xfadeMs));
+    // 48 kHz stereo s16 = 192 bytes per millisecond.
+    const blendBytes = Math.min(head.length, Math.round(xfadeMs * 192));
+    this.voice.queueSfxPcm(fadeInPcm(head.subarray(0, blendBytes), xfadeMs));
     // Stretching consumed `xfadeMs * ratio` of the incoming track's native time.
     this.pendingXfadeSeekMs = Math.round(xfadeMs * ratio);
+    // Keep the rest of the head: it covers librespot's start latency once the
+    // outgoing tail is gone (see startBridgeFor).
+    this.pendingBridge =
+      bridgeMs > 0 && head.length > blendBytes ? { uri: next.uri, pcm: head.subarray(blendBytes) } : null;
     console.log(
       `[playback] crossfade: blending "${next.name}" over the last ${(xfadeMs / 1000).toFixed(1)}s` +
-        `${ratio !== 1 ? ` (tempo x${ratio.toFixed(3)})` : ''} — next starts ${(this.pendingXfadeSeekMs / 1000).toFixed(1)}s in`,
+        `${ratio !== 1 ? ` (tempo x${ratio.toFixed(3)})` : ''} — next starts ${(this.pendingXfadeSeekMs / 1000).toFixed(1)}s in` +
+        `${this.pendingBridge ? ` + ${Math.round(this.pendingBridge.pcm.length / 192)}ms bridge` : ''}`,
     );
   }
 
@@ -865,6 +896,69 @@ export class PlaybackController {
     void this.librespot.seekMs(xfadeSeekMs).catch((err: unknown) => {
       console.warn(`[playback] crossfade seek failed: ${err instanceof Error ? err.message : err}`);
     });
+  }
+
+  /**
+   * Start the handoff bridge for the track that just started, if the crossfade
+   * decoded one for it. The bridge plays the incoming track's head (from the
+   * cached YouTube match) straight into the mix stream at realtime pace, so
+   * the room keeps hearing the song while librespot loads the Spotify track.
+   * It hands over as soon as Spotify's own PCM arrives.
+   */
+  private startBridgeFor(current: TrackInfo): void {
+    const pb = this.pendingBridge;
+    this.pendingBridge = null;
+    if (!pb || pb.uri !== current.uri) return;
+    if ((current.source ?? 'spotify') !== 'spotify' || this.spotifyFallback) return;
+    if (pb.pcm.length < PlaybackController.BRIDGE_SLICE_BYTES) return;
+    this.stopBridge();
+    this.bridgePcm = pb.pcm;
+    this.bridgeUri = current.uri;
+    this.bridgeFadeLeft = 0;
+    const t = setInterval(() => this.bridgeTick(), 20);
+    t.unref?.();
+    this.bridgeTimer = t;
+    console.log(
+      `[playback] crossfade bridge: covering the librespot start of "${current.name}" with ` +
+        `${Math.round(pb.pcm.length / 192)}ms of head`,
+    );
+  }
+
+  /** Feed one 20 ms slice of the bridge; hand over once Spotify is producing. */
+  private bridgeTick(): void {
+    if (!this.bridgePcm || this.bridgePcm.length === 0) {
+      this.stopBridge();
+      return;
+    }
+    // A user pause must not burn the bridge away silently.
+    if (this.voice.isPaused?.()) return;
+    // Spotify has started delivering PCM: fade the bridge out under it.
+    if (this.bridgeFadeLeft === 0 && this.lastSpotifyPcmAt > 0 && Date.now() - this.lastSpotifyPcmAt < 400) {
+      this.bridgeFadeLeft = PlaybackController.BRIDGE_FADE_MS;
+    }
+    const slice = this.bridgePcm.subarray(0, PlaybackController.BRIDGE_SLICE_BYTES);
+    this.bridgePcm = this.bridgePcm.subarray(slice.length);
+    let out = slice;
+    const wasFading = this.bridgeFadeLeft > 0;
+    if (wasFading) {
+      const gain = Math.max(0, this.bridgeFadeLeft / PlaybackController.BRIDGE_FADE_MS);
+      out = Buffer.allocUnsafe(slice.length);
+      for (let i = 0; i + 1 < slice.length; i += 2) {
+        out.writeInt16LE(Math.round(slice.readInt16LE(i) * gain), i);
+      }
+      this.bridgeFadeLeft -= 20;
+    }
+    this.voice.feedPcm(out);
+    if (this.bridgePcm.length === 0 || (wasFading && this.bridgeFadeLeft <= 0)) this.stopBridge();
+  }
+
+  /** Stop the bridge (a skip, a stop, or a completed hand-over). */
+  private stopBridge(): void {
+    if (this.bridgeTimer) clearInterval(this.bridgeTimer);
+    this.bridgeTimer = null;
+    this.bridgePcm = null;
+    this.bridgeUri = null;
+    this.bridgeFadeLeft = 0;
   }
 
   /**
@@ -1307,6 +1401,7 @@ export class PlaybackController {
         this.spotifyRetryAttempts = 0;
         this.seekStallResume(current.uri);
         this.seekAfterCrossfade(xfadeSeek);
+        this.startBridgeFor(current);
       } catch (err) {
         if (err instanceof SpotifyError && err.status === 404 && this.librespot?.ensureDevice) {
           // Device not registered (usually librespot mid-reconnect). Re-register
@@ -1327,6 +1422,7 @@ export class PlaybackController {
             this.spotifyRetryAttempts = 0;
             this.seekStallResume(current.uri);
             this.seekAfterCrossfade(xfadeSeek);
+            this.startBridgeFor(current);
           } catch (retryErr) {
             this.stopSpotifyFeed();
             this.voice.stopStream();
@@ -2072,6 +2168,9 @@ export class PlaybackController {
       });
       fIn.on('drain', () => this.librespot?.resumeSocket());
       fOut.on('data', (d) => {
+        // Spotify itself is producing audio again — the handoff bridge (see
+        // startBridgeFor) watches this to know when to hand over.
+        this.lastSpotifyPcmAt = Date.now();
         const ok = this.voice.feedPcm(d);
         if (!ok) fOut.pause();
       });
@@ -2777,12 +2876,16 @@ export class PlaybackController {
 
   next(keepXfade = false): void {
     this.resumeOnReconnect = false;
+    // A handoff bridge belongs to the track being left; a skip or the natural
+    // advance must never keep feeding it over the next song.
+    this.stopBridge();
     this.flushLocalFeatures();
     this.playGeneration++;
     this.clearPreloadTimer();
     this.clearCrossfadeTimer();
     // A manual skip invalidates a pending crossfade seek; a natural end keeps it.
     if (!keepXfade) this.pendingXfadeSeekMs = 0;
+    if (!keepXfade) this.pendingBridge = null;
     this.lastSource = this.currentSource();
     // Remember what was playing: if this advance wasn't a natural end, the track
     // was abandoned early (skip / jump / voteskip) — the mini-games need to know.
@@ -3094,6 +3197,7 @@ export class PlaybackController {
   /** Stop everything (queue cleared). */
   stopAll(): void {
     this.resumeOnReconnect = false;
+    this.stopBridge();
     this.stopFeedSupervisor();
     this.clearStartWatchdog();
     this.flushLocalFeatures();
