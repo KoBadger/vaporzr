@@ -5,6 +5,7 @@ import {
   amokGroundedFacts,
   amokProviderAttempts,
   amokProviderChain,
+  amokTranscribe,
 } from '../amokProvider.js';
 
 import { rmSync } from 'node:fs';
@@ -184,6 +185,43 @@ describe('cloudflare adapter', () => {
       await expect(amokChat({ messages: [{ role: 'user', content: 'hi' }] })).rejects.toThrow(/HTTP 401/);
       const attempts = amokProviderAttempts();
       expect(attempts.find((a) => a.provider === 'openrouter')).toMatchObject({ ok: false });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('transcribes speech through Workers AI whisper', async () => {
+    process.env.AMOK_PROVIDER = 'cloudflare';
+    process.env.CLOUDFLARE_ACCOUNT_ID = 'acct-test';
+    process.env.CLOUDFLARE_API_TOKEN = 'cf-test';
+    const calls: Array<{ url: string; body: unknown }> = [];
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      calls.push({ url: String(url), body: init.body });
+      return new Response(JSON.stringify({ result: { text: 'hey amok, play some sublime' } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+    // Not a real WAV: ffmpeg (when present) refuses it and the adapter falls
+    // back to the original bytes, which is exactly the resilience under test.
+    try {
+      const transcript = await amokTranscribe(Buffer.alloc(48_000 * 2, 1));
+      expect(transcript).toBe('hey amok, play some sublime');
+      expect(calls).toHaveLength(1);
+      expect(calls[0]!.url).toContain('/ai/run/@cf/openai/whisper');
+      expect(calls[0]!.body).toBeInstanceOf(Uint8Array);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('returns null for silence instead of throwing', async () => {
+    process.env.AMOK_PROVIDER = 'cloudflare';
+    process.env.CLOUDFLARE_ACCOUNT_ID = 'acct-test';
+    process.env.CLOUDFLARE_API_TOKEN = 'cf-test';
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ result: { text: 'NONE' } }), { status: 200 }));
+    try {
+      await expect(amokTranscribe(Buffer.alloc(48_000 * 2, 1))).resolves.toBeNull();
     } finally {
       vi.unstubAllGlobals();
     }
