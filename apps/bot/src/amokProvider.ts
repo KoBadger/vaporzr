@@ -28,6 +28,8 @@
  * from there instead, which keeps the two modules acyclic.
  */
 
+import { spawn } from 'node:child_process';
+import { config } from '@vaporzr/core/config';
 import { amokSettings } from './amokSettings.js';
 
 export type AmokProviderName = 'openrouter' | 'openai' | 'anthropic' | 'groq' | 'google' | 'cloudflare' | 'vertex';
@@ -376,6 +378,56 @@ function makeGoogleAdapter(): AmokAdapter {
   };
 }
 
+/**
+ * Shrink a voice-capture WAV to 16 kHz mono before upload.
+ *
+ * Discord captures at 48 kHz mono; Whisper on Workers AI is billed by audio
+ * length and the REST payload is the raw bytes, so a 3x smaller upload costs
+ * three times less to move. Returns the original buffer if ffmpeg is missing
+ * or fails - correctness beats compression.
+ */
+async function downsampleWavTo16kMono(wav: Buffer): Promise<Buffer> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const chunks: Buffer[] = [];
+    const finish = (buf: Buffer): void => {
+      if (settled) return;
+      settled = true;
+      resolve(buf.length > 0 ? buf : wav);
+    };
+    try {
+      const ff = spawn(
+        config.ffmpegPath,
+        ['-hide_banner', '-loglevel', 'error', '-i', 'pipe:0', '-ac', '1', '-ar', '16000', '-f', 'wav', 'pipe:1'],
+        { windowsHide: true },
+      );
+      const timer = setTimeout(() => {
+        try {
+          ff.kill();
+        } catch {
+          /* already gone */
+        }
+        finish(wav);
+      }, 8_000);
+      ff.stdout.on('data', (chunk: Buffer) => chunks.push(chunk));
+      ff.on('error', () => {
+        clearTimeout(timer);
+        finish(wav);
+      });
+      ff.on('close', (code) => {
+        clearTimeout(timer);
+        finish(code === 0 ? Buffer.concat(chunks) : wav);
+      });
+      ff.stdin.on('error', () => {
+        /* EPIPE when ffmpeg dies early; close handler resolves */
+      });
+      ff.stdin.end(wav);
+    } catch {
+      finish(wav);
+    }
+  });
+}
+
 function makeCloudflareAdapter(): AmokAdapter {
   // Model ids contain slashes (`@cf/meta/llama-3.3-70b-instruct-fp8-fast`).
   // `encodeURIComponent` would turn them into `%2F`, which Cloudflare answers
@@ -417,6 +469,31 @@ function makeCloudflareAdapter(): AmokAdapter {
       const text = (data.result?.response ?? '').trim();
       if (!text) throw new Error('empty completion');
       return text;
+    },
+
+    async transcribe(wav) {
+      try {
+        // 48 kHz capture in, 16 kHz out: Whisper accepts raw bytes on the REST
+        // route (verified: application/octet-stream 200), and the smaller body
+        // is a third of the upload.
+        const bytes = await downsampleWavTo16kMono(wav);
+        const res = await fetch(endpoint(env('AMOK_STT_MODEL') || '@cf/openai/whisper'), {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${keyFor('cloudflare')}`,
+            'Content-Type': 'application/octet-stream',
+          },
+          body: new Uint8Array(bytes),
+          signal: AbortSignal.timeout(12_000),
+        });
+        if (!res.ok) return null;
+        const data = (await res.json()) as { result?: { text?: string } };
+        const text = (data.result?.text ?? '').trim();
+        if (!text || /^none\.?$/i.test(text)) return null;
+        return text;
+      } catch {
+        return null;
+      }
     },
   };
 }
