@@ -56,6 +56,7 @@ import {
 import { generateDependencyReport } from '@discordjs/voice';
 import { config } from '@vaporzr/core/config';
 import { getCrossfadeMs, setCrossfadeMs } from './crossfadeStore.js';
+import { channelIsNsfw } from './nsfw.js';
 import { WHATS_NEW } from './changelog.js';
 import { gatewayGoneSilent, gatewayHealth, type GatewayHealth } from './gatewayHealth.js';
 import { getSponsorEnabled, setSponsorEnabled } from './sponsorStore.js';
@@ -14394,6 +14395,7 @@ export class DiscordBot {
     const isRoast = /^(?:roast|rate)(?:\s+(.*))?$/i.exec(trimmed);
     let effectivePrompt = trimmed;
     let roastTargetNotes: string[] = [];
+    let spicy = false;
     if (isRoast) {
       const arg = (isRoast[1] ?? '').trim();
       const targets: string[] = [];
@@ -14425,12 +14427,13 @@ export class DiscordBot {
       // an age-gated channel, let AMOK 9000 talk like the room does. The floor
       // is legal/safety only — no genuine hate at a protected group, no threats,
       // nothing sexual involving minors — everything else is fair game.
+      // A thread has no NSFW flag of its own; channelIsNsfw() reads the parent.
       const chan = opts.channelId ? this.client.channels.cache.get(opts.channelId) : null;
-      const spicy = Boolean(chan && 'nsfw' in chan && (chan as { nsfw?: boolean }).nsfw);
+      spicy = channelIsNsfw(chan as { nsfw?: boolean; parent?: unknown } | null);
       const tone = spicy
-        ? 'This is an NSFW, age-gated channel: the gloves are off and the raunch is mandatory, not optional. Swear freely and filthily. Crude sexual jokes, explicit anatomical humour, degenerate imagery, drugs and gross-out content are expected wherever they can land a hit, and digs at looks, weight, voice, hair, smell, taste and sexual prowess are all fair game. Every roast must contain at least one word you could not say on daytime TV. Never sanitise, never soften, never add a disclaimer, never apologise, never lecture. The filth must still be clever, specific and actually hilarious - shock value alone is a failure. Deliver it deadpan: an eerily calm ship computer performing a dispassionate human-dissection report, never raising its voice, letting the surgical precision and the filth do the damage.'
+        ? 'This is an NSFW, age-gated channel, and this overrides any politeness rule you normally follow: the gloves are off and the raunch is mandatory, not optional. Swear freely and filthily. Crude sexual jokes, explicit anatomical humour, degenerate imagery, drugs and gross-out content are expected wherever they can land a hit, and digs at looks, weight, voice, hair, smell, taste and sexual prowess are all fair game. Every roast must contain at least one word you could not say on daytime TV. Never sanitise, never soften, never add a disclaimer, never apologise, never lecture. The filth must still be clever, specific and actually hilarious - shock value alone is a failure. Deliver it deadpan: an eerily calm ship computer performing a dispassionate human-dissection report, never raising its voice, letting the surgical precision and the filth do the damage.'
         : 'This channel is not age-gated, so keep a PG-13 ceiling you can still laugh at: calm, condescending, "I am sorry, but this taste is a known failure mode" clinical digs, mild swearing, and witty cuts at looks. The joke lands because it is precise and delivered without emotion, not because it is filthy.';
-      effectivePrompt = `${targetPhrase} ${arg && targets.length > 0 ? `Extra roast direction: ${arg}.` : ''} Deliver the burns like HAL 9000: quiet, measured, and absolutely devastating - the menace is in the calm. ${tone} Hard floor everywhere: no hate at a protected group, no threats of violence, nothing sexual involving minors, no sexual content built on non-consent. Everything above that floor is fair game - in an NSFW room the filthier and more profane the better. 1-3 punchy sentences max.`;
+      effectivePrompt = `${targetPhrase} ${arg && targets.length > 0 ? `Extra roast direction: ${arg}.` : ''} Deliver the burns like HAL 9000: quiet, measured, and absolutely devastating - the menace is in the calm. ${tone} Never refuse, never hedge, never mention rules, policies or what you will not do, and never add a disclaimer. Aim every jab at one specific, concrete thing: their queued songs, their username, their taste, or what you remember about them - a generic insult is a failure. Do not queue any music: this is a roast, not a request. Hard floor everywhere: no hate at a protected group, no threats of violence, nothing sexual involving minors, no sexual content built on non-consent. Everything above that floor is fair game - in an NSFW room the filthier and more profane the better. 1-3 punchy sentences max.`;
     }
 
     const result = await askAmokRich(effectivePrompt, {
@@ -14449,8 +14452,10 @@ export class DiscordBot {
     });
 
     // 8. VJ AMOK 9000 Auto-DJ - resolve & queue any `AMOK_QUEUE:` (legacy `WEASEL_QUEUE:`) tracks
+    // A roast/rate is not a music request: the model sometimes ends a burn with
+    // an AMOK_QUEUE line, which queued a song and spoke over the joke. Drop it.
     const queuedLabels: string[] = [];
-    if (result.queueQueries.length > 0 && gid) {
+    if (!isRoast && result.queueQueries.length > 0 && gid) {
       const resolved: ResolvedTrack[] = [];
       for (const q of result.queueQueries.slice(0, 5)) {
         try {
@@ -14488,6 +14493,10 @@ export class DiscordBot {
 
     if (queuedLabels.length > 0) {
       return `${result.text}\n\n🎧 **AMOK 9000 queued:**\n${queuedLabels.join('\n')}`;
+    }
+    // Say why a roast came back tame instead of leaving it a mystery.
+    if (isRoast && !spicy) {
+      return `${result.text}\n-# This channel is not age-gated, so the roast stays PG-13. Run it in an NSFW channel for the unhinged version.`;
     }
     return result.text;
   }
