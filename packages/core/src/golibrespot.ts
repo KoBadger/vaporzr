@@ -21,6 +21,8 @@ export class GoLibrespotManager implements SpotifyBackend {
   private proc: ChildProcess | null = null;
   /** Read fd for the go-librespot PCM FIFO (replaces the old parec capture). */
   private captureFd: number | null = null;
+  /** An fs.open of the FIFO is in flight; a second call must not open again. */
+  private captureOpening = false;
   /** Named pipe go-librespot writes decoded PCM to (audio_backend: pipe). */
   private readonly fifoPath = path.join(config.goLibrespotConfigDir, 'audio.fifo');
   private pcmHandler: ((data: Buffer) => boolean) | null = null;
@@ -407,7 +409,12 @@ export class GoLibrespotManager implements SpotifyBackend {
    * would fill the buffer, block on write and pause the track.
    */
   private startCapture(): void {
-    if (this.captureFd !== null) return;
+    // `captureFd` is only set in the fs.open callback, so two calls in the same
+    // tick (start() opens before AND after spawning go-librespot) both passed
+    // the old check and left a second, never-read reader fd on the FIFO for the
+    // life of the process. Track the in-flight open too.
+    if (this.captureFd !== null || this.captureOpening) return;
+    this.captureOpening = true;
     this.ensureFifo();
     const bufSize = 1 << 16;
     const retry = (): void => {
@@ -416,6 +423,7 @@ export class GoLibrespotManager implements SpotifyBackend {
       t.unref?.();
     };
     fs.open(this.fifoPath, 'r', (err, fd) => {
+      this.captureOpening = false;
       if (err) {
         retry();
         return;
