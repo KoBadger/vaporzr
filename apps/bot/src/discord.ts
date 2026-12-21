@@ -72,6 +72,16 @@ import {
   type ResolvedTrack,
 } from '@vaporzr/core/spotify';
 import { getMeasuredFeatures } from '@vaporzr/core/featureStore';
+import {
+  buildFullMix,
+  clusterTracks,
+  describeCluster,
+  MIX_MODE_INFO,
+  orderForFlow,
+  type MixCluster,
+  type MixOrder,
+  type MixTrack,
+} from '@vaporzr/core/mix';
 import { orderByVibe, orderBySonic, SHUFFLE_MODE_LABEL, type ShuffleMode } from '@vaporzr/core/smartShuffle';
 import { cosineEnabled, cosineSimilarScores, cosineSimilarCandidates, cosineRoomFit } from '@vaporzr/core/cosine';
 import { THEMES, themeById } from './themes.js';
@@ -834,9 +844,25 @@ const COMMANDS = [
   new SlashCommandBuilder().setName('mashups').setDescription('Show past mashup games and their winners'),
   new SlashCommandBuilder()
     .setName('mix')
-    .setDescription('Crossfade two tracks into one DJ-style mix')
-    .addStringOption((o) => o.setName('a').setDescription('First track (link or name)').setRequired(true))
-    .addStringOption((o) => o.setName('b').setDescription('Second track (link or name)').setRequired(true))
+    .setDescription('Crossfade two tracks, or turn a saved playlist into a mix')
+    .addStringOption((o) =>
+      o.setName('playlist').setDescription('Saved playlist to mix (V@pl lists them)').setRequired(false),
+    )
+    .addStringOption((o) =>
+      o
+        .setName('mode')
+        .setDescription('Playlist mix order: menu (default), flow, harmonic, energy, full')
+        .setRequired(false)
+        .addChoices(
+          { name: 'menu', value: 'menu' },
+          { name: 'flow', value: 'flow' },
+          { name: 'harmonic', value: 'harmonic' },
+          { name: 'energy', value: 'energy' },
+          { name: 'full', value: 'full' },
+        ),
+    )
+    .addStringOption((o) => o.setName('a').setDescription('First track (link or name)').setRequired(false))
+    .addStringOption((o) => o.setName('b').setDescription('Second track (link or name)').setRequired(false))
     .addIntegerOption((o) =>
       o
         .setName('crossfade')
@@ -1057,6 +1083,18 @@ export class DiscordBot {
    * choice had been taken.
    */
   private pendingPlayNow = new Map<string, { guildId: string; userId: string; uri: string; name: string }>();
+  /** token -> a live playlist-mix menu (clusters already computed). */
+  private pendingMix = new Map<
+    string,
+    {
+      guildId: string;
+      userId: string;
+      playlistName: string;
+      tracks: MixTrack[];
+      clusters: MixCluster[];
+      createdAt: number;
+    }
+  >();
   /** token -> pending /skipto picker. */
   private pendingSkipTo = new Map<string, { guildId: string; createdAt: number }>();
   /**
@@ -2891,6 +2929,8 @@ export class DiscordBot {
     if (interaction.isStringSelectMenu()) {
       if (interaction.customId === 'qa:pick') {
         await this.handleQueueAdjust(interaction);
+      } else if (interaction.customId.startsWith('vzmix:')) {
+        await this.handleMixPick(interaction);
       } else if (interaction.customId === 'queue_page') {
         const s = this.sessionFor(interaction.guildId);
         const start = parseInt(interaction.values[0] ?? '0', 10);
@@ -4451,9 +4491,57 @@ export class DiscordBot {
 
       case 'mix': {
         if (!this.requireLevel('mix', interaction)) return this.deny(interaction);
+        const playlist = interaction.options.getString('playlist');
+        if (playlist) {
+          if (!interaction.guildId) {
+            return void (await interaction.reply({
+              content: 'Must be used in a server.',
+              flags: MessageFlags.Ephemeral,
+            }));
+          }
+          await interaction.deferReply();
+          const loaded = await this.mixLoad(interaction.guildId, playlist);
+          if (typeof loaded === 'string') {
+            await interaction.editReply(loaded);
+            break;
+          }
+          const mode = interaction.options.getString('mode') ?? 'menu';
+          if (mode === 'menu') {
+            const clusters = clusterTracks(loaded.tracks);
+            const token = randomBytes(6).toString('hex');
+            this.pendingMix.set(token, {
+              guildId: interaction.guildId,
+              userId: interaction.user.id,
+              playlistName: loaded.name,
+              tracks: loaded.tracks,
+              clusters,
+              createdAt: Date.now(),
+            });
+            const t = setTimeout(() => this.pendingMix.delete(token), 10 * 60_000);
+            t.unref?.();
+            await interaction.editReply(this.mixMenu(loaded, token, clusters));
+          } else {
+            const value =
+              mode === 'full' ? 'm:full' : mode === 'flow' ? 'm:vibe' : mode === 'harmonic' ? 'm:key' : 'm:energy';
+            await interaction.editReply(
+              await this.queueMix(
+                s,
+                { guildId: interaction.guildId, tracks: loaded.tracks, clusters: clusterTracks(loaded.tracks) },
+                value,
+                interaction.user.username,
+                () => this.ensureJoinedForPlayback(interaction, s),
+              ),
+            );
+          }
+          break;
+        }
         await interaction.deferReply();
-        const a = interaction.options.getString('a', true);
-        const b = interaction.options.getString('b', true);
+        const a = interaction.options.getString('a');
+        const b = interaction.options.getString('b');
+        if (!a || !b) {
+          await interaction.editReply('Give me two tracks (`a` and `b`), or a saved `playlist` to mix.');
+          break;
+        }
         const sec = interaction.options.getInteger('crossfade') ?? 6;
         await interaction.editReply(await this.mixTracks(s, a, b, sec));
         break;
@@ -6176,13 +6264,55 @@ export class DiscordBot {
 
         case 'mix': {
           if (!canUse('mix')) return void (await deny());
-          const parts = args
+          const raw = args.trim();
+          const barParts = raw
             .split(/\s*\|\s*|\s*->\s*/)
             .map((x) => x.trim())
             .filter(Boolean);
-          if (parts.length < 2) return void (await message.reply('Usage: `V@mix <a> | <b> [seconds]` (or `/mix`).'));
-          const sec = parts[2] ? parseInt(parts[2], 10) : 6;
-          await message.reply(await this.mixTracks(s, parts[0], parts[1], Number.isFinite(sec) ? sec : 6));
+          if (barParts.length >= 2) {
+            const sec = barParts[2] ? parseInt(barParts[2], 10) : 6;
+            await message.reply(await this.mixTracks(s, barParts[0], barParts[1], Number.isFinite(sec) ? sec : 6));
+            break;
+          }
+          const [name, mode] = raw.split(/\s+/).filter(Boolean);
+          if (!name) {
+            return void (await message.reply(
+              'Usage: `V@mix <playlist> [flow|harmonic|energy|full|<n>]` for a set, or `V@mix <a> | <b> [seconds]` to blend two tracks.',
+            ));
+          }
+          if (!mode) {
+            await this.showMixMenu(message, name);
+            break;
+          }
+          if (!message.guildId) return void (await message.reply('Must be used in a server.'));
+          const loaded = await this.mixLoad(message.guildId, name);
+          if (typeof loaded === 'string') return void (await message.reply(loaded));
+          const m = mode.toLowerCase();
+          const value = /^\d+$/.test(m)
+            ? `c:${Number(m) - 1}`
+            : m === 'flow' || m === 'vibe'
+              ? 'm:vibe'
+              : m === 'harmonic' || m === 'key'
+                ? 'm:key'
+                : m === 'energy'
+                  ? 'm:energy'
+                  : m === 'full' || m === 'all'
+                    ? 'm:full'
+                    : '';
+          if (!value) {
+            return void (await message.reply(
+              'Unknown mix mode. Use `flow`, `harmonic`, `energy`, `full`, or a vibe number from `V@mix <playlist>`.',
+            ));
+          }
+          await message.reply(
+            await this.queueMix(
+              s,
+              { guildId: message.guildId, tracks: loaded.tracks, clusters: clusterTracks(loaded.tracks) },
+              value,
+              message.author.username,
+              () => this.ensureJoinedForMessage(message, s),
+            ),
+          );
           break;
         }
 
@@ -12338,6 +12468,170 @@ export class DiscordBot {
     return `🎚️ Mixing **${truncate(ra.name, 60)}** → **${truncate(rb.name, 60)}** with a ${d}s crossfade.`;
   }
 
+  /**
+   * Load a saved playlist with whatever audio features are already known.
+   * Locally measured features win (they exist for every source); the Spotify
+   * API fills the gaps for Spotify tracks. Unknown tracks stay in the mix, they
+   * just can't influence the vibe grouping.
+   */
+  private async mixLoad(
+    guildId: string,
+    name: string,
+  ): Promise<{ name: string; tracks: MixTrack[]; withFeatures: number } | string> {
+    const pl = this.playlists.get(guildId, name);
+    if (!pl) {
+      return `No playlist called **${name}**. \`V@pl\` lists saved ones, \`V@save <name>\` saves the current queue.`;
+    }
+    const ids = pl.tracks
+      .map((t) => extractSpotifyId(t.uri))
+      .filter((x): x is string => !!x)
+      .slice(0, 100);
+    let api = new Map<string, AudioFeatures>();
+    if (ids.length > 0) {
+      try {
+        api = await getAudioFeatures(ids);
+      } catch {
+        /* measured features only */
+      }
+    }
+    const tracks: MixTrack[] = pl.tracks.map((t) => {
+      const id = extractSpotifyId(t.uri);
+      const features = (id ? api.get(id) : undefined) ?? getMeasuredFeatures(t.uri) ?? null;
+      return { ...t, features };
+    });
+    return { name: pl.name, tracks, withFeatures: tracks.filter((t) => t.features).length };
+  }
+
+  /** Embed + select menu for a loaded mix, shared by text and slash. */
+  private mixMenu(
+    loaded: { name: string; tracks: MixTrack[]; withFeatures: number },
+    token: string,
+    clusters: MixCluster[],
+  ): { embeds: EmbedBuilder[]; components: ActionRowBuilder<StringSelectMenuBuilder>[] } {
+    const embed = new EmbedBuilder()
+      .setTitle(`🎛️ Mix · ${loaded.name}`)
+      .setColor(this.themeColor())
+      .setDescription(
+        "Pick a vibe group or an ordering mode. Picks are **queued after what's playing** and every transition is blended, so you can stack a few.\n" +
+          `${loaded.withFeatures}/${loaded.tracks.length} tracks had vibe data (played before, or Spotify) — the rest are spread evenly.\n` +
+          'The menu stays live for 10 minutes.',
+      );
+    for (const c of clusters) {
+      embed.addFields({ name: `${c.emoji} ${c.label}`, value: truncate(describeCluster(c), 1024), inline: true });
+    }
+    for (const m of MIX_MODE_INFO) {
+      embed.addFields({ name: `${m.emoji} ${m.label}`, value: truncate(m.detail, 1024), inline: true });
+    }
+    const menu = new StringSelectMenuBuilder()
+      .setCustomId(`vzmix:${token}`)
+      .setPlaceholder('Pick a vibe or a mix mode…')
+      .addOptions([
+        ...clusters.map((c) =>
+          new StringSelectMenuOptionBuilder()
+            .setLabel(truncate(`${c.emoji} ${c.label}`, 100))
+            .setDescription(truncate(describeCluster(c).split('\n')[0], 100))
+            .setValue(`c:${c.index}`),
+        ),
+        ...MIX_MODE_INFO.map((m) =>
+          new StringSelectMenuOptionBuilder()
+            .setLabel(truncate(`${m.emoji} ${m.label}`, 100))
+            .setDescription(truncate(m.short, 100))
+            .setValue(`m:${m.id}`),
+        ),
+      ]);
+    return { embeds: [embed], components: [new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(menu)] };
+  }
+
+  /** Register a mix menu and reply with it (text command). */
+  private async showMixMenu(message: Message, name: string): Promise<void> {
+    if (!message.guildId) return void (await message.reply('Must be used in a server.'));
+    const loaded = await this.mixLoad(message.guildId, name);
+    if (typeof loaded === 'string') return void (await message.reply(loaded));
+    const clusters = clusterTracks(loaded.tracks);
+    const token = randomBytes(6).toString('hex');
+    this.pendingMix.set(token, {
+      guildId: message.guildId,
+      userId: message.author.id,
+      playlistName: loaded.name,
+      tracks: loaded.tracks,
+      clusters,
+      createdAt: Date.now(),
+    });
+    const t = setTimeout(() => this.pendingMix.delete(token), 10 * 60_000);
+    t.unref?.();
+    await message.reply(this.mixMenu(loaded, token, clusters));
+  }
+
+  /** Which tracks a menu value stands for, and what to call the result. */
+  private mixPick(
+    pending: { tracks: MixTrack[]; clusters: MixCluster[] },
+    value: string,
+  ): { tracks: MixTrack[]; label: string } {
+    if (value.startsWith('c:')) {
+      const c = pending.clusters[Number.parseInt(value.slice(2), 10)];
+      return c ? { tracks: c.tracks, label: `${c.emoji} ${c.label}` } : { tracks: [], label: '' };
+    }
+    const id = value.slice(2) as MixOrder | 'full';
+    const info = MIX_MODE_INFO.find((m) => m.id === id);
+    const label = info ? `${info.emoji} ${info.label}` : 'Mix';
+    if (id === 'full') return { tracks: buildFullMix(pending.tracks), label };
+    if (id === 'vibe' || id === 'key' || id === 'energy') {
+      return { tracks: orderForFlow(pending.tracks, id), label };
+    }
+    return { tracks: [], label };
+  }
+
+  /** Queue a mix pick and describe what was queued. */
+  private async queueMix(
+    s: Session,
+    pending: { guildId: string; tracks: MixTrack[]; clusters: MixCluster[] },
+    value: string,
+    addedBy: string,
+    join: () => Promise<boolean>,
+  ): Promise<string> {
+    const { tracks, label } = this.mixPick(pending, value);
+    if (tracks.length === 0) return '⚠️ Nothing to queue for that pick.';
+    const queued = tracks.map((t) => ({ ...t, source: t.source as ResolvedTrack['source'] }));
+    const failed = await this.playTracks(s, queued, addedBy, join);
+    const head = tracks
+      .slice(0, 3)
+      .map((t) => `**${truncate(t.name, 50)}**`)
+      .join(', ');
+    const more = tracks.length > 3 ? ` +${tracks.length - 3} more` : '';
+    return (
+      `${label} queued — ${tracks.length} track${tracks.length === 1 ? '' : 's'} (${head}${more}).` +
+      `${failed ? `\n⚠️ ${failed}` : ''}\nTip: \`V@crossfade 8\` gives longer blends for a set.`
+    );
+  }
+
+  /** Select-menu handler for the V@mix menu. */
+  private async handleMixPick(i: StringSelectMenuInteraction): Promise<void> {
+    const token = i.customId.slice('vzmix:'.length);
+    const pending = this.pendingMix.get(token);
+    if (!pending) {
+      await i
+        .reply({ content: '⌛ This mix menu expired — run `V@mix <playlist>` again.', flags: MessageFlags.Ephemeral })
+        .catch(() => {});
+      return;
+    }
+    if (i.user.id !== pending.userId) {
+      await i
+        .reply({ content: '❌ Only the person who opened this mix can pick from it.', flags: MessageFlags.Ephemeral })
+        .catch(() => {});
+      return;
+    }
+    await i.deferReply({ flags: MessageFlags.Ephemeral }).catch(() => {});
+    const s = this.sessionFor(pending.guildId);
+    try {
+      const msg = await this.queueMix(s, pending, i.values[0] ?? '', i.user.username, () =>
+        this.ensureJoinedForPlayback(i, s),
+      );
+      await i.editReply(msg).catch(() => {});
+    } catch (err) {
+      await i.editReply(`❌ ${err instanceof Error ? err.message : 'Could not queue that mix.'}`).catch(() => {});
+    }
+  }
+
   /** Auto-hype: on a strong beat, fire a short SFX for the primary guild (throttled). */
   private onBeat(): void {
     const guildId = this.bridge.getPrimaryGuildId();
@@ -14992,6 +15286,7 @@ const HELP_CATEGORIES: Array<{ id: string; emoji: string; name: string; blurb: s
       '`V@deck` — live two-deck mixer (`a <song>`, `sync`, `cross`)',
       '`<base>/rehearsal` — decks with no voice channel; the mix plays in your tab',
       '`/mix <a> <b>` `V@mix` — crossfade two tracks',
+      '`V@mix <playlist>` — vibe groups, harmonic order or a full blended set',
       '`/mashup <a> <b>` `V@mashup` — tempo/key-matched blend',
       '`V@mashup list` · `remove` · `edit` · `clear` — mashup queue',
       '`/mashupgame` `V@mg` — vote on stem blends · `/mashups` `V@mh` — winners',
