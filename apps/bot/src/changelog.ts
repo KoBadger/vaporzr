@@ -25,15 +25,11 @@ export const WHATS_NEW: WhatsNew = {
     },
     {
       title: 'Crossfades bridge the gap',
-      body: 'When a Spotify song hands off, the next track keeps playing from its YouTube match until Spotify takes over — no more awkward pause.',
+      body: 'Spotify handoffs keep playing the next track from its YouTube match until Spotify takes over, and blends now land on the beat grid instead of half a beat off.',
     },
     {
       title: 'Play a search pick right away',
       body: 'Picking a different result from a V@p search now offers a ▶ Play now button to switch to it immediately, not just queue it.',
-    },
-    {
-      title: 'Playlists play next',
-      body: 'Playlists queue right after the current song, and single requests jump ahead while a playlist is still queued.',
     },
     {
       title: 'Quieter failures, faster recovery',

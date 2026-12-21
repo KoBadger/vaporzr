@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-import { crossfadePcm, equalPowerIn, equalPowerOut, fadeInPcm } from '../crossfade.js';
+import { beatPadMs, crossfadePcm, equalPowerIn, equalPowerOut, fadeInPcm } from '../crossfade.js';
 
 /**
  * Audio-level checks for the blend, as opposed to the scheduling checks in
@@ -111,5 +111,32 @@ describe('fadeInPcm', () => {
     expect(equalPowerIn(1)).toBeCloseTo(1, 12);
     expect(equalPowerOut(0)).toBeCloseTo(1, 12);
     expect(equalPowerOut(1)).toBeCloseTo(0, 12);
+  });
+});
+
+describe('beatPadMs', () => {
+  // 120 BPM = one beat every 500 ms.
+  it('pads the head so its first beat lands on the next outgoing beat', () => {
+    // Outgoing at 1250 ms: next beat is 250 ms away. Head's first beat: 100 ms.
+    expect(beatPadMs({ outgoingPositionMs: 1250, bpm: 120, incomingFirstBeatMs: 100 })).toBe(150);
+  });
+
+  it('trims instead when padding would be over half a beat', () => {
+    // 250 ms to the next beat, head beat at 400 ms -> trim 150 ms.
+    expect(beatPadMs({ outgoingPositionMs: 1250, bpm: 120, incomingFirstBeatMs: 400 })).toBe(-150);
+  });
+
+  it('never shifts by more than half a beat', () => {
+    for (let pos = 0; pos < 2000; pos += 130) {
+      for (const first of [0, 90, 250, 490]) {
+        expect(
+          Math.abs(beatPadMs({ outgoingPositionMs: pos, bpm: 128, incomingFirstBeatMs: first })),
+        ).toBeLessThanOrEqual(60000 / 128 / 2 + 1);
+      }
+    }
+  });
+
+  it('is a no-op without a usable tempo', () => {
+    expect(beatPadMs({ outgoingPositionMs: 1000, bpm: 0, incomingFirstBeatMs: 100 })).toBe(0);
   });
 });

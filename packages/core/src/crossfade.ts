@@ -110,6 +110,29 @@ function clamp16(v: number): number {
 }
 
 /**
+ * How far to shift the incoming head so its beats land on the outgoing track's
+ * beat grid, in milliseconds. Positive pads silence at the head's start;
+ * negative trims it. Always within half a beat, so it can never feel late.
+ *
+ * `outgoingPositionMs` is where the outgoing track is when the overlay starts,
+ * `bpm` its tempo, and `incomingFirstBeatMs` the phase of the incoming head's
+ * first beat (see bestBeatPhaseMs in tempo.ts). The head is assumed to be
+ * already tempo-matched to the outgoing track.
+ */
+export function beatPadMs(args: { outgoingPositionMs: number; bpm: number; incomingFirstBeatMs: number }): number {
+  const { outgoingPositionMs, bpm, incomingFirstBeatMs } = args;
+  if (!(bpm > 0) || !Number.isFinite(bpm)) return 0;
+  const period = 60000 / bpm;
+  if (!(period > 0) || period > 4000) return 0;
+  const toNextBeat = (period - (((outgoingPositionMs % period) + period) % period)) % period;
+  let pad = (toNextBeat - incomingFirstBeatMs) % period;
+  if (pad < 0) pad += period;
+  // Rounding to the nearest side keeps the shift at half a beat at most.
+  if (pad > period / 2) pad -= period;
+  return Math.round(pad);
+}
+
+/**
  * Apply a rising gain ramp to the first `ms` of 48 kHz stereo Int16 PCM, leaving
  * the rest untouched. Returns a new Buffer (input is not mutated).
  */

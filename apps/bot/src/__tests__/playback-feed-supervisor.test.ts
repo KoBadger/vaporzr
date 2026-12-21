@@ -423,6 +423,7 @@ describe('Spotify feed supervisor', () => {
       pendingBridge: { uri: string; pcm: Buffer } | null;
       startBridgeFor(track: TrackInfo): void;
       bridgeTimer: unknown;
+      bridgeArmed: boolean;
       lastSpotifyPcmAt: number;
     };
     const track = queue.getCurrentTrack()!;
@@ -436,6 +437,7 @@ describe('Spotify feed supervisor', () => {
     expect(internal.bridgeTimer).not.toBeNull();
 
     // Spotify starts producing: the bridge fades out and disarms.
+    internal.bridgeArmed = true;
     internal.lastSpotifyPcmAt = Date.now();
     vi.advanceTimersByTime(1000);
     expect(internal.bridgeTimer).toBeNull();
