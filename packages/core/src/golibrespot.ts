@@ -59,6 +59,10 @@ export class GoLibrespotManager implements SpotifyBackend {
   /** Total PCM bytes captured (44.1 kHz stereo s16 => 176400 B/s) for position tracking. */
   private pcmBytes = 0;
   private static readonly PCM_BYTES_PER_SEC = 44_100 * 2 * 2;
+  /** Bytes of leading PCM to discard while catching the decoder up to the bridge. */
+  private fastForwardBytes = 0;
+  /** Read speedup while fast-forwarding (content itself still advances 1x). */
+  private static readonly FAST_FORWARD_RATE = 6;
 
   /** Mirrors LibrespotManager so the two are interchangeable. */
   get enabled(): boolean {
@@ -448,9 +452,14 @@ export class GoLibrespotManager implements SpotifyBackend {
       let last = Date.now();
       const refill = (): void => {
         const now = Date.now();
-        budget += ((now - last) / 1000) * rt;
+        const boosting = this.fastForwardBytes > 0;
+        const rate = boosting ? rt * GoLibrespotManager.FAST_FORWARD_RATE : rt;
+        budget += ((now - last) / 1000) * rate;
         last = now;
-        if (budget > maxBurst) budget = maxBurst;
+        // Let the boosted reader pull at least a full buffer per turn; once
+        // caught up the normal 500 ms cap resumes.
+        const cap = boosting ? Math.max(maxBurst, bufSize) : maxBurst;
+        if (budget > cap) budget = cap;
       };
       const readLoop = (): void => {
         if (this.captureFd !== fd) return;
@@ -478,10 +487,22 @@ export class GoLibrespotManager implements SpotifyBackend {
           budget -= bytesRead;
           this.pcmBytes += bytesRead;
           this.lastPcmAt = Date.now();
-          try {
-            this.pcmHandler?.(buf.subarray(0, bytesRead));
-          } catch {
-            /* ignore */
+          let data = buf.subarray(0, bytesRead);
+          // Discard the leading PCM that corresponds to audio the bridge has
+          // already played while go-librespot was loading the track. Drop whole
+          // reads until the exact (frame-aligned) target is reached, then pass
+          // the remainder through; the total skipped is always a multiple of 4.
+          if (this.fastForwardBytes > 0 && data.length > 0) {
+            const skip = Math.min(this.fastForwardBytes, data.length);
+            this.fastForwardBytes -= skip;
+            data = data.subarray(skip);
+          }
+          if (data.length > 0) {
+            try {
+              this.pcmHandler?.(data);
+            } catch {
+              /* ignore */
+            }
           }
           readLoop();
         });
@@ -504,6 +525,7 @@ export class GoLibrespotManager implements SpotifyBackend {
 
   stop(): void {
     this.stopped = true;
+    this.fastForwardBytes = 0;
     if (this.watchdog) {
       clearInterval(this.watchdog);
       this.watchdog = null;
@@ -540,9 +562,38 @@ export class GoLibrespotManager implements SpotifyBackend {
     }
   }
 
-  /** Start playback of a Spotify URI via the local API. */
-  async playUri(uri: string): Promise<boolean> {
-    return this.post('/player/play', { uri });
+  /**
+   * Start playback of a Spotify URI via the local API.
+   *
+   * `positionMs` is passed to go-librespot's `/player/play`, which loads the
+   * track paused, seeks to the offset and only then unpauses. That is atomic:
+   * a separate `/player/seek` arriving while the track is still loading is
+   * ignored by go-librespot ("no primary stream"), which made every crossfaded
+   * track start from 0:00.
+   */
+  async playUri(uri: string, opts?: { positionMs?: number }): Promise<boolean> {
+    this.fastForwardBytes = 0;
+    const body: { uri: string; position?: number } = { uri };
+    const position = Math.round(opts?.positionMs ?? 0);
+    if (position > 0) body.position = position;
+    return this.post('/player/play', body);
+  }
+
+  /**
+   * Drop the next `ms` of decoded PCM from the FIFO while reading ahead faster
+   * than realtime. Used at a crossfade handoff: the bridge has been playing the
+   * incoming track's head while go-librespot loaded, so Spotify's output is
+   * behind the bridge by the load latency. Fast-forwarding its first PCM makes
+   * the two streams match when the bridge fades out. Passing 0 cancels a skip
+   * that is still in progress.
+   */
+  fastForwardPcm(ms: number): void {
+    if (ms <= 0) {
+      this.fastForwardBytes = 0;
+      return;
+    }
+    const bytes = Math.round((ms / 1000) * GoLibrespotManager.PCM_BYTES_PER_SEC);
+    this.fastForwardBytes += Math.floor(bytes / 4) * 4;
   }
 
   async pausePlayback(): Promise<void> {

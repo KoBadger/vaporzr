@@ -448,7 +448,7 @@ describe('Spotify feed supervisor', () => {
   it('crossfade bridge: keeps playing the incoming head until Spotify PCM arrives', () => {
     const { controller, queue, voice } = build({});
     const internal = controller as unknown as {
-      pendingBridge: { uri: string; pcm: Buffer } | null;
+      pendingBridge: { uri: string; pcm: Buffer; startMs: number; ratio: number } | null;
       startBridgeFor(track: TrackInfo): void;
       bridgeTimer: unknown;
       bridgeArmed: boolean;
@@ -456,7 +456,7 @@ describe('Spotify feed supervisor', () => {
     };
     const track = queue.getCurrentTrack()!;
     // Enough 20 ms slices that the fade, not the buffer, decides the stop.
-    internal.pendingBridge = { uri: track.uri, pcm: Buffer.alloc(60 * 3840) };
+    internal.pendingBridge = { uri: track.uri, pcm: Buffer.alloc(60 * 3840), startMs: 8000, ratio: 1 };
     internal.startBridgeFor(track);
     const feed = voice.feedPcm as unknown as ReturnType<typeof vi.fn>;
 
@@ -474,12 +474,12 @@ describe('Spotify feed supervisor', () => {
   it('crossfade bridge: stops at the end of the head', () => {
     const { controller, queue } = build({});
     const internal = controller as unknown as {
-      pendingBridge: { uri: string; pcm: Buffer } | null;
+      pendingBridge: { uri: string; pcm: Buffer; startMs: number; ratio: number } | null;
       startBridgeFor(track: TrackInfo): void;
       bridgeTimer: unknown;
     };
     const track = queue.getCurrentTrack()!;
-    internal.pendingBridge = { uri: track.uri, pcm: Buffer.alloc(3840) };
+    internal.pendingBridge = { uri: track.uri, pcm: Buffer.alloc(3840), startMs: 8000, ratio: 1 };
     internal.startBridgeFor(track);
 
     vi.advanceTimersByTime(40);
@@ -489,13 +489,151 @@ describe('Spotify feed supervisor', () => {
   it('crossfade bridge: never covers a different track than the one decoded for', () => {
     const { controller, queue, voice } = build({});
     const internal = controller as unknown as {
-      pendingBridge: { uri: string; pcm: Buffer } | null;
+      pendingBridge: { uri: string; pcm: Buffer; startMs: number; ratio: number } | null;
       startBridgeFor(track: TrackInfo): void;
     };
-    internal.pendingBridge = { uri: 'spotify:track:someone-else', pcm: Buffer.alloc(3840 * 3) };
+    internal.pendingBridge = {
+      uri: 'spotify:track:someone-else',
+      pcm: Buffer.alloc(3840 * 3),
+      startMs: 8000,
+      ratio: 1,
+    };
     internal.startBridgeFor(queue.getCurrentTrack()!);
 
     vi.advanceTimersByTime(100);
     expect(voice.feedPcm).not.toHaveBeenCalled();
+  });
+
+  it('crossfade bridge: drops the leading Spotify PCM the bridge already played', () => {
+    const { controller, queue, librespot, voice, ff } = build({});
+    const fastForward = vi.fn();
+    const backend = librespot as unknown as SpotifyBackend & { fastForwardPcm: (ms: number) => void };
+    backend.fastForwardPcm = fastForward;
+    const internal = controller as unknown as {
+      pendingBridge: { uri: string; pcm: Buffer; startMs: number; ratio: number } | null;
+      startBridgeFor(track: TrackInfo): void;
+      attachSpotifyPcm(child: unknown): void;
+    };
+    const track = queue.getCurrentTrack()!;
+    // startMs matches currentStartOffsetMs (0) so the gap is bridge playback time.
+    internal.pendingBridge = { uri: track.uri, pcm: Buffer.alloc(60 * 3840), startMs: 0, ratio: 1 };
+    internal.startBridgeFor(track);
+    internal.attachSpotifyPcm(ff);
+    const writer = (librespot.setPcmHandler as unknown as ReturnType<typeof vi.fn>).mock.calls.at(-1)![0] as (
+      data: Buffer,
+    ) => boolean;
+
+    // Bridge played 200 ms while Spotify loaded: 44.1 kHz stereo s16 = 176.4 B/ms.
+    vi.advanceTimersByTime(200);
+    expect(writer(Buffer.alloc(400 * 176.4))).toBe(true);
+
+    const fIn = ff as EventEmitter & { stdin: { write: ReturnType<typeof vi.fn> } };
+    expect(fIn.stdin.write).toHaveBeenCalledTimes(1);
+    const written = fIn.stdin.write.mock.calls[0][0] as Buffer;
+    expect(written.length).toBe(Math.round(200 * 176.4));
+    expect(fastForward).not.toHaveBeenCalled();
+    expect(voice.feedPcm).toHaveBeenCalledTimes(10);
+  });
+
+  it('crossfade bridge: asks the FIFO reader to fast-forward when a chunk is too short', () => {
+    const { controller, queue, librespot, ff } = build({});
+    const fastForward = vi.fn();
+    const backend = librespot as unknown as SpotifyBackend & { fastForwardPcm: (ms: number) => void };
+    backend.fastForwardPcm = fastForward;
+    const internal = controller as unknown as {
+      pendingBridge: { uri: string; pcm: Buffer; startMs: number; ratio: number } | null;
+      startBridgeFor(track: TrackInfo): void;
+      attachSpotifyPcm(child: unknown): void;
+    };
+    const track = queue.getCurrentTrack()!;
+    internal.pendingBridge = { uri: track.uri, pcm: Buffer.alloc(60 * 3840), startMs: 0, ratio: 1 };
+    internal.startBridgeFor(track);
+    internal.attachSpotifyPcm(ff);
+    const writer = (librespot.setPcmHandler as unknown as ReturnType<typeof vi.fn>).mock.calls.at(-1)![0] as (
+      data: Buffer,
+    ) => boolean;
+
+    vi.advanceTimersByTime(200); // bridge 200 ms ahead
+    expect(writer(Buffer.alloc(Math.round(100 * 176.4)))).toBe(true); // only 100 ms arrived
+    expect(fastForward).toHaveBeenCalledTimes(1);
+    // Remaining 100 ms gap, fast-forward at 6x: 100 * 6/5 = 120 ms to discard.
+    expect(fastForward.mock.calls[0][0]).toBeCloseTo(120, 0);
+    expect((ff as EventEmitter & { stdin: { write: ReturnType<typeof vi.fn> } }).stdin.write).not.toHaveBeenCalled();
+
+    // Next chunk is aligned once the reader has discarded the requested bytes.
+    expect(writer(Buffer.alloc(3840))).toBe(true);
+    expect((ff as EventEmitter & { stdin: { write: ReturnType<typeof vi.fn> } }).stdin.write).toHaveBeenCalledTimes(1);
+  });
+
+  it('crossfade bridge: applies the tempo ratio when aligning the native track position', () => {
+    const { controller, queue, librespot, ff } = build({});
+    const fastForward = vi.fn();
+    const backend = librespot as unknown as SpotifyBackend & { fastForwardPcm: (ms: number) => void };
+    backend.fastForwardPcm = fastForward;
+    const internal = controller as unknown as {
+      pendingBridge: { uri: string; pcm: Buffer; startMs: number; ratio: number } | null;
+      startBridgeFor(track: TrackInfo): void;
+      attachSpotifyPcm(child: unknown): void;
+    };
+    const track = queue.getCurrentTrack()!;
+    // Half-speed stretch: 200 ms of bridge audio advances only 100 ms natively.
+    internal.pendingBridge = { uri: track.uri, pcm: Buffer.alloc(60 * 3840), startMs: 0, ratio: 0.5 };
+    internal.startBridgeFor(track);
+    internal.attachSpotifyPcm(ff);
+    const writer = (librespot.setPcmHandler as unknown as ReturnType<typeof vi.fn>).mock.calls.at(-1)![0] as (
+      data: Buffer,
+    ) => boolean;
+
+    vi.advanceTimersByTime(200);
+    expect(writer(Buffer.alloc(Math.round(400 * 176.4)))).toBe(true);
+    const fIn = ff as EventEmitter & { stdin: { write: ReturnType<typeof vi.fn> } };
+    const written = fIn.stdin.write.mock.calls[0][0] as Buffer;
+    expect(written.length).toBe(Math.round(300 * 176.4));
+    expect(fastForward).not.toHaveBeenCalled();
+  });
+
+  it('crossfade handoff: starts go-librespot at the blend offset instead of a late seek', async () => {
+    const { controller, queue, librespot } = build({});
+    const backend = librespot as unknown as SpotifyBackend & {
+      enabled: boolean;
+      isRunning: () => boolean;
+      playUri: ReturnType<typeof vi.fn>;
+      ensureDevice: ReturnType<typeof vi.fn>;
+    };
+    backend.enabled = true;
+    backend.isRunning = () => true;
+    backend.playUri = vi.fn(async () => true);
+    backend.ensureDevice = vi.fn(async () => {});
+    (librespot as unknown as { resetPosition: () => void }).resetPosition = vi.fn();
+    const internal = controller as unknown as {
+      pendingXfadeSeekMs: number;
+      stopAmbient(): void;
+      applyAudioFx(): void;
+      resolveSpotifyDevice(): Promise<{ id: string; name: string; viaLibrespot: boolean } | null>;
+      startSpotifyFeed(): void;
+      scheduleEnd(durationMs: number, positionMs: number): void;
+      schedulePreload(durationMs: number, positionMs: number): void;
+      startSpotifyProgress(): void;
+      seekAfterCrossfade(ms: number): void;
+    };
+    const track = queue.getCurrentTrack()!;
+    internal.pendingXfadeSeekMs = 3000;
+    vi.spyOn(internal, 'stopAmbient').mockImplementation(() => {});
+    vi.spyOn(internal, 'applyAudioFx').mockImplementation(() => {});
+    vi.spyOn(internal, 'resolveSpotifyDevice').mockResolvedValue({
+      id: 'go-librespot',
+      name: 'Vaporzr',
+      viaLibrespot: true,
+    });
+    vi.spyOn(internal, 'startSpotifyFeed').mockImplementation(() => {});
+    vi.spyOn(internal, 'scheduleEnd').mockImplementation(() => {});
+    vi.spyOn(internal, 'schedulePreload').mockImplementation(() => {});
+    vi.spyOn(internal, 'startSpotifyProgress').mockImplementation(() => {});
+    const seekSpy = vi.spyOn(internal, 'seekAfterCrossfade');
+
+    await controller.play();
+
+    expect(backend.playUri).toHaveBeenCalledWith(track.uri, { positionMs: 3000 });
+    expect(seekSpy).not.toHaveBeenCalled();
   });
 });

@@ -152,7 +152,7 @@ export class PlaybackController {
    * "awkward pause" the room hears. The bridge plays the same head content from
    * the cached YouTube match at realtime pace until Spotify's own PCM arrives.
    */
-  private pendingBridge: { uri: string; pcm: Buffer } | null = null;
+  private pendingBridge: { uri: string; pcm: Buffer; startMs: number; ratio: number } | null = null;
   private bridgePcm: Buffer | null = null;
   private bridgeUri: string | null = null;
   private bridgeTimer: NodeJS.Timeout | null = null;
@@ -161,6 +161,22 @@ export class PlaybackController {
   private bridgeArmed = false;
   /** Last time the Spotify resampler delivered PCM (bridge hand-over signal). */
   private lastSpotifyPcmAt = 0;
+  /** Native track position (ms) of the first bridge sample. */
+  private bridgeStartMs = 0;
+  /** Tempo ratio of the bridge head (native ms advanced per played ms). */
+  private bridgeRatio = 1;
+  /** How much bridge audio has been queued to the mix stream. */
+  private bridgePlayedMs = 0;
+  /** Initial position requested from the device for the bridged track. */
+  private bridgeSpotifyStartMs = 0;
+  /** True once the incoming Spotify PCM is aligned with the bridge. */
+  private bridgeAligned = true;
+  /** Raw-content position (ms) at the start of the next Spotify PCM chunk. */
+  private bridgeLibrespotMs = 0;
+  /** Content skip requested from the FIFO reader, consumed before the next chunk. */
+  private bridgeFastForwardPendingMs: number | null = null;
+  /** Cap on alignment corrections so a bad estimate can't discard the track. */
+  private bridgeAlignAttempts = 0;
   /** 20 ms of 48 kHz stereo s16. */
   private static readonly BRIDGE_SLICE_BYTES = 3_840;
   /** How much incoming head to keep for covering the Spotify start. */
@@ -881,9 +897,20 @@ export class PlaybackController {
     // time, less whatever the beat alignment shifted.
     this.pendingXfadeSeekMs = Math.round(Math.max(0, xfadeMs - Math.abs(padMs)) * ratio);
     // Keep the rest of the head: it covers librespot's start latency once the
-    // outgoing tail is gone (see startBridgeFor).
+    // outgoing tail is gone (see startBridgeFor). A positive beat pad delayed
+    // the audible head, so the hand-off content sits earlier than the nominal
+    // blend end; start the bridge exactly where the blend left off. `startMs`
+    // is the native track position of that first bridge sample.
+    const bridgeOffsetBytes = padMs > 0 ? Math.max(0, blendBytes - Math.round(padMs * 192)) : blendBytes;
     this.pendingBridge =
-      bridgeMs > 0 && head.length > blendBytes ? { uri: next.uri, pcm: head.subarray(blendBytes) } : null;
+      bridgeMs > 0 && head.length > bridgeOffsetBytes
+        ? {
+            uri: next.uri,
+            pcm: head.subarray(bridgeOffsetBytes),
+            startMs: Math.round((bridgeOffsetBytes / 192) * ratio),
+            ratio,
+          }
+        : null;
     console.log(
       `[playback] crossfade: blending "${next.name}" over the last ${(xfadeMs / 1000).toFixed(1)}s` +
         `${ratio !== 1 ? ` (tempo x${ratio.toFixed(3)})` : ''}` +
@@ -952,6 +979,14 @@ export class PlaybackController {
     this.stopBridge();
     this.bridgePcm = pb.pcm;
     this.bridgeUri = current.uri;
+    this.bridgeStartMs = pb.startMs;
+    this.bridgeRatio = pb.ratio;
+    this.bridgePlayedMs = 0;
+    this.bridgeSpotifyStartMs = this.currentStartOffsetMs;
+    this.bridgeLibrespotMs = this.currentStartOffsetMs;
+    this.bridgeFastForwardPendingMs = null;
+    this.bridgeAlignAttempts = 0;
+    this.bridgeAligned = !this.librespot?.fastForwardPcm;
     this.bridgeFadeLeft = 0;
     this.bridgeArmed = false;
     const t = setInterval(() => this.bridgeTick(), 20);
@@ -993,7 +1028,59 @@ export class PlaybackController {
       this.bridgeFadeLeft -= 20;
     }
     this.voice.feedPcm(out);
+    this.bridgePlayedMs += slice.length / 192;
     if (this.bridgePcm.length === 0 || (wasFading && this.bridgeFadeLeft <= 0)) this.stopBridge();
+  }
+
+  /**
+   * The bridge kept playing the incoming head while go-librespot loaded the
+   * track, so Spotify's first PCM starts behind where the room already is.
+   * Discard the amount it trails by (dropping the head of this chunk and, if
+   * needed, asking the FIFO reader to fast-forward the rest) so the hand-over
+   * continues from the same moment instead of replaying a second or two.
+   */
+  private alignBridgePcm(data: Buffer): Buffer {
+    if (!this.bridgeUri || this.bridgeAligned || !this.librespot?.fastForwardPcm) return data;
+    if (this.bridgeFastForwardPendingMs !== null) {
+      this.bridgeLibrespotMs += this.bridgeFastForwardPendingMs;
+      this.bridgeFastForwardPendingMs = null;
+    }
+    const bridgeMs = this.bridgeStartMs + this.bridgePlayedMs * this.bridgeRatio;
+    const gapBytes = Math.floor((Math.max(0, bridgeMs - this.bridgeLibrespotMs) * 176.4) / 4) * 4;
+    if (gapBytes <= 0) {
+      this.bridgeAligned = true;
+      return data;
+    }
+    if (data.length >= gapBytes) {
+      // The chunk covers the gap: hand its aligned remainder to the resampler.
+      this.bridgeLibrespotMs += gapBytes / 176.4;
+      this.bridgeAligned = true;
+      console.log(`[playback] crossfade bridge: skipped ${Math.round(gapBytes / 176.4)}ms of Spotify head`);
+      return data.subarray(gapBytes);
+    }
+    // Still behind after this whole chunk: drop it and fast-forward the FIFO
+    // reader. It reads at 6x while the bridge advances at 1x, so to close a gap
+    // of R ms it must discard R * 6/(6-1); the next chunk re-checks the exact
+    // residual (timers and pipe pacing make the nominal rate approximate).
+    const droppedBytes = data.length;
+    this.bridgeLibrespotMs += droppedBytes / 176.4;
+    const remainingMs = Math.max(0, bridgeMs - this.bridgeLibrespotMs);
+    this.bridgeAlignAttempts++;
+    if (remainingMs <= 0 || this.bridgeAlignAttempts > 6) {
+      this.bridgeAligned = true;
+      return Buffer.alloc(0);
+    }
+    const rate = 6;
+    const skipMs = (remainingMs * rate) / (rate - 1);
+    if (this.bridgeAlignAttempts === 1) {
+      console.log(
+        `[playback] crossfade bridge: catching Spotify up (${Math.round(remainingMs)}ms behind, ` +
+          `skipping ${Math.round(skipMs)}ms at ${rate}x)`,
+      );
+    }
+    this.librespot.fastForwardPcm(skipMs);
+    this.bridgeFastForwardPendingMs = skipMs;
+    return Buffer.alloc(0);
   }
 
   /** The device has been re-issued for the bridged track: later PCM is the incoming one. */
@@ -1007,10 +1094,20 @@ export class PlaybackController {
   private stopBridge(): void {
     if (this.bridgeTimer) clearInterval(this.bridgeTimer);
     this.bridgeTimer = null;
+    // Let an in-flight fast-forward finish: stopping mid-frame would leave the
+    // raw stream byte-shifted (white noise). A new track resets it in playUri.
     this.bridgePcm = null;
     this.bridgeUri = null;
     this.bridgeFadeLeft = 0;
     this.bridgeArmed = false;
+    this.bridgeStartMs = 0;
+    this.bridgeRatio = 1;
+    this.bridgePlayedMs = 0;
+    this.bridgeSpotifyStartMs = 0;
+    this.bridgeLibrespotMs = 0;
+    this.bridgeFastForwardPendingMs = null;
+    this.bridgeAlignAttempts = 0;
+    this.bridgeAligned = true;
   }
 
   /**
@@ -1368,6 +1465,12 @@ export class PlaybackController {
     // overlay on the outgoing track.
     const xfadeSeek = this.pendingXfadeSeekMs;
     this.pendingXfadeSeekMs = 0;
+    // A stall re-issue also starts partway in. Prefer the crossfade offset when
+    // both exist; go-librespot can apply the start position in the same call
+    // that loads the track (a later seek is ignored while it is still loading).
+    const stallSeek =
+      xfadeSeek <= 0 && this.stallResumeMs > 0 && this.stallResumeUri === current.uri ? this.stallResumeMs : 0;
+    const initialPositionMs = xfadeSeek > 0 ? xfadeSeek : stallSeek;
     this.currentStartOffsetMs = xfadeSeek > 0 ? xfadeSeek : 0;
     if (this.currentStartOffsetMs > 0 && current.source !== 'spotify')
       this.voice.setStreamOffset(this.currentStartOffsetMs);
@@ -1459,14 +1562,14 @@ export class PlaybackController {
         this.startSpotifyFeed();
       }
       try {
-        await this.playOnDevice(device.id, current.uri);
+        const positionedByPlay = await this.playOnDevice(device.id, current.uri, initialPositionMs);
         if (generation !== this.playGeneration || this.queue.getCurrentTrack()?.uri !== current.uri) {
           this.pauseSpotifyAny();
           return;
         }
         this.spotifyRetryAttempts = 0;
-        this.seekStallResume(current.uri);
-        this.seekAfterCrossfade(xfadeSeek);
+        this.seekStallResume(current.uri, positionedByPlay);
+        if (!(positionedByPlay && xfadeSeek > 0)) this.seekAfterCrossfade(xfadeSeek);
         this.armBridge();
       } catch (err) {
         if (err instanceof SpotifyError && err.status === 404 && this.librespot?.ensureDevice) {
@@ -1480,14 +1583,14 @@ export class PlaybackController {
             await this.librespot.ensureDevice();
             if (generation !== this.playGeneration || this.queue.getCurrentTrack()?.uri !== current.uri) return;
             this.startSpotifyFeed();
-            await this.playOnDevice(device.id, current.uri);
+            const positionedByPlay = await this.playOnDevice(device.id, current.uri, initialPositionMs);
             if (generation !== this.playGeneration || this.queue.getCurrentTrack()?.uri !== current.uri) {
               this.pauseSpotifyAny();
               return;
             }
             this.spotifyRetryAttempts = 0;
-            this.seekStallResume(current.uri);
-            this.seekAfterCrossfade(xfadeSeek);
+            this.seekStallResume(current.uri, positionedByPlay);
+            if (!(positionedByPlay && xfadeSeek > 0)) this.seekAfterCrossfade(xfadeSeek);
             this.armBridge();
           } catch (retryErr) {
             this.stopSpotifyFeed();
@@ -2158,25 +2261,28 @@ export class PlaybackController {
 
   /** Start a track on the active backend: go-librespot's local API, or the
    *  Spotify Web API device command for librespot-org. */
-  private async playOnDevice(deviceId: string, uri: string): Promise<void> {
+  private async playOnDevice(deviceId: string, uri: string, positionMs = 0): Promise<boolean> {
     if (this.librespot?.playUri) {
-      const ok = await this.librespot.playUri(uri);
+      const ok = await this.librespot.playUri(uri, positionMs > 0 ? { positionMs } : undefined);
       if (!ok) throw new SpotifyError('go-librespot could not start playback.');
-      return;
+      return positionMs > 0;
     }
     await spotifyPlay(deviceId, [uri]);
+    return false;
   }
 
   /** After a stall-driven re-issue, seek the resumed track back to where it
    *  dried up so the listener hears continuity instead of a restart. Only
    *  fires when the track being played is the one that stalled (a skip in
    *  between cancels it). */
-  private seekStallResume(currentUri: string): void {
+  private seekStallResume(currentUri: string, alreadyPositioned = false): void {
     if (this.stallResumeMs <= 0 || this.stallResumeUri !== currentUri) return;
-    if (!this.librespot?.seekMs) return;
     const ms = this.stallResumeMs;
     this.stallResumeMs = 0;
     this.stallResumeUri = null;
+    // go-librespot applied the starting position atomically in /player/play.
+    if (alreadyPositioned) return;
+    if (!this.librespot?.seekMs) return;
     void this.librespot.seekMs(ms).catch((err) => {
       console.warn(`[playback] stall resume seek failed: ${err instanceof Error ? err.message : err}`);
     });
@@ -2280,6 +2386,8 @@ export class PlaybackController {
         // resampler swap byte-shifted the rest of the stream into white
         // noise. Aligned chunks can be dropped whole safely.
         data = this.pcmAligner.push(data);
+        if (data.length === 0) return true;
+        data = this.alignBridgePcm(data);
         if (data.length === 0) return true;
         if (ff.stdin?.destroyed) return true;
         // A resampler that is no longer the current one is normally a skip's
