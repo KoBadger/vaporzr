@@ -223,6 +223,26 @@ describe('spawnWithLimiter', () => {
     expect(limiter.getMetrics().totalSpawned).toBe(1);
   });
 
+  it('never kills a long-lived process when the ceiling is disabled (0)', async () => {
+    const limiter = new ProcessLimiter({ maxConcurrent: 1 });
+    const kill = vi.fn(() => true);
+    const mockProc = {
+      on: vi.fn(),
+      kill,
+    } as unknown as ChildProcess & {
+      on: (event: string, cb: (...args: any[]) => void) => void;
+      kill: (signal?: NodeJS.Signals) => boolean;
+    };
+
+    // Live audio pipelines (the Spotify resampler, a long stream) pass 0: a
+    // 30-minute kill used to cut the room into silence and break PCM framing.
+    await spawnWithLimiter(limiter, () => mockProc, undefined, 0);
+    await new Promise((r) => setTimeout(r, 80));
+
+    expect(kill).not.toHaveBeenCalled();
+    expect(limiter.getMetrics().active).toBe(1);
+  });
+
   it('does not kill a process that exits before the hard ceiling', async () => {
     const limiter = new ProcessLimiter({ maxConcurrent: 1 });
     const handlers: Record<string, (...args: any[]) => void> = {};

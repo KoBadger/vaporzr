@@ -397,9 +397,37 @@ describe('Spotify feed supervisor', () => {
     // every later chunk while the position keeps climbing.
     (ff as EventEmitter).emit('exit', 1, null);
 
-    expect(handler).toHaveBeenLastCalledWith(null);
+    // The handler must be replaced (never left on the dead child), but it stays
+    // a function so FIFO frames are swallowed in alignment while the
+    // replacement spawns — a null handler dropped odd byte counts and turned
+    // the reassembled stream into white noise.
+    expect(handler).toHaveBeenLastCalledWith(expect.any(Function));
     vi.advanceTimersByTime(0);
     expect(rearm).toHaveBeenCalled();
+  });
+
+  it('keeps FIFO frames aligned across a resampler swap', () => {
+    const { controller, librespot, ff } = build({});
+    const internal = controller as unknown as { attachSpotifyPcm(child: unknown): void };
+    internal.attachSpotifyPcm(ff);
+    const handler = librespot.setPcmHandler as unknown as ReturnType<typeof vi.fn>;
+
+    (ff as EventEmitter).emit('exit', 1, null);
+    // The exit handler installed a drain function; feed it a chunk that is not
+    // a multiple of 4 bytes (one stereo frame = 4 bytes).
+    const drain = handler.mock.calls.at(-1)![0] as (data: Buffer) => boolean;
+    drain(Buffer.from([0x11, 0x22, 0x33, 0x44, 0x55]));
+
+    const { ff: next, stdin: nextIn } = fakeResampler();
+    internal.attachSpotifyPcm(next);
+    const writer = handler.mock.calls.at(-1)![0] as (data: Buffer) => boolean;
+    writer(Buffer.from([0x66, 0x77, 0x88]));
+
+    // The carried byte is prepended to the next chunk, so ffmpeg gets a whole
+    // frame on the correct boundary instead of a shifted stream.
+    const write = nextIn.write as unknown as ReturnType<typeof vi.fn>;
+    const sent = write.mock.calls[0]?.[0] as Buffer;
+    expect(Buffer.from(sent)).toEqual(Buffer.from([0x55, 0x66, 0x77, 0x88]));
   });
 
   it('keeps feeding a stale-but-alive resampler instead of dropping its PCM', () => {
