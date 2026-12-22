@@ -21,7 +21,7 @@ export const WHATS_NEW: WhatsNew = {
   items: [
     {
       title: 'Mix your playlists',
-      body: 'V@mix <playlist> splits a saved playlist into vibe groups and can queue them as Flow, Harmonic, Energy or a Full blended mix.',
+      body: 'V@mix splits a saved playlist (or any playlist link) into vibe groups and queues Flow, Harmonic, Energy or a Full mix right after the current song. Multi-word names work, and /mix offers saved playlists as you type.',
     },
     {
       title: 'Crossfades bridge the gap',

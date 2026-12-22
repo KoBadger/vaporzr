@@ -34,6 +34,9 @@ export interface TrackInfo {
    *  While such a track is still current or upcoming, single requests jump
    *  ahead of it so a listener does not wait out the whole playlist. */
   fromPlaylist?: boolean;
+  /** Inserted right after the current track by a V@mix pick (so several picks
+   *  stack in order ahead of any long playlist). */
+  mixPick?: boolean;
 }
 
 export interface PlaybackState {
