@@ -31,9 +31,15 @@ export function trackKey(t: { name?: string; artists?: string[] }): string {
   return `${name}|${artist}`;
 }
 
-function stampTrack(track: Omit<TrackInfo, 'addedBy' | 'addedAt'>, requestedBy: string, playlist = false): TrackInfo {
+function stampTrack(
+  track: Omit<TrackInfo, 'addedBy' | 'addedAt'>,
+  requestedBy: string,
+  playlist = false,
+  mixPick = false,
+): TrackInfo {
   const item: TrackInfo = { ...track, addedBy: requestedBy, addedAt: Date.now() };
   if (playlist) item.fromPlaylist = true;
+  if (mixPick) item.mixPick = true;
   return item;
 }
 
@@ -291,12 +297,35 @@ export class QueueManager {
   }
 
   /** Insert tracks right after the currently-playing track (or at the front if nothing is playing). */
-  insertAfterCurrent(tracks: Omit<TrackInfo, 'addedBy' | 'addedAt'>[], requestedBy: string): void {
-    const insertAt = this.currentIndex === -1 ? 0 : this.currentIndex + 1;
+  insertAfterCurrent(
+    tracks: Omit<TrackInfo, 'addedBy' | 'addedAt'>[],
+    requestedBy: string,
+    opts?: { stackRequesterBatch?: boolean },
+  ): void {
+    // A finished queue behaves like a cold start: park the cursor so the new
+    // tracks play instead of the old tail.
+    this.resetCursorIfFinished();
+    this.clearPlayedThrough();
+    this.disarmRepeat();
+    let insertAt = this.currentIndex === -1 ? 0 : this.currentIndex + 1;
+    // Stacking several picks from the same user (e.g. two V@mix modes) should
+    // play them in the order picked, not LIFO and not behind a long playlist.
+    // Only earlier MIX picks count; a normal playlist from the same user is
+    // still jumped ahead of.
+    const stack = opts?.stackRequesterBatch === true;
+    if (stack) {
+      while (
+        insertAt < this.tracks.length &&
+        this.tracks[insertAt].mixPick === true &&
+        this.tracks[insertAt].addedBy === requestedBy
+      ) {
+        insertAt++;
+      }
+    }
     // Only a multi-track batch is a playlist; a single request inserted next
     // to an already-queued playlist stays a normal single track.
     const isPlaylist = tracks.length > 1;
-    const items = tracks.map((t) => stampTrack(t, requestedBy, isPlaylist));
+    const items = tracks.map((t) => stampTrack(t, requestedBy, isPlaylist, stack));
     this.tracks.splice(insertAt, 0, ...items);
     if (this.currentIndex === -1) this.currentIndex = 0;
     // If nothing is playing, jump to the inserted tracks so the user hears what

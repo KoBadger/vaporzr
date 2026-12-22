@@ -148,7 +148,7 @@ import {
   type PlaybackState,
 } from '@vaporzr/shared';
 import * as EW from '@vaporzr/core/endlesswave';
-import { playlistStore } from '@vaporzr/core/playlists';
+import { playlistStore, type SavedTrack } from '@vaporzr/core/playlists';
 import { statsStore } from '@vaporzr/core/stats';
 import { analyticsStore } from '@vaporzr/core/analytics';
 import { tapes as globalTapes } from '@vaporzr/core/tape';
@@ -847,7 +847,11 @@ const COMMANDS = [
     .setName('mix')
     .setDescription('Crossfade two tracks, or turn a saved playlist into a mix')
     .addStringOption((o) =>
-      o.setName('playlist').setDescription('Saved playlist to mix (V@pl lists them)').setRequired(false),
+      o
+        .setName('playlist')
+        .setDescription('Saved playlist or playlist link to mix (V@pl lists saved ones)')
+        .setRequired(false)
+        .setAutocomplete(true),
     )
     .addStringOption((o) =>
       o
@@ -6275,45 +6279,32 @@ export class DiscordBot {
             await message.reply(await this.mixTracks(s, barParts[0], barParts[1], Number.isFinite(sec) ? sec : 6));
             break;
           }
-          const [name, mode] = raw.split(/\s+/).filter(Boolean);
-          if (!name) {
+          if (!message.guildId) return void (await message.reply('Must be used in a server.'));
+          if (!raw) {
             return void (await message.reply(
-              'Usage: `V@mix <playlist> [flow|harmonic|energy|full|<n>]` for a set, or `V@mix <a> | <b> [seconds]` to blend two tracks.',
+              'Usage: `V@mix <playlist name or link> [flow|harmonic|energy|full|<n>]` for a set, or `V@mix <a> | <b> [seconds]` to blend two tracks.',
             ));
           }
-          if (!mode) {
-            await this.showMixMenu(message, name);
+          const guildId = message.guildId;
+          // Split off a trailing mode word/number while keeping spaces in the
+          // playlist name (a name that ends in "flow" or "2" still wins as-is).
+          const parsed = this.splitMixArgs(guildId, raw);
+          if (!parsed.mode) {
+            await this.withAck(message, '🎛️ Building your mix…', () => this.showMixMenu(message, parsed.name));
             break;
           }
-          if (!message.guildId) return void (await message.reply('Must be used in a server.'));
-          const loaded = await this.mixLoad(message.guildId, name);
-          if (typeof loaded === 'string') return void (await message.reply(loaded));
-          const m = mode.toLowerCase();
-          const value = /^\d+$/.test(m)
-            ? `c:${Number(m) - 1}`
-            : m === 'flow' || m === 'vibe'
-              ? 'm:vibe'
-              : m === 'harmonic' || m === 'key'
-                ? 'm:key'
-                : m === 'energy'
-                  ? 'm:energy'
-                  : m === 'full' || m === 'all'
-                    ? 'm:full'
-                    : '';
-          if (!value) {
-            return void (await message.reply(
-              'Unknown mix mode. Use `flow`, `harmonic`, `energy`, `full`, or a vibe number from `V@mix <playlist>`.',
-            ));
-          }
-          await message.reply(
-            await this.queueMix(
+          await this.withAck(message, '🎛️ Building your mix…', async () => {
+            const loaded = await this.mixLoad(guildId, parsed.name);
+            if (typeof loaded === 'string') return void (await message.reply(loaded));
+            const reply = await this.queueMix(
               s,
-              { guildId: message.guildId, tracks: loaded.tracks, clusters: clusterTracks(loaded.tracks) },
-              value,
+              { guildId, tracks: loaded.tracks, clusters: clusterTracks(loaded.tracks) },
+              parsed.mode,
               message.author.username,
               () => this.ensureJoinedForMessage(message, s),
-            ),
-          );
+            );
+            await message.reply(reply);
+          });
           break;
         }
 
@@ -6858,7 +6849,8 @@ export class DiscordBot {
           const list = this.playlists.list(message.guildId);
           await message.reply(
             list.length
-              ? `💾 Saved playlists:\n${list.map((p) => `• **${p.name}** — ${p.tracks.length}`).join('\n')}`
+              ? `💾 Saved playlists:\n${list.map((p) => `• **${p.name}** — ${p.tracks.length}`).join('\n')}\n\n` +
+                  '`V@load <name>` queues one, `V@mix <name>` turns one into a vibe-ordered set.'
               : 'No saved playlists yet — use `V@save <name>`.',
           );
           break;
@@ -9270,6 +9262,8 @@ export class DiscordBot {
     try {
       if (cmd === 'playlist' && focused.name === 'name') {
         choices = this.playlists.list(guildId).map((p) => ({ name: `${p.name} · ${p.tracks.length}`, value: p.name }));
+      } else if (cmd === 'mix' && focused.name === 'playlist') {
+        choices = this.playlists.list(guildId).map((p) => ({ name: `${p.name} · ${p.tracks.length}`, value: p.name }));
       } else if (cmd === 'sfx' && focused.name === 'sound') {
         choices = this.sessionFor(guildId)
           .playback.listSoundEffects()
@@ -9949,13 +9943,14 @@ export class DiscordBot {
     tracks: ResolvedTrack[],
     requestedBy: string,
     ensureJoined: () => Promise<boolean>,
-    mode: 'queue' | 'insert' = 'queue',
+    mode: 'queue' | 'insert' | 'stack' = 'queue',
   ): Promise<string | null> {
     const first = tracks[0];
     const wasPlaying = s.queue.getState().playing;
     const suppressStrip = !wasPlaying && !!first;
     if (suppressStrip) this.suppressAutoMiniNp(s.guildId, first.uri);
     if (mode === 'insert') s.queue.insertAfterCurrent(tracks, requestedBy);
+    else if (mode === 'stack') s.queue.insertAfterCurrent(tracks, requestedBy, { stackRequesterBatch: true });
     else s.queue.enqueueMany(tracks, requestedBy);
     this.stats.noteQueued(
       s.guildId ?? '',
@@ -12475,15 +12470,39 @@ export class DiscordBot {
    * API fills the gaps for Spotify tracks. Unknown tracks stay in the mix, they
    * just can't influence the vibe grouping.
    */
-  private async mixLoad(
-    guildId: string,
-    name: string,
-  ): Promise<{ name: string; tracks: MixTrack[]; withFeatures: number } | string> {
-    const pl = this.playlists.get(guildId, name);
-    if (!pl) {
-      return `No playlist called **${name}**. \`V@pl\` lists saved ones, \`V@save <name>\` saves the current queue.`;
+  /** Map a `V@mix` mode word/number to its menu value (`m:<id>` / `c:<index>`). */
+  private mixModeValue(token: string): string | null {
+    const m = token.toLowerCase();
+    if (/^\d+$/.test(m)) {
+      const n = Number(m);
+      return n >= 1 ? `c:${n - 1}` : null;
     }
-    const ids = pl.tracks
+    if (m === 'flow' || m === 'vibe') return 'm:vibe';
+    if (m === 'harmonic' || m === 'key') return 'm:key';
+    if (m === 'energy') return 'm:energy';
+    if (m === 'full' || m === 'all') return 'm:full';
+    return null;
+  }
+
+  /**
+   * Split `V@mix <name…> [mode]` while keeping spaces in the playlist name.
+   * A saved playlist whose name ends in a mode word or number still resolves
+   * as the whole string first, so "Chill flow" opens the menu rather than
+   * looking for a playlist called "Chill".
+   */
+  private splitMixArgs(guildId: string, raw: string): { name: string; mode: string } {
+    if (this.playlists.get(guildId, raw)) return { name: raw, mode: '' };
+    const tokens = raw.split(/\s+/).filter(Boolean);
+    if (tokens.length > 1) {
+      const mode = this.mixModeValue(tokens[tokens.length - 1]);
+      if (mode) return { name: tokens.slice(0, -1).join(' '), mode };
+    }
+    return { name: raw, mode: '' };
+  }
+
+  /** Attach vibe features to tracks: Spotify/ReccoBeats first, measured as fallback. */
+  private async mixWithFeatures(tracks: SavedTrack[]): Promise<{ tracks: MixTrack[]; withFeatures: number }> {
+    const ids = tracks
       .map((t) => extractSpotifyId(t.uri))
       .filter((x): x is string => !!x)
       .slice(0, 100);
@@ -12495,12 +12514,61 @@ export class DiscordBot {
         /* measured features only */
       }
     }
-    const tracks: MixTrack[] = pl.tracks.map((t) => {
+    const mixed: MixTrack[] = tracks.map((t) => {
       const id = extractSpotifyId(t.uri);
       const features = (id ? api.get(id) : undefined) ?? getMeasuredFeatures(t.uri) ?? null;
       return { ...t, features };
     });
-    return { name: pl.name, tracks, withFeatures: tracks.filter((t) => t.features).length };
+    return { tracks: mixed, withFeatures: mixed.filter((t) => t.features).length };
+  }
+
+  private async mixLoad(
+    guildId: string,
+    name: string,
+  ): Promise<{ name: string; tracks: MixTrack[]; withFeatures: number } | string> {
+    const pl = this.playlists.get(guildId, name);
+    if (pl) {
+      const { tracks, withFeatures } = await this.mixWithFeatures(pl.tracks);
+      console.log(
+        `[mix] loaded saved playlist "${pl.name}" — ${tracks.length} tracks (${withFeatures} with vibe data)`,
+      );
+      return { name: pl.name, tracks, withFeatures };
+    }
+    // Any playlist link works too — no need to save it first.
+    if (isUrlPlayInput(name)) {
+      let resolved: ResolvedTrack[] = [];
+      try {
+        resolved = await resolvePlayInput(name);
+      } catch (err) {
+        return `Couldn't load that link: ${err instanceof Error ? err.message : String(err)}`;
+      }
+      if (resolved.length < 2) {
+        return resolved.length === 1
+          ? 'That link is a single track — use `V@p <link>` to play it, or `V@mix <a> | <b>` to blend two tracks.'
+          : 'That link had no tracks to mix.';
+      }
+      const saved: SavedTrack[] = resolved.map((t) => ({
+        uri: t.uri,
+        name: t.name,
+        artists: t.artists,
+        album: t.album,
+        durationMs: t.durationMs,
+        source: t.source ?? 'spotify',
+        image: t.image,
+      }));
+      const { tracks, withFeatures } = await this.mixWithFeatures(saved);
+      const label = truncate(name.replace(/^https?:\/\//, ''), 58);
+      console.log(`[mix] loaded link "${label}" — ${tracks.length} tracks (${withFeatures} with vibe data)`);
+      return { name: label, tracks, withFeatures };
+    }
+    const names = this.playlists.list(guildId);
+    const hint = names.length
+      ? `\nSaved playlists:\n${names.map((p) => `• **${truncate(p.name, 60)}** — ${p.tracks.length}`).join('\n')}`
+      : '\nNo saved playlists yet — `V@save <name>` saves the current queue.';
+    return (
+      `No playlist called **${truncate(name, 60)}**.${hint}\n` +
+      'You can also mix a playlist link directly: `V@mix <link> [flow|harmonic|energy|full]`.'
+    );
   }
 
   /** Embed + select menu for a loaded mix, shared by text and slash. */
@@ -12513,7 +12581,7 @@ export class DiscordBot {
       .setTitle(`🎛️ Mix · ${loaded.name}`)
       .setColor(this.themeColor())
       .setDescription(
-        "Pick a vibe group or an ordering mode. Picks are **queued after what's playing** and every transition is blended, so you can stack a few.\n" +
+        'Pick a vibe group or an ordering mode. Picks play **right after the current song** (ahead of any long queue) and every transition is blended, so you can stack a few in order.\n' +
           `${loaded.withFeatures}/${loaded.tracks.length} tracks had vibe data (played before, or Spotify) — the rest are spread evenly.\n` +
           'The menu stays live for 10 minutes.',
       );
@@ -12593,14 +12661,17 @@ export class DiscordBot {
     const { tracks, label } = this.mixPick(pending, value);
     if (tracks.length === 0) return '⚠️ Nothing to queue for that pick.';
     const queued = tracks.map((t) => ({ ...t, source: t.source as ResolvedTrack['source'] }));
-    const failed = await this.playTracks(s, queued, addedBy, join);
+    // Play next, not at the tail: a mix picked while a 200-track playlist is
+    // queued used to land after it and never be heard ("V@mix did nothing").
+    const failed = await this.playTracks(s, queued, addedBy, join, 'stack');
+    console.log(`[mix] queued ${label} (${value}) next for ${addedBy} — ${tracks.length} tracks`);
     const head = tracks
       .slice(0, 3)
       .map((t) => `**${truncate(t.name, 50)}**`)
       .join(', ');
     const more = tracks.length > 3 ? ` +${tracks.length - 3} more` : '';
     return (
-      `${label} queued — ${tracks.length} track${tracks.length === 1 ? '' : 's'} (${head}${more}).` +
+      `${label} queued to play next — ${tracks.length} track${tracks.length === 1 ? '' : 's'} (${head}${more}).` +
       `${failed ? `\n⚠️ ${failed}` : ''}\nTip: \`V@crossfade 8\` gives longer blends for a set.`
     );
   }
@@ -15295,7 +15366,7 @@ const HELP_CATEGORIES: Array<{ id: string; emoji: string; name: string; blurb: s
       '`V@deck` — live two-deck mixer (`a <song>`, `sync`, `cross`)',
       '`<base>/rehearsal` — decks with no voice channel; the mix plays in your tab',
       '`/mix <a> <b>` `V@mix` — crossfade two tracks',
-      '`V@mix <playlist>` — vibe groups, harmonic order or a full blended set',
+      '`V@mix <playlist name or link> [flow|harmonic|energy|full]` - vibe groups, harmonic order or a full blended set',
       '`/mashup <a> <b>` `V@mashup` — tempo/key-matched blend',
       '`V@mashup list` · `remove` · `edit` · `clear` — mashup queue',
       '`/mashupgame` `V@mg` — vote on stem blends · `/mashups` `V@mh` — winners',
