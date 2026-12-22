@@ -65,6 +65,10 @@ async function spawnFfmpeg(
     (proc) => {
       // Additional cleanup if needed
     },
+    // Live-audio processes (the voice stream, a playlist mix render) can run
+    // past 30 minutes by design; the limiter's hard ceiling must not kill them
+    // mid-stream. They all have explicit teardown paths.
+    0,
   );
 }
 
@@ -1859,8 +1863,12 @@ export class VoiceManager implements AudioTransport {
       // bad slices to silence of the same length (per-slice, so a mixed chunk
       // keeps its music); the monitor still counts the bad slices, so stall
       // recovery fires exactly as before.
-      const audio = this.audioHealth?.feedToBuffer(chunk) ?? chunk;
-      const out = this.mixSfx(audio);
+      // Mix the overlay (crossfade blend head, sound effects) BEFORE the
+      // integrity monitor so what gets checked is what listeners hear. The
+      // monitor used to run on the music chunk alone, which let a bad overlay
+      // through untouched.
+      const mixed = this.mixSfx(chunk);
+      const out = this.audioHealth?.feedToBuffer(mixed) ?? mixed;
       this.pcmTap?.(out);
       this.spectrumTap?.(out);
       this.featureTap?.(out);

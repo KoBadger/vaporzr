@@ -38,15 +38,22 @@ import {
  *  the small transcode pool by default; long-lived pipelines pass their own. */
 async function spawnFfmpeg(
   args: string[],
-  options: { windowsHide?: boolean; env?: NodeJS.ProcessEnv; stdio?: any } = {},
+  options: { windowsHide?: boolean; env?: NodeJS.ProcessEnv; stdio?: any; longLived?: boolean } = {},
   limiter: ProcessLimiter = ffmpegLimiter,
 ): Promise<ChildProcess> {
+  const { longLived, ...spawnOptions } = options;
   return spawnWithLimiter(
     limiter,
     () =>
-      spawn(config.ffmpegPath, args, { windowsHide: true, ...options }) as ChildProcess & {
+      spawn(config.ffmpegPath, args, { windowsHide: true, ...spawnOptions }) as ChildProcess & {
         on: (event: string, cb: (...args: any[]) => void) => void;
       },
+    undefined,
+    // A live pipeline (the Spotify resampler) runs for as long as playback
+    // does. The limiter's 30-minute ceiling is for hung transcode jobs; it
+    // killed a healthy resampler mid-track and the re-arm could land
+    // byte-misaligned, which listeners heard as white noise.
+    longLived ? 0 : undefined,
   );
 }
 
@@ -237,6 +244,15 @@ export class PlaybackController {
   private pcmWriters = new WeakMap<ChildProcess, (data: Buffer) => boolean>();
   /** Which resampler's writer is currently installed on librespot (see setPcmHandler). */
   private pcmHandlerOwner: ChildProcess | null = null;
+  /**
+   * Handler installed on librespot between resamplers: swallows PCM but keeps
+   * the shared frame aligner's carry in step, so the next resampler starts on
+   * a 4-byte stereo-frame boundary instead of byte-shifted noise.
+   */
+  private readonly drainSpotifyPcm = (data: Buffer): boolean => {
+    this.pcmAligner.push(data);
+    return true;
+  };
   /**
    * Generation of the resampler that SHOULD be current. A spawn resolves
    * asynchronously; without this a second startSpotifyFeed() while the first
@@ -2236,7 +2252,11 @@ export class PlaybackController {
         if (this.pcmHandlerOwner === ff) {
           this.pcmHandlerOwner = null;
           console.warn(`[playback] Spotify resampler exited (code ${code ?? signal ?? '?'}) - re-arming the feed`);
-          this.librespot?.setPcmHandler(null);
+          // Keep draining librespot's FIFO through the frame aligner while the
+          // replacement resampler spawns. Detaching the handler outright
+          // dropped an arbitrary number of bytes during that gap; an odd count
+          // left every later sample byte-shifted — white noise to the room.
+          this.librespot?.setPcmHandler(this.drainSpotifyPcm);
           const t = setTimeout(() => {
             const st = this.queue.getState();
             if (!st.playing) return;
@@ -2341,6 +2361,7 @@ export class PlaybackController {
         {
           windowsHide: true,
           stdio: ['pipe', 'pipe', 'pipe'],
+          longLived: true,
         },
         // The resampler is a live pipeline for the whole Spotify session, not a
         // transcode job: keep it out of the transcode pool.
@@ -2481,14 +2502,17 @@ export class PlaybackController {
   private stopSpotifyFeed(): void {
     this.stopBridge();
     this.voice.setOnFeedOrphaned?.(null);
-    this.librespot?.setPcmHandler(null);
+    // Keep draining the FIFO through the shared aligner instead of detaching
+    // the handler: a null handler dropped arbitrary byte counts and could
+    // leave the next Spotify feed starting mid-frame (byte-shifted noise).
+    this.librespot?.setPcmHandler(this.drainSpotifyPcm);
     this.pcmHandlerOwner = null;
     // Invalidate any spawn still in flight: it resolves after this stop and
     // would otherwise install itself as the resampler (and re-take the PCM
     // handler) of a feed that was deliberately torn down.
     this.resamplerGen++;
-    // The decoder stream is being torn down; a carried partial frame from it
-    // must not prepend itself to the next stream's first chunk.
+    // Drop the carried partial frame so the next feed begins on its own first
+    // whole frame; the drain handler then keeps every following byte aligned.
     this.pcmAligner.reset();
     this.voice.setExpectingPcm(false);
     this.voice.setStreamDrain(null);

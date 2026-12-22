@@ -242,22 +242,28 @@ export async function spawnWithLimiter<
 
     // Hard ceiling: if the process outlives every legitimate reason to run,
     // kill it and free the slot. The ceiling is cleared by `release`, so a
-    // healthy process never pays for a stuck neighbour.
-    hardCeiling = setTimeout(() => {
-      if (released) return;
-      console.warn(
-        `[limiter] process ran for ${hardTimeoutMs}ms without exiting — killing it to free a slot ` +
-          `(queue now ${limiter.getMetrics().queued})`,
-      );
-      try {
-        proc.kill('SIGKILL');
-      } catch {
-        /* already dead; the release below still runs */
-      }
-      // Release immediately: the slot is what we came for, and the `exit`
-      // handler is guarded by `released` so it can never double-release.
-      release();
-    }, hardTimeoutMs);
+    // healthy process never pays for a stuck neighbour. A ceiling of 0 (or
+    // less) means "no ceiling": live audio pipelines legitimately run for
+    // hours (a Spotify resampler outliving every track, a long DJ set) and
+    // killing them mid-stream dropped the room into silence and byte-shifted
+    // the next feed into white noise.
+    if (hardTimeoutMs > 0) {
+      hardCeiling = setTimeout(() => {
+        if (released) return;
+        console.warn(
+          `[limiter] process ran for ${hardTimeoutMs}ms without exiting — killing it to free a slot ` +
+            `(queue now ${limiter.getMetrics().queued})`,
+        );
+        try {
+          proc.kill('SIGKILL');
+        } catch {
+          /* already dead; the release below still runs */
+        }
+        // Release immediately: the slot is what we came for, and the `exit`
+        // handler is guarded by `released` so it can never double-release.
+        release();
+      }, hardTimeoutMs);
+    }
 
     if (onSpawn) {
       onSpawn(proc);
