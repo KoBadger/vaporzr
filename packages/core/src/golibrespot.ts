@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { config } from './config.js';
 import type { SpotifyBackend } from './librespot.js';
+import { PcmFrameAligner, alignAndSkip } from './pcmFrames.js';
 
 /**
  * Manages go-librespot as the bot's server-side Spotify Connect device.
@@ -61,6 +62,14 @@ export class GoLibrespotManager implements SpotifyBackend {
   private static readonly PCM_BYTES_PER_SEC = 44_100 * 2 * 2;
   /** Bytes of leading PCM to discard while catching the decoder up to the bridge. */
   private fastForwardBytes = 0;
+  /**
+   * Frame alignment for the ONE continuous FIFO stream. It lives here, next to
+   * the reader, rather than in each PlaybackController: controllers come and go
+   * (a guild switch swaps the PCM handler), and an aligner that starts fresh at
+   * an arbitrary point of the stream has an arbitrary byte phase - a partial
+   * frame lost at the swap byte-shifts everything after it into white noise.
+   */
+  private readonly pcmAligner = new PcmFrameAligner();
   /** Read speedup while fast-forwarding (content itself still advances 1x). */
   private static readonly FAST_FORWARD_RATE = 6;
 
@@ -140,6 +149,9 @@ export class GoLibrespotManager implements SpotifyBackend {
   async start(): Promise<void> {
     if (this.isRunning()) return;
     this.stopped = false;
+    // A (re)started go-librespot begins a new PCM stream at frame 0; the
+    // previous stream's carried partial frame must not be glued onto it.
+    this.pcmAligner.reset();
     fs.mkdirSync(config.goLibrespotConfigDir, { recursive: true });
     const cfgPath = path.join(config.goLibrespotConfigDir, 'config.yml');
     // Always (re)write the managed config so the audio backend can't drift.
@@ -487,19 +499,18 @@ export class GoLibrespotManager implements SpotifyBackend {
           budget -= bytesRead;
           this.pcmBytes += bytesRead;
           this.lastPcmAt = Date.now();
-          let data = buf.subarray(0, bytesRead);
-          // Discard the leading PCM that corresponds to audio the bridge has
-          // already played while go-librespot was loading the track. Drop whole
-          // reads until the exact (frame-aligned) target is reached, then pass
-          // the remainder through; the total skipped is always a multiple of 4.
-          if (this.fastForwardBytes > 0 && data.length > 0) {
-            const skip = Math.min(this.fastForwardBytes, data.length);
-            this.fastForwardBytes -= skip;
-            data = data.subarray(skip);
-          }
-          if (data.length > 0) {
+          // Align and skip in whole frames only. Pipe reads return arbitrary
+          // byte counts, so a skip of min(budget, chunk) could discard an odd
+          // number of bytes and byte-shift the rest of the stream into noise.
+          const { data: out, skipped } = alignAndSkip(
+            this.pcmAligner,
+            buf.subarray(0, bytesRead),
+            this.fastForwardBytes,
+          );
+          if (skipped > 0) this.fastForwardBytes -= skipped;
+          if (out.length > 0) {
             try {
-              this.pcmHandler?.(data);
+              this.pcmHandler?.(out);
             } catch {
               /* ignore */
             }
