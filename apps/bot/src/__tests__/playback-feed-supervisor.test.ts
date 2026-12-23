@@ -461,7 +461,9 @@ describe('Spotify feed supervisor', () => {
     const feed = voice.feedPcm as unknown as ReturnType<typeof vi.fn>;
 
     vi.advanceTimersByTime(60);
-    expect(feed).toHaveBeenCalledTimes(3);
+    // 60 ms of ticks plus the 200 ms lead: the bridge runs ahead so the
+    // player never starves between timer ticks.
+    expect(feed).toHaveBeenCalledTimes(13);
     expect(internal.bridgeTimer).not.toBeNull();
 
     // Spotify starts producing: the bridge fades out and disarms.
@@ -469,6 +471,26 @@ describe('Spotify feed supervisor', () => {
     internal.lastSpotifyPcmAt = Date.now();
     vi.advanceTimersByTime(1000);
     expect(internal.bridgeTimer).toBeNull();
+  });
+
+  it('crossfade bridge: keeps up with the wall clock instead of one slice per tick', () => {
+    const { controller, queue } = build({});
+    const internal = controller as unknown as {
+      pendingBridge: { uri: string; pcm: Buffer; startMs: number; ratio: number } | null;
+      startBridgeFor(track: TrackInfo): void;
+      bridgeFedMs: number;
+      bridgePlayedMs: number;
+    };
+    const track = queue.getCurrentTrack()!;
+    internal.pendingBridge = { uri: track.uri, pcm: Buffer.alloc(200 * 3840), startMs: 8000, ratio: 1 };
+    internal.startBridgeFor(track);
+
+    vi.advanceTimersByTime(1000);
+    // One slice per 20 ms tick is slightly under realtime (timers never fire
+    // early), which starves the player mid-bridge. Fed audio must stay at or
+    // ahead of the clock, with the lead as jitter margin.
+    expect(internal.bridgeFedMs).toBe(1200);
+    expect(internal.bridgePlayedMs).toBe(1200);
   });
 
   it('crossfade bridge: stops at the end of the head', () => {
@@ -532,7 +554,7 @@ describe('Spotify feed supervisor', () => {
     const written = fIn.stdin.write.mock.calls[0][0] as Buffer;
     expect(written.length).toBe(Math.round(200 * 176.4));
     expect(fastForward).not.toHaveBeenCalled();
-    expect(voice.feedPcm).toHaveBeenCalledTimes(10);
+    expect(voice.feedPcm).toHaveBeenCalledTimes(20);
   });
 
   it('crossfade bridge: asks the FIFO reader to fast-forward when a chunk is too short', () => {
