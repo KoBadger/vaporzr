@@ -37,3 +37,22 @@ export class PcmFrameAligner {
     this.carry = null;
   }
 }
+
+/**
+ * Frame-align `chunk`, then consume up to `skip` bytes of WHOLE frames from
+ * the aligned result.
+ *
+ * Skipping is the other place alignment can be lost: a byte budget is only
+ * frame-safe if the bytes actually discarded are a multiple of 4. Raw pipe
+ * reads have arbitrary lengths, so `min(skip, chunk.length)` can be odd
+ * (3, 5001, …) and byte-shifts every later sample into noise. Rounding the
+ * budget down to whole frames makes any skip value safe; the unspent 1-3
+ * bytes stay in the stream.
+ */
+export function alignAndSkip(aligner: PcmFrameAligner, chunk: Buffer, skip: number): { data: Buffer; skipped: number } {
+  const aligned = aligner.push(chunk);
+  const budget = skip - (skip % 4);
+  if (budget <= 0 || aligned.length === 0) return { data: aligned, skipped: 0 };
+  const skipped = Math.min(budget, aligned.length);
+  return { data: aligned.subarray(skipped), skipped };
+}

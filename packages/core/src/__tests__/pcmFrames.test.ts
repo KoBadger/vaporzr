@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { PcmFrameAligner } from '../pcmFrames.js';
+import { PcmFrameAligner, alignAndSkip } from '../pcmFrames.js';
 
 function patterned(frames: number): Buffer {
   const buf = Buffer.alloc(frames * 4);
@@ -52,5 +52,44 @@ describe('PcmFrameAligner', () => {
     aligner.reset();
     const out = aligner.push(Buffer.from([9, 9, 9, 9, 8, 8, 8, 8]));
     expect(out.equals(Buffer.from([9, 9, 9, 9, 8, 8, 8, 8]))).toBe(true);
+  });
+});
+
+describe('alignAndSkip', () => {
+  it('consumes only whole frames of an odd skip budget', () => {
+    // Regression for the fast-forward path: the skip budget was subtracted
+    // with min(budget, chunk.length) and pipe chunks have arbitrary lengths, so
+    // an odd chunk left the budget odd. Every later skip then started mid-frame
+    // and byte-shifted the stream into white noise.
+    const source = patterned(400);
+    const aligner = new PcmFrameAligner();
+    const emitted: Buffer[] = [];
+    let pending = 1003; // odd on purpose: must round down to 1000
+    let skipped = 0;
+    let offset = 0;
+    for (const size of [1, 7, 998, 3, 2047, 11]) {
+      const r = alignAndSkip(aligner, source.subarray(offset, offset + size), pending);
+      pending -= r.skipped;
+      skipped += r.skipped;
+      if (r.data.length > 0) emitted.push(r.data);
+      offset += size;
+    }
+    for (const b of emitted) expect(b.length % 4).toBe(0);
+    expect(skipped).toBe(1000);
+    // The surviving audio is the source minus exactly that whole-frame span.
+    expect(Buffer.concat(emitted).equals(source.subarray(1000, offset - (offset % 4)))).toBe(true);
+  });
+
+  it('keeps phase across a handler hand-off because one aligner owns the stream', () => {
+    // A guild switch swaps the PCM handler mid-stream. With per-consumer
+    // aligners the carried partial frame was lost at the swap and the next
+    // consumer started at the wrong byte phase. Sharing the aligner keeps the
+    // whole stream byte-identical no matter where the split happens.
+    const source = patterned(600);
+    const aligner = new PcmFrameAligner();
+    const a = aligner.push(source.subarray(0, 1001)); // 1 byte carried
+    const b = aligner.push(source.subarray(1001, 2003)); // different consumer
+    const c = aligner.push(source.subarray(2003));
+    expect(Buffer.concat([a, b, c]).equals(source)).toBe(true);
   });
 });
