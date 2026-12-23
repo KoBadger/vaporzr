@@ -19,13 +19,14 @@ describe('VoiceManager starvation cushion', () => {
     const v = new VoiceManager();
     const raw = v as unknown as Record<string, unknown>;
     const writes: Buffer[] = [];
+    const streamState = { full: false };
     const stream = {
       writable: true,
       writableEnded: false,
       destroyed: false,
       write: (b: Buffer) => {
         writes.push(b);
-        return true;
+        return !streamState.full;
       },
       end: () => undefined,
     };
@@ -33,21 +34,28 @@ describe('VoiceManager starvation cushion', () => {
     raw.resource = { id: 'res' };
     raw.expectingPcm = true;
     raw.paused = false;
+    // Runtime AudioPlayer state carries the internal `missedFrames` counter;
+    // the cushion only adds silence once the player actually runs out of frames.
+    const state: { status: AudioPlayerStatus; missedFrames?: number } = {
+      status: AudioPlayerStatus.Playing,
+      missedFrames: 0,
+    };
     const player = {
-      state: { status: AudioPlayerStatus.Playing },
+      state,
       on: () => undefined,
       emit: () => undefined,
       pause: () => undefined,
       stop: () => undefined,
     };
     raw.player = player;
-    return { v, raw, writes, stream, player };
+    return { v, raw, writes, stream, player, state, streamState };
   }
 
   it('cushions a PCM gap with silence so the player never starves', () => {
-    const { v, writes } = setup();
+    const { v, writes, state } = setup();
     v.feedPcm(Buffer.alloc(1920)); // real chunk
     expect(writes.length).toBe(1);
+    state.missedFrames = 1; // player tick found the encoder queue empty
     vi.advanceTimersByTime(60); // arm delay elapsed, gap still open
     vi.advanceTimersByTime(100); // five player ticks would have stopped it
     expect(writes.length).toBeGreaterThan(1);
@@ -55,6 +63,49 @@ describe('VoiceManager starvation cushion', () => {
       expect(b.length).toBe(20 * 192); // 20 ms of 48 kHz stereo s16
       expect(b.every((byte) => byte === 0)).toBe(true);
     }
+  });
+
+  it('does not inject silence while the player is still reading queued frames', () => {
+    const { v, writes, state } = setup();
+    v.feedPcm(Buffer.alloc(1920));
+    // Normal resampler output arrives in ~100 ms frames; the encoder queue
+    // covers the gap, so missedFrames stays 0 and the cushion must stay quiet.
+    vi.advanceTimersByTime(400);
+    expect(writes.length).toBe(1);
+    state.missedFrames = 1; // now the player really ran dry
+    vi.advanceTimersByTime(40);
+    expect(writes.length).toBeGreaterThan(1);
+    for (const b of writes.slice(1)) expect(b.length).toBe(20 * 192);
+  });
+
+  it('does not cushion while the feed stdout is paused for stream backpressure', () => {
+    const { v, writes, state, streamState } = setup();
+    streamState.full = true; // mix stream writable buffer is full
+    expect(v.feedPcm(Buffer.alloc(1920))).toBe(false);
+    v.setFeedBackpressured(true);
+    state.missedFrames = 1;
+    vi.advanceTimersByTime(2000);
+    expect(writes.length).toBe(1); // PCM is queued, not dry — no silence added
+    streamState.full = false;
+    v.setFeedBackpressured(false);
+    vi.advanceTimersByTime(40);
+    expect(writes.length).toBeGreaterThan(1);
+    for (const b of writes.slice(1)) {
+      expect(b.length).toBe(20 * 192);
+      expect(b.every((byte) => byte === 0)).toBe(true);
+    }
+  });
+
+  it('cushion silence that hits a full stream also backs off', () => {
+    const { v, writes, state, streamState } = setup();
+    v.feedPcm(Buffer.alloc(1920));
+    state.missedFrames = 1;
+    streamState.full = true;
+    vi.advanceTimersByTime(100);
+    const afterFull = writes.length;
+    expect(afterFull).toBeGreaterThan(1); // first silence write reports false
+    vi.advanceTimersByTime(1000);
+    expect(writes.length).toBe(afterFull); // then stops piling into the buffer
   });
 
   it('does not cushion while chunks keep arriving at burst pace', () => {
@@ -82,8 +133,9 @@ describe('VoiceManager starvation cushion', () => {
   });
 
   it('gives up after the cap so a real outage still reaches the rebuild path', () => {
-    const { v, writes } = setup();
+    const { v, writes, state } = setup();
     v.feedPcm(Buffer.alloc(1920));
+    state.missedFrames = 1;
     vi.advanceTimersByTime(60 + 3000 + 200);
     const atCap = writes.length;
     expect(atCap).toBeGreaterThan(1); // it did cushion the first ~3 s
@@ -92,16 +144,18 @@ describe('VoiceManager starvation cushion', () => {
   });
 
   it('keeps the feed supervisor seeing a dry feed (silence does not stamp lastChunkAt)', () => {
-    const { v, writes } = setup();
+    const { v, writes, state } = setup();
     v.feedPcm(Buffer.alloc(1920));
+    state.missedFrames = 1;
     vi.advanceTimersByTime(500);
     expect(writes.length).toBeGreaterThan(1);
     expect(v.msSinceLastChunk()).toBe(500); // the cushion is invisible to the supervisor
   });
 
   it('stops cushioning when paused', () => {
-    const { v, writes } = setup();
+    const { v, writes, state } = setup();
     v.feedPcm(Buffer.alloc(1920));
+    state.missedFrames = 1;
     vi.advanceTimersByTime(80);
     v.pause();
     const atPause = writes.length;

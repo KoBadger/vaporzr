@@ -78,6 +78,12 @@ export interface AudioTransport {
   startStream(): void;
   feedPcm(data: Buffer): boolean;
   setStreamDrain(cb: (() => void) | null): void;
+  /**
+   * The resampler's stdout was paused because the mix stream's writable buffer
+   * is full. PCM is queued in Node, not dry — the starvation cushion must not
+   * inject silence into a full stream (it would play back as gaps in the music).
+   */
+  setFeedBackpressured?(paused: boolean): void;
   setExpectingPcm(expected: boolean): void;
   /** Decks mark themselves as owning the PCM sink so queue-side stall recovery
    *  backs off. Optional: transports without decks can omit both. */
