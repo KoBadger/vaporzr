@@ -17,7 +17,17 @@ import { LocalFeatureCollector, toAudioFeatures } from './audioFeatures.js';
 import { rememberMeasuredFeatures } from './featureStore.js';
 import { writeJsonAtomicSync } from './jsonFile.js';
 import { buildAudioFxChain, isEqPreset } from './audiofx.js';
-import { beatPadMs, canCrossfade, fadeInPcm, handoffBufferMs, planCrossfade, tempoMatchRatio } from './crossfade.js';
+import {
+  beatPadMs,
+  canCrossfade,
+  equalPowerIn,
+  equalPowerOut,
+  fadeInPcm,
+  handoffBufferMs,
+  handoffOffsetMs,
+  planCrossfade,
+  tempoMatchRatio,
+} from './crossfade.js';
 import { bestBeatPhaseMs, onsetEnvelopePcm } from './tempo.js';
 import { PcmFrameAligner } from './pcmFrames.js';
 import { killStaleResamplers, trackResampler } from './resamplerRegistry.js';
@@ -139,6 +149,8 @@ export class PlaybackController {
   private preloadTimer: NodeJS.Timeout | null = null;
   /** Fires shortly before a track ends to overlay the next track's head (crossfade). */
   private crossfadeTimer: NodeJS.Timeout | null = null;
+  /** Delayed start of a sequential fade (tracked so a skip/pause cancels it). */
+  private sequentialFadeTimer: NodeJS.Timeout | null = null;
   /** Live crossfade/tail-fade length in ms (0 = off). Set per guild at runtime. */
   private xfadeMs = config.crossfadeOverlap ? config.crossfadeMs : 0;
   /** Seek offset for the track we crossfaded into; consumed by play(). */
@@ -172,6 +184,17 @@ export class PlaybackController {
   private bridgeClockAt = 0;
   /** Bridge audio queued since the anchor, in ms of 48 kHz playback. */
   private bridgeFedMs = 0;
+  /** When the bridge paused on a user pause (0 = running), for clock rebasing. */
+  private bridgePausedAt = 0;
+  /**
+   * Spotify's 48 kHz resampler output held during the bridge instead of being
+   * written straight into the mix stream. Writing both here directly interleaved
+   * 20 ms bridge slices between 100 ms Spotify chunks (and inside the DAVE gate),
+   * which is heard as stutter. `bridgeTick` is the single writer and mixes the
+   * two cleanly in equal-power crossfade.
+   */
+  private bridgeSpotifyQueue: Buffer[] = [];
+  private bridgeSpotifyBytes = 0;
   /** Initial position requested from the device for the bridged track. */
   private bridgeSpotifyStartMs = 0;
   /** True once the incoming Spotify PCM is aligned with the bridge. */
@@ -194,6 +217,10 @@ export class PlaybackController {
   private static readonly BRIDGE_MAX_MS = 6_000;
   /** Fade applied when Spotify's own PCM takes over. */
   private static readonly BRIDGE_FADE_MS = 300;
+  /** Spotify PCM to have buffered before starting the bridge→Spotify fade. */
+  private static readonly BRIDGE_FADE_TRIGGER_BYTES = 100 * 192;
+  /** Defensive cap on bridgeSpotifyQueue (~2 s): hand over immediately past it. */
+  private static readonly BRIDGE_SONG_BUFFER_MAX_BYTES = 2 * 192_000;
   /** Consecutive track-start failures, to avoid silently draining the queue. */
   private playFailures = 0;
   /** Tracks skipped in a row because they could not start (backend down). */
@@ -652,6 +679,10 @@ export class PlaybackController {
       clearTimeout(this.crossfadeTimer);
       this.crossfadeTimer = null;
     }
+    if (this.sequentialFadeTimer) {
+      clearTimeout(this.sequentialFadeTimer);
+      this.sequentialFadeTimer = null;
+    }
   }
 
   /** Keep the panel progress in sync while a server-side stream is playing. */
@@ -707,11 +738,11 @@ export class PlaybackController {
     // Reaching here means the track actually started — clear the failure streak.
     this.playFailures = 0;
     this.consecutiveSkips = 0;
-    // A stream that was crossfaded into already skipped `currentStartOffsetMs`,
-    // so its true position is positionMs + that offset. Forgetting this made the
-    // next crossfade timer fire a full window late (overlaying the FOLLOWING
-    // track) and could briefly double the audio.
-    const effectivePosition = positionMs + this.currentStartOffsetMs;
+    // `positionMs` is NATIVE track position (voice.getPositionMs() already
+    // includes any start seek, and the librespot counter is seeded with
+    // initialPositionMs). Adding currentStartOffsetMs here as well double-counted
+    // it on seeks and fallbacks.
+    const effectivePosition = positionMs;
     const remaining = Math.max(0, durationMs - effectivePosition);
     if (remaining <= 0) return;
     // The ffmpeg stream's natural onEnd is the authoritative advance for
@@ -777,7 +808,8 @@ export class PlaybackController {
       else this.prefetchStream(next);
     }
     const outgoingUri = this.queue.getCurrentTrack()?.uri ?? null;
-    const plan = planCrossfade(durationMs, positionMs, this.currentStartOffsetMs, xfadeMs);
+    // `positionMs` is already native track position (see scheduleEnd).
+    const plan = planCrossfade(durationMs, positionMs, 0, xfadeMs);
     if (!plan) return;
     // A real blend is coming, and it replaces the baked tail fade for BOTH sides
     // of the handoff:
@@ -911,21 +943,23 @@ export class PlaybackController {
         ? Buffer.concat([Buffer.alloc(padBytes), faded])
         : faded.subarray(Math.min(faded.length, -padBytes)),
     );
-    // Stretching consumed `xfadeMs * ratio` of the incoming track's native
-    // time, less whatever the beat alignment shifted.
-    this.pendingXfadeSeekMs = Math.round(Math.max(0, xfadeMs - Math.abs(padMs)) * ratio);
     // Keep the rest of the head: it covers librespot's start latency once the
-    // outgoing tail is gone (see startBridgeFor). A positive beat pad delayed
-    // the audible head, so the hand-off content sits earlier than the nominal
-    // blend end; start the bridge exactly where the blend left off. `startMs`
-    // is the native track position of that first bridge sample.
+    // outgoing tail is gone (see startBridgeFor). `bridgeOffsetBytes` is the
+    // stretched-PCM position where the blend left off: for a positive beat pad
+    // the first `padMs` was silence, and for a negative one `|padMs|` of head
+    // was trimmed from the start. Computing the next track's start offset from
+    // that exact byte count keeps `pendingXfadeSeekMs` and `bridge.startMs`
+    // identical for every sign of padMs (the old `xfadeMs - |padMs|` formula
+    // rewound by |padMs| whenever beat alignment trimmed the head).
     const bridgeOffsetBytes = padMs > 0 ? Math.max(0, blendBytes - Math.round(padMs * 192)) : blendBytes;
+    const consumedNativeMs = handoffOffsetMs(xfadeMs, padMs, ratio);
+    this.pendingXfadeSeekMs = consumedNativeMs;
     this.pendingBridge =
       bridgeMs > 0 && head.length > bridgeOffsetBytes
         ? {
             uri: next.uri,
             pcm: head.subarray(bridgeOffsetBytes),
-            startMs: Math.round((bridgeOffsetBytes / 192) * ratio),
+            startMs: consumedNativeMs,
             ratio,
           }
         : null;
@@ -948,8 +982,16 @@ export class PlaybackController {
    * starts the fade now. Never fades a track that is no longer current.
    */
   private sequentialFade(next: TrackInfo, xfadeMs: number, outgoingUri: string | null): void {
+    // Never leave two pending sequential fades armed (they would stack their
+    // volume ramps and their handoffs).
+    if (this.sequentialFadeTimer) {
+      clearTimeout(this.sequentialFadeTimer);
+      this.sequentialFadeTimer = null;
+    }
     const fadeMs = next.source === 'spotify' ? Math.min(xfadeMs, 900) : xfadeMs;
     const start = (): void => {
+      this.sequentialFadeTimer = null;
+      if (!this.queue.getState().playing || this.voice.isPaused?.()) return;
       if (outgoingUri && this.queue.getCurrentTrack()?.uri !== outgoingUri) return;
       this.voice.fadeOutResource(fadeMs, () => this.handoffAfterFade(next));
     };
@@ -963,9 +1005,31 @@ export class PlaybackController {
     if (delay > 0) {
       const t = setTimeout(start, delay);
       t.unref?.();
+      this.sequentialFadeTimer = t;
     } else {
       start();
     }
+  }
+
+  /**
+   * Re-aim an armed crossfade (and the end timer) at whatever is next in the
+   * queue now. Called when tracks are inserted right after the current track
+   * (e.g. `V@mix` play-next stacking): without this the already-armed timer
+   * still pointed at the old next track, failed `nextIsStill` and fell back to
+   * a bare volume fade instead of blending into the mix.
+   */
+  refreshCrossfadePlan(): void {
+    // Only re-aim a blend whose timer has NOT fired yet. Once crossfadeTimer is
+    // null the blend is already running (or deliberately skipped) — scheduling
+    // another one here would stack two overlays on the same tail.
+    if (!this.crossfadeTimer) return;
+    const st = this.queue.getState();
+    if (!st.playing || this.voice.isPaused?.() || !st.track) return;
+    if (!canCrossfade(this.xfadeMs)) return;
+    const dur = st.durationMs || st.track.durationMs || 0;
+    if (!dur) return;
+    const pos = Math.max(0, this.voice.getPositionMs() || st.positionMs || 0);
+    this.scheduleEnd(dur, pos);
   }
 
   /**
@@ -1009,6 +1073,9 @@ export class PlaybackController {
     this.bridgeAligned = !this.librespot?.fastForwardPcm;
     this.bridgeFadeLeft = 0;
     this.bridgeArmed = false;
+    this.bridgePausedAt = 0;
+    this.bridgeSpotifyQueue = [];
+    this.bridgeSpotifyBytes = 0;
     const t = setInterval(() => this.bridgeTick(), 20);
     t.unref?.();
     this.bridgeTimer = t;
@@ -1018,54 +1085,113 @@ export class PlaybackController {
     );
   }
 
-  /** Feed one 20 ms slice of the bridge; hand over once Spotify is producing. */
+  /**
+   * Bridge entry point for Spotify's resampler output while a bridge is live.
+   * Returns true when the chunk was consumed (buffered or delivered); callers
+   * do not write to `voice.feedPcm` themselves when this returns true.
+   */
+  private routeSpotifyPcm(d: Buffer): boolean {
+    if (!this.bridgePcm) return false;
+    if (d.length === 0) return true;
+    this.bridgeSpotifyQueue.push(d);
+    this.bridgeSpotifyBytes += d.length;
+    // Defensive cap: if something keeps the fade from starting (bridgeArmed never
+    // became true), hand over rather than growing an unbounded audio backlog.
+    if (this.bridgeSpotifyBytes > PlaybackController.BRIDGE_SONG_BUFFER_MAX_BYTES) {
+      this.finishBridgeHandover();
+    }
+    return true;
+  }
+
+  /** Take exactly `bytes` from the Spotify bridge queue, or null if short. */
+  private takeBridgeSpotify(bytes: number): Buffer | null {
+    if (this.bridgeSpotifyBytes < bytes) return null;
+    const out = Buffer.allocUnsafe(bytes);
+    let written = 0;
+    while (written < bytes && this.bridgeSpotifyQueue.length > 0) {
+      const head = this.bridgeSpotifyQueue[0];
+      const take = Math.min(head.length, bytes - written);
+      head.copy(out, written, 0, take);
+      written += take;
+      if (take === head.length) this.bridgeSpotifyQueue.shift();
+      else this.bridgeSpotifyQueue[0] = head.subarray(take);
+    }
+    this.bridgeSpotifyBytes -= bytes;
+    return out;
+  }
+
+  /** Stop the bridge after flushing any Spotify PCM already queued for it. */
+  private finishBridgeHandover(): void {
+    const remaining = this.bridgeSpotifyQueue.splice(0);
+    this.bridgeSpotifyBytes = 0;
+    for (const buf of remaining) this.voice.feedPcm(buf);
+    this.stopBridge();
+  }
+
+  /** Feed bridge/Spotify output; hand over cleanly once Spotify is producing. */
   private bridgeTick(): void {
-    if (!this.bridgePcm || this.bridgePcm.length === 0) {
-      this.stopBridge();
+    // A user pause must not burn the bridge away silently, and resuming must not
+    // burst all the bridge audio that "came due" while paused.
+    if (this.voice.isPaused?.()) {
+      if (this.bridgePausedAt === 0) this.bridgePausedAt = Date.now();
       return;
     }
-    // A user pause must not burn the bridge away silently.
-    if (this.voice.isPaused?.()) return;
-    // Spotify has started delivering PCM: fade the bridge out under it.
-    if (
-      this.bridgeArmed &&
-      this.bridgeFadeLeft === 0 &&
-      this.lastSpotifyPcmAt > 0 &&
-      Date.now() - this.lastSpotifyPcmAt < 400
-    ) {
-      this.bridgeFadeLeft = PlaybackController.BRIDGE_FADE_MS;
+    if (this.bridgePausedAt > 0) {
+      this.bridgeClockAt += Date.now() - this.bridgePausedAt;
+      this.bridgePausedAt = 0;
     }
-    // Pace by the wall clock instead of one slice per timer tick. setInterval
-    // never fires EARLY, so one 20 ms slice per 20 ms tick delivers slightly
-    // less than realtime (timer overhead plus event-loop lag); with Spotify's
-    // PCM still dropped during the load, the mix stream only ever drains and
-    // the player starts missing frames within a couple of seconds - heard as
-    // stutter at every crossfade. Feeding everything that is due, with a small
-    // lead as a jitter buffer, keeps the stream ahead of the player.
+    // Pace by the wall clock instead of one slice per timer tick (timers never
+    // fire early, so one slice per tick starves the player), with a small lead.
     const dueMs = Date.now() - this.bridgeClockAt + PlaybackController.BRIDGE_LEAD_MS;
     for (let i = 0; i < 25; i++) {
-      if (this.bridgePcm.length < PlaybackController.BRIDGE_SLICE_BYTES) {
-        this.stopBridge();
+      if (!this.bridgePcm || this.bridgePcm.length < PlaybackController.BRIDGE_SLICE_BYTES) {
+        this.finishBridgeHandover();
         return;
       }
       if (this.bridgeFedMs >= dueMs) return;
+      // Start the bridge→Spotify crossfade only once real Spotify audio is in
+      // hand — never fade the bridge out into silence or into a DAVE gate hold.
+      if (
+        this.bridgeFadeLeft === 0 &&
+        this.bridgeArmed &&
+        this.bridgeSpotifyBytes >= PlaybackController.BRIDGE_FADE_TRIGGER_BYTES
+      ) {
+        this.bridgeFadeLeft = PlaybackController.BRIDGE_FADE_MS;
+      }
       const slice = this.bridgePcm.subarray(0, PlaybackController.BRIDGE_SLICE_BYTES);
       this.bridgePcm = this.bridgePcm.subarray(slice.length);
-      let out = slice;
       const wasFading = this.bridgeFadeLeft > 0;
+      let finishedFade = false;
       if (wasFading) {
-        const gain = Math.max(0, this.bridgeFadeLeft / PlaybackController.BRIDGE_FADE_MS);
-        out = Buffer.allocUnsafe(slice.length);
-        for (let j = 0; j + 1 < slice.length; j += 2) {
-          out.writeInt16LE(Math.round(slice.readInt16LE(j) * gain), j);
+        const sp = this.takeBridgeSpotify(slice.length);
+        if (sp) {
+          const t = 1 - Math.max(0, this.bridgeFadeLeft) / PlaybackController.BRIDGE_FADE_MS;
+          const ga = equalPowerOut(t);
+          const gb = equalPowerIn(t);
+          const mixed = Buffer.allocUnsafe(slice.length);
+          for (let j = 0; j + 1 < slice.length; j += 2) {
+            const v = Math.round(slice.readInt16LE(j) * ga + sp.readInt16LE(j) * gb);
+            mixed.writeInt16LE(Math.max(-32768, Math.min(32767, v)), j);
+          }
+          this.voice.feedPcm(mixed);
+          this.bridgeFadeLeft -= 20;
+          finishedFade = this.bridgeFadeLeft <= 0;
+        } else {
+          // Spotify momentarily starved mid-fade: keep the bridge sounding at its
+          // current level rather than dropping to silence. If Spotify has been
+          // silent for a full second the fade is stale — unwind back to bridge.
+          this.voice.feedPcm(slice);
+          if (this.lastSpotifyPcmAt === 0 || Date.now() - this.lastSpotifyPcmAt > 1000) {
+            this.bridgeFadeLeft = 0;
+          }
         }
-        this.bridgeFadeLeft -= 20;
+      } else {
+        this.voice.feedPcm(slice);
       }
-      this.voice.feedPcm(out);
       this.bridgePlayedMs += slice.length / 192;
       this.bridgeFedMs += slice.length / 192;
-      if (this.bridgePcm.length === 0 || (wasFading && this.bridgeFadeLeft <= 0)) {
-        this.stopBridge();
+      if (finishedFade || !this.bridgePcm || this.bridgePcm.length === 0) {
+        this.finishBridgeHandover();
         return;
       }
     }
@@ -1150,6 +1276,11 @@ export class PlaybackController {
     this.bridgeFastForwardPendingMs = null;
     this.bridgeAlignAttempts = 0;
     this.bridgeAligned = true;
+    this.bridgeClockAt = 0;
+    this.bridgeFedMs = 0;
+    this.bridgePausedAt = 0;
+    this.bridgeSpotifyQueue = [];
+    this.bridgeSpotifyBytes = 0;
   }
 
   /**
@@ -1675,19 +1806,24 @@ export class PlaybackController {
           throw err;
         }
       }
+      // Seed position, progress and the end/crossfade timers at initialPositionMs
+      // (crossfade offset or stall-resume offset), not 0: starting the PCM byte
+      // counter at 0 when the device started at 8 s made the next crossfade fire
+      // 8 s late, and a stall re-issue @ 156 s scheduled its end 220 s later.
       this.queue.setState({
         playing: true,
         track: current,
         durationMs: current.durationMs,
-        positionMs: 0,
+        positionMs: initialPositionMs,
         source: 'spotify',
       });
-      this.scheduleEnd(current.durationMs, 0);
-      this.schedulePreload(current.durationMs, 0);
+      this.scheduleEnd(current.durationMs, initialPositionMs);
+      this.schedulePreload(current.durationMs, initialPositionMs);
       if (device.viaLibrespot) {
-        this.librespot?.resetPosition();
-        this.lastSpotifyBytes = 0;
-        this.spotifyTrackStartedAt = Date.now();
+        if (initialPositionMs > 0) this.librespot?.setPositionMs?.(initialPositionMs);
+        else this.librespot?.resetPosition();
+        this.lastSpotifyBytes = this.librespot?.getPcmBytes() ?? 0;
+        this.spotifyTrackStartedAt = Date.now() - initialPositionMs;
         this.startSpotifyProgress();
       }
       return;
@@ -1903,8 +2039,8 @@ export class PlaybackController {
         retries: 4,
         refreshUrl: () => this.refreshYoutubeUrl(video.videoId),
       });
-      this.scheduleEnd(video.durationMs, 0);
-      this.schedulePreload(video.durationMs, 0);
+      this.scheduleEnd(video.durationMs, this.currentStartOffsetMs);
+      this.schedulePreload(video.durationMs, this.currentStartOffsetMs);
       this.startPositionTracker();
       // SponsorBlock is best-effort: fetch in the background and ignore a slow
       // or offline API. Segments apply on the next position tick.
@@ -2020,8 +2156,8 @@ export class PlaybackController {
       retries: 4,
       refreshUrl: () => Promise.resolve(filePath),
     });
-    this.scheduleEnd(durationMs, 0);
-    this.schedulePreload(durationMs, 0);
+    this.scheduleEnd(durationMs, this.currentStartOffsetMs);
+    this.schedulePreload(durationMs, this.currentStartOffsetMs);
     this.startPositionTracker();
     this.sendVisualizer({ type: 'cmd', command: 'stop' });
   }
@@ -2053,8 +2189,8 @@ export class PlaybackController {
       retries: 4,
       refreshUrl: () => Promise.resolve(current.streamUrl!),
     });
-    this.scheduleEnd(durationMs, 0);
-    this.schedulePreload(durationMs, 0);
+    this.scheduleEnd(durationMs, this.currentStartOffsetMs);
+    this.schedulePreload(durationMs, this.currentStartOffsetMs);
     this.startPositionTracker();
     this.sendVisualizer({ type: 'cmd', command: 'stop' });
   }
@@ -2109,8 +2245,8 @@ export class PlaybackController {
       // Only needed while streaming — a downloaded copy can't expire.
       ...(localPath ? {} : { refreshUrl: () => resolveSuno(uuid).then((v) => v.streamUrl) }),
     });
-    this.scheduleEnd(durationMs, 0);
-    this.schedulePreload(durationMs, 0);
+    this.scheduleEnd(durationMs, this.currentStartOffsetMs);
+    this.schedulePreload(durationMs, this.currentStartOffsetMs);
     this.startPositionTracker();
     this.sendVisualizer({ type: 'cmd', command: 'stop' });
   }
@@ -2156,8 +2292,8 @@ export class PlaybackController {
       volume: this.queue.getState().volume,
       onEnd: this.serverStreamOnEnd(),
     });
-    this.scheduleEnd(durationMs, 0);
-    this.schedulePreload(durationMs, 0);
+    this.scheduleEnd(durationMs, this.currentStartOffsetMs);
+    this.schedulePreload(durationMs, this.currentStartOffsetMs);
     this.startPositionTracker();
     this.sendVisualizer({ type: 'cmd', command: 'stop' });
   }
@@ -2193,8 +2329,8 @@ export class PlaybackController {
       volume: this.queue.getState().volume,
       onEnd: this.serverStreamOnEnd(),
     });
-    this.scheduleEnd(durationMs, 0);
-    this.schedulePreload(durationMs, 0);
+    this.scheduleEnd(durationMs, this.currentStartOffsetMs);
+    this.schedulePreload(durationMs, this.currentStartOffsetMs);
     this.startPositionTracker();
     this.sendVisualizer({ type: 'cmd', command: 'stop' });
   }
@@ -2397,6 +2533,9 @@ export class PlaybackController {
         // Spotify itself is producing audio again — the handoff bridge (see
         // startBridgeFor) watches this to know when to hand over.
         this.lastSpotifyPcmAt = Date.now();
+        // While the bridge is playing, it is the sole writer into the mix
+        // stream and mixes Spotify's audio in sample-by-sample.
+        if (this.routeSpotifyPcm(d)) return;
         const ok = this.voice.feedPcm(d);
         if (!ok) {
           // The mix stream is full, not starved: tell the cushion so it does
@@ -3127,7 +3266,12 @@ export class PlaybackController {
   playAt(index: number): boolean {
     this.resumeOnReconnect = false;
     this.clearCrossfadeTimer();
+    this.stopBridge();
+    this.pendingBridge = null;
     this.pendingXfadeSeekMs = 0;
+    this.currentStartOffsetMs = 0;
+    this.voice.setStreamOffset(0);
+    this.voice.cancelTailFade?.();
     const tracks = this.queue.getSnapshot().tracks;
     if (index < 0 || index >= tracks.length) return false;
     // focusUri moves the cursor in EITHER direction. The old forward-only walk
@@ -3143,6 +3287,7 @@ export class PlaybackController {
     // A handoff bridge belongs to the track being left; a skip or the natural
     // advance must never keep feeding it over the next song.
     this.stopBridge();
+    if (!keepXfade) this.voice.cancelTailFade?.();
     this.flushLocalFeatures();
     this.playGeneration++;
     this.clearPreloadTimer();
@@ -3235,7 +3380,12 @@ export class PlaybackController {
     this.playGeneration++;
     this.clearPreloadTimer();
     this.clearCrossfadeTimer();
+    this.stopBridge();
+    this.pendingBridge = null;
     this.pendingXfadeSeekMs = 0;
+    this.currentStartOffsetMs = 0;
+    this.voice.setStreamOffset(0);
+    this.voice.cancelTailFade?.();
     this.lastSource = this.currentSource();
     this.queue.previous();
     this.clearEndTimer();
@@ -3251,6 +3401,7 @@ export class PlaybackController {
     this.clearPreloadTimer();
     this.clearCrossfadeTimer();
     this.pendingXfadeSeekMs = 0;
+    this.voice.cancelTailFade?.();
     this.clearSpotifyRetry();
     if (this.usingServerStream()) {
       this.stopPositionTracker();
@@ -3381,6 +3532,15 @@ export class PlaybackController {
     // setTimeout as `NaN` (which fires immediately), skipping the track.
     const pos = clampSeekMs(positionMs, state.durationMs);
     if (pos === null) return;
+    // A manual seek leaves the hand-off context behind: cancel any bridge,
+    // pending crossfade offset or tail fade so timers/PCM match the new position.
+    this.stopBridge();
+    this.pendingBridge = null;
+    this.clearCrossfadeTimer();
+    this.pendingXfadeSeekMs = 0;
+    this.currentStartOffsetMs = 0;
+    this.voice.setStreamOffset(0);
+    this.voice.cancelTailFade?.();
     if (this.usingServerStream()) {
       this.seekServerStream(pos);
       this.queue.setState({ positionMs: pos });
@@ -3473,7 +3633,9 @@ export class PlaybackController {
     this.playFailures = 0;
     this.consecutiveSkips = 0;
     this.pendingXfadeSeekMs = 0;
+    this.pendingBridge = null;
     this.currentStartOffsetMs = 0;
+    this.voice.cancelTailFade?.();
     this.streamCache.clear();
     this.streamCacheAt.clear();
     this.spotifyFallback = false;

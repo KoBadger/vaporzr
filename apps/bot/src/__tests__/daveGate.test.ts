@@ -232,6 +232,54 @@ describe('DaveOutputGate', () => {
     expect(gate.stats()).toMatchObject({ open: false, heldBytes: 0, overflows: 1, lastOverflowAt: 50 });
     expect(gate.holding).toBe(false);
   });
+
+  describe('live (non-buffering) mode', () => {
+    it('returns same-length silence while holding and never replays a backlog on open', () => {
+      let clock = 0;
+      let ready = false;
+      const opened: number[] = [];
+      const gate = new DaveOutputGate({
+        live: true,
+        encryptionOn: () => true,
+        session: () => ({ ready, protocolVersion: 1 }),
+        now: () => clock,
+        onOpen: (ms) => opened.push(ms),
+      });
+      const real = Buffer.alloc(3840, 7);
+
+      const s1 = gate.pushLive(real);
+      expect(s1.length).toBe(real.length);
+      expect(s1.every((b) => b === 0)).toBe(true); // silence, not music
+      expect(gate.holding).toBe(true);
+      expect(gate.stats().heldBytes).toBe(0); // nothing buffered
+
+      clock += 1200;
+      ready = true;
+      const out = gate.pushLive(real);
+      expect(out.equals(real)).toBe(true); // live chunk immediately
+      expect(gate.pushLive(real).equals(real)).toBe(true); // no old audio dumped after it
+      expect(gate.holding).toBe(false);
+      expect(opened).toEqual([1200]);
+    });
+
+    it('fires overflow once per sustained hold so recovery can re-signal', () => {
+      let clock = 0;
+      const overflows: number[] = [];
+      const gate = new DaveOutputGate({
+        live: true,
+        encryptionOn: () => true,
+        session: () => ({ ready: false, protocolVersion: 1 }),
+        now: () => clock,
+        onOverflow: (n) => overflows.push(n),
+      });
+      gate.pushLive(chunk(1));
+      clock += DAVE_HOLD_MAX_MS + 100;
+      gate.drain();
+      clock += 30_000;
+      gate.pushLive(chunk(2));
+      expect(overflows).toHaveLength(1); // once per hold, not every tick
+    });
+  });
 });
 
 describe('shouldReconnectDave', () => {

@@ -136,6 +136,8 @@ describe('Spotify feed supervisor', () => {
       seekMs: vi.fn(async () => {}),
       getPositionMs: () => 30_000,
       getPcmBytes: () => 0,
+      setPositionMs: vi.fn(),
+      resetPosition: vi.fn(),
       setVolume: vi.fn(async () => {}),
     } as unknown as SpotifyBackend;
 
@@ -695,8 +697,8 @@ describe('Spotify feed supervisor', () => {
       viaLibrespot: true,
     });
     vi.spyOn(internal, 'startSpotifyFeed').mockImplementation(() => {});
-    vi.spyOn(internal, 'scheduleEnd').mockImplementation(() => {});
-    vi.spyOn(internal, 'schedulePreload').mockImplementation(() => {});
+    const endSpy = vi.spyOn(internal, 'scheduleEnd').mockImplementation(() => {});
+    const preloadSpy = vi.spyOn(internal, 'schedulePreload').mockImplementation(() => {});
     vi.spyOn(internal, 'startSpotifyProgress').mockImplementation(() => {});
     const seekSpy = vi.spyOn(internal, 'seekAfterCrossfade');
 
@@ -704,5 +706,134 @@ describe('Spotify feed supervisor', () => {
 
     expect(backend.playUri).toHaveBeenCalledWith(track.uri, { positionMs: 3000 });
     expect(seekSpy).not.toHaveBeenCalled();
+    // Position model and timers must start at the crossfade offset too, not at 0:
+    // otherwise the NEXT crossfade fires 3 s late and the bar reads 0.
+    expect(queue.getState().positionMs).toBe(3000);
+    expect(endSpy).toHaveBeenCalledWith(track.durationMs, 3000);
+    expect(preloadSpy).toHaveBeenCalledWith(track.durationMs, 3000);
+    expect((librespot as unknown as { setPositionMs: ReturnType<typeof vi.fn> }).setPositionMs).toHaveBeenCalledWith(
+      3000,
+    );
+  });
+
+  it('crossfade bridge: mixes Spotify into one writer instead of interleaving raw chunks', () => {
+    const { controller, queue, voice, ff } = build({});
+    const internal = controller as unknown as {
+      pendingBridge: { uri: string; pcm: Buffer; startMs: number; ratio: number } | null;
+      startBridgeFor(track: TrackInfo): void;
+      attachSpotifyPcm(child: unknown): void;
+      bridgeTimer: unknown;
+      bridgePcm: unknown;
+      bridgeArmed: boolean;
+    };
+    const track = queue.getCurrentTrack()!;
+    const feed = voice.feedPcm as unknown as ReturnType<typeof vi.fn>;
+    const bridgeChunk = Buffer.alloc(3840, 0x11);
+    const spotifyChunk = Buffer.alloc(19_200, 0x55); // ~100 ms of resampler output
+
+    internal.pendingBridge = { uri: track.uri, pcm: Buffer.alloc(200 * 3840, 0x11), startMs: 0, ratio: 1 };
+    internal.startBridgeFor(track);
+    internal.attachSpotifyPcm(ff);
+
+    // Spotify's raw resampler output starts arriving while the bridge is still
+    // covering the hand-off. It must NOT go straight into voice.feedPcm as big
+    // chunks between the bridge's 20 ms slices.
+    (ff.stdout as EventEmitter).emit('data', spotifyChunk);
+    vi.advanceTimersByTime(100);
+    for (const call of feed.mock.calls) {
+      const buf = call[0] as Buffer;
+      expect(buf.length).toBe(3840);
+      expect(buf[0]).toBe(0x11);
+    }
+
+    // Arm the device and feed Spotify at its normal ~100 ms cadence until the
+    // bridge hands over.
+    internal.bridgeArmed = true;
+    for (let i = 0; i < 20 && internal.bridgeTimer !== null; i++) {
+      (ff.stdout as EventEmitter).emit('data', spotifyChunk);
+      vi.advanceTimersByTime(100);
+    }
+    expect(internal.bridgeTimer).toBeNull();
+    expect(internal.bridgePcm).toBeNull();
+
+    // Afterwards Spotify flows straight to the mix stream in its native chunks.
+    feed.mockClear();
+    const after = Buffer.alloc(19_200, 0x55);
+    (ff.stdout as EventEmitter).emit('data', after);
+    expect(feed).toHaveBeenCalledTimes(1);
+    expect((feed.mock.calls[0][0] as Buffer).equals(after)).toBe(true);
+  });
+
+  it('crossfade bridge: re-bases its clock across a pause instead of bursting on resume', () => {
+    const { controller, queue, voice } = build({});
+    let paused = false;
+    (voice as unknown as { isPaused: () => boolean }).isPaused = () => paused;
+    const internal = controller as unknown as {
+      pendingBridge: { uri: string; pcm: Buffer; startMs: number; ratio: number } | null;
+      startBridgeFor(track: TrackInfo): void;
+      bridgePlayedMs: number;
+      stopBridge(): void;
+    };
+    const track = queue.getCurrentTrack()!;
+    internal.pendingBridge = { uri: track.uri, pcm: Buffer.alloc(200 * 3840), startMs: 0, ratio: 1 };
+    internal.startBridgeFor(track);
+
+    vi.advanceTimersByTime(100); // ~100 ms elapsed + 200 ms lead = ~300 ms fed
+    paused = true;
+    vi.advanceTimersByTime(5000); // 5 s paused: the clock must not run ahead
+    paused = false;
+    vi.advanceTimersByTime(100);
+
+    expect(internal.bridgePlayedMs).toBeLessThan(700);
+    internal.stopBridge();
+  });
+
+  it('manual navigation (playAt / seek / previous) cancels an active bridge and pending offset', () => {
+    const { controller } = build({});
+    const internal = controller as unknown as {
+      pendingBridge: { uri: string; pcm: Buffer; startMs: number; ratio: number } | null;
+      pendingXfadeSeekMs: number;
+      currentStartOffsetMs: number;
+      startBridgeFor(track: TrackInfo): void;
+      bridgeTimer: unknown;
+      safePlay(): void;
+    };
+    vi.spyOn(internal, 'safePlay').mockImplementation(() => {});
+    const armStaleState = () => {
+      internal.pendingBridge = { uri: 'spotify:track:stale', pcm: Buffer.alloc(10 * 3840), startMs: 0, ratio: 1 };
+      internal.pendingXfadeSeekMs = 5000;
+      internal.currentStartOffsetMs = 5000;
+      internal.startBridgeFor({
+        uri: internal.pendingBridge!.uri,
+        name: 'stale',
+        artists: [],
+        album: '',
+        durationMs: 10000,
+        source: 'spotify',
+        addedBy: 'test',
+        addedAt: Date.now(),
+      });
+    };
+
+    armStaleState();
+    expect(internal.bridgeTimer).not.toBeNull();
+    controller.playAt(1);
+    expect(internal.bridgeTimer).toBeNull();
+    expect(internal.pendingBridge).toBeNull();
+    expect(internal.pendingXfadeSeekMs).toBe(0);
+    expect(internal.currentStartOffsetMs).toBe(0);
+
+    armStaleState();
+    controller.seek(20_000);
+    expect(internal.bridgeTimer).toBeNull();
+    expect(internal.pendingBridge).toBeNull();
+    expect(internal.pendingXfadeSeekMs).toBe(0);
+    expect(internal.currentStartOffsetMs).toBe(0);
+
+    armStaleState();
+    controller.previous();
+    expect(internal.bridgeTimer).toBeNull();
+    expect(internal.pendingBridge).toBeNull();
+    expect(internal.pendingXfadeSeekMs).toBe(0);
   });
 });
