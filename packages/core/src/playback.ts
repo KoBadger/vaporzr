@@ -1124,8 +1124,18 @@ export class PlaybackController {
   private finishBridgeHandover(): void {
     const remaining = this.bridgeSpotifyQueue.splice(0);
     this.bridgeSpotifyBytes = 0;
-    for (const buf of remaining) this.voice.feedPcm(buf);
+    // Node's write() buffers in order even past HWM (never drops), but respect
+    // backpressure: if the mix stream filled up, pause the resampler stdout
+    // until the stream drains (setStreamDrain resumes it).
+    let full = false;
+    for (const buf of remaining) {
+      if (!this.voice.feedPcm(buf)) full = true;
+    }
     this.stopBridge();
+    if (full && this.resampler?.stdout && !this.resampler.stdout.isPaused()) {
+      this.voice.setFeedBackpressured?.(true);
+      this.resampler.stdout.pause();
+    }
   }
 
   /** Feed bridge/Spotify output; hand over cleanly once Spotify is producing. */
@@ -2029,7 +2039,7 @@ export class PlaybackController {
         playing: true,
         track: { ...current, image: video.image ?? current.image },
         durationMs: video.durationMs,
-        positionMs: 0,
+        positionMs: this.currentStartOffsetMs,
         source: 'youtube',
       });
       this.voice.playFfmpegUrl(video.streamUrl!, {
@@ -2146,7 +2156,7 @@ export class PlaybackController {
       playing: true,
       track: { ...current, durationMs },
       durationMs,
-      positionMs: 0,
+      positionMs: this.currentStartOffsetMs,
       source: 'local',
     });
     this.voice.playFfmpegUrl(filePath, {
@@ -2179,7 +2189,7 @@ export class PlaybackController {
       playing: true,
       track: current,
       durationMs,
-      positionMs: 0,
+      positionMs: this.currentStartOffsetMs,
       source: 'direct',
     });
     this.voice.playFfmpegUrl(current.streamUrl, {
@@ -2234,7 +2244,7 @@ export class PlaybackController {
         durationMs,
       },
       durationMs,
-      positionMs: 0,
+      positionMs: this.currentStartOffsetMs,
       source: 'suno',
     });
     const source = localPath ?? video!.streamUrl!;
@@ -2284,7 +2294,7 @@ export class PlaybackController {
       playing: true,
       track: { ...current, name: video.name, artists: video.artists, durationMs },
       durationMs,
-      positionMs: 0,
+      positionMs: this.currentStartOffsetMs,
       source: 'soundcloud',
     });
     this.voice.playFfmpegUrl(video.streamUrl!, {
@@ -2321,7 +2331,7 @@ export class PlaybackController {
       playing: true,
       track: { ...current, name: video.name, artists: video.artists, durationMs },
       durationMs,
-      positionMs: 0,
+      positionMs: this.currentStartOffsetMs,
       source: 'apple',
     });
     this.voice.playFfmpegUrl(video.streamUrl!, {
@@ -3165,9 +3175,12 @@ export class PlaybackController {
     if (!cur) return;
     if ((cur.source ?? 'spotify') === 'spotify' && !this.spotifyFallback) {
       this.startSpotifyFeed();
-      this.librespot?.resetPosition();
-      this.lastSpotifyBytes = 0;
-      this.spotifyTrackStartedAt = Date.now();
+      const posMs = this.queue.getState().positionMs ?? 0;
+      if (posMs > 0) this.librespot?.setPositionMs?.(posMs);
+      else this.librespot?.resetPosition();
+      this.lastSpotifyBytes = this.librespot?.getPcmBytes() ?? 0;
+      this.spotifyTrackStartedAt = Date.now() - posMs;
+      this.scheduleEnd(cur.durationMs, posMs);
       this.startSpotifyProgress();
       console.log('[playback] re-armed the Spotify feed after rejoining voice');
       return;
