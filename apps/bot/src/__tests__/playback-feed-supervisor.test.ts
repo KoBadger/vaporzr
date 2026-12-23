@@ -7,6 +7,7 @@ import { config } from '@vaporzr/core/config';
 import type { SpotifyBackend } from '@vaporzr/core/librespot';
 import { PlaybackController } from '@vaporzr/core/playback';
 import { QueueManager } from '@vaporzr/core/queue';
+import { trackResampler } from '@vaporzr/core/resamplerRegistry';
 import type { AudioTransport } from '@vaporzr/core/transport';
 import type { TrackInfo } from '@vaporzr/shared';
 
@@ -457,6 +458,19 @@ describe('Spotify feed supervisor', () => {
 
     expect((ff as unknown as { kill: ReturnType<typeof vi.fn> }).kill).toHaveBeenCalled();
     expect(internal.resampler).toBeNull();
+  });
+
+  it('kills a leftover resampler when a new one takes over the feed', () => {
+    const { controller, ff } = build({});
+    const leftover = fakeResampler().ff;
+    trackResampler(leftover as never);
+    const internal = controller as unknown as { attachSpotifyPcm(child: unknown): void };
+
+    internal.attachSpotifyPcm(ff);
+
+    expect((leftover as unknown as { kill: ReturnType<typeof vi.fn> }).kill).toHaveBeenCalled();
+    expect((ff as unknown as { kill: ReturnType<typeof vi.fn> }).kill).not.toHaveBeenCalled();
+    (leftover as EventEmitter).emit('exit', 0, null);
   });
 
   it('stopping the feed kills every resampler it ever spawned', () => {

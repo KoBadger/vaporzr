@@ -20,6 +20,7 @@ import { buildAudioFxChain, isEqPreset } from './audiofx.js';
 import { beatPadMs, canCrossfade, fadeInPcm, handoffBufferMs, planCrossfade, tempoMatchRatio } from './crossfade.js';
 import { bestBeatPhaseMs, onsetEnvelopePcm } from './tempo.js';
 import { PcmFrameAligner } from './pcmFrames.js';
+import { killStaleResamplers, trackResampler } from './resamplerRegistry.js';
 import { youtubeFallbackResumeMs } from './fallbackResume.js';
 import * as EW from '@vaporzr/core/endlesswave';
 import { fetchSkipSegments, type SkipSegment } from './sponsorblock.js';
@@ -2468,6 +2469,13 @@ export class PlaybackController {
     }
     const writer = this.pcmWriters.get(ff);
     if (writer) {
+      // This child is taking over the FIFO reader, so any other live resampler
+      // is a leftover: it would keep its live-audio slot until the process
+      // exits, and enough of them wedge every later spawn.
+      const stale = killStaleResamplers(ff);
+      if (stale > 0) {
+        console.warn(`[playback] killed ${stale} stale Spotify resampler(s) before taking over the feed`);
+      }
       this.librespot?.setPcmHandler(writer);
       this.pcmHandlerOwner = ff;
     }
@@ -2538,6 +2546,7 @@ export class PlaybackController {
         .then((spawnedFf) => {
           this.resamplerStarting = false;
           this.pcmChildren.add(spawnedFf);
+          trackResampler(spawnedFf);
           spawnedFf.once('exit', () => this.pcmChildren.delete(spawnedFf));
           // A stop (or a newer start) happened while spawning: this child is
           // already obsolete, and installing it would hijack the PCM handler.
