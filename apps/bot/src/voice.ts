@@ -557,6 +557,30 @@ export class VoiceManager implements AudioTransport {
   private lastOrphanedAt = 0;
   private onFeedOrphaned?: () => void;
 
+  /**
+   * Starvation cushion for the mix stream. @discordjs/voice stops the player
+   * after 5 consecutive empty reads (100 ms, its `maxMissedFrames` default).
+   * At a track hand-off the outgoing PCM can stop a beat or two before the
+   * end timer fires (go-librespot re-loads the track right before its end),
+   * and that gap used to Idle the player, tear the stream down and drop the
+   * incoming track's blend overlay mid-fade — a hole exactly where the
+   * crossfade should land. While PCM is expected but absent, feed 20 ms of
+   * silence instead: the player rides the gap out and `mixSfx` finishes the
+   * pending overlay over it. A real chunk, the cap, or a torn-down stream
+   * ends it; a longer outage still falls through to the Idle → orphan rebuild
+   * unchanged. The silence deliberately bypasses `feedPcm`, so `lastChunkAt`
+   * stays stale and the feed supervisor still sees the dry feed.
+   */
+  /** Arm delay: just over the player's 100 ms miss window, so a real gap is confirmed. */
+  private static readonly KEEPALIVE_ARM_MS = 60;
+  /** Silence cadence while cushioning a gap (one player tick). */
+  private static readonly KEEPALIVE_TICK_MS = 20;
+  /** Hard stop: longer than this is a real outage, not a hand-off gap. */
+  private static readonly KEEPALIVE_MAX_MS = 3_000;
+  private keepAliveTimer: NodeJS.Timeout | null = null;
+  /** When the current cushioned gap started (0 = not cushioning). */
+  private keepAliveSince = 0;
+
   /** Current link state name for logs and /diag ('none' without a connection). */
   connectionStatus(): string {
     return this.connection?.state.status ?? 'none';
@@ -2976,10 +3000,55 @@ export class VoiceManager implements AudioTransport {
     // Drop any pending SFX overlay (TTS/crossfade head) with the old stream so it
     // can't bleed into the next track as a doubled/loud burst.
     this.sfxBuffer = null;
+    this.clearKeepAlive();
     if (this.player && this.player.state.status !== AudioPlayerStatus.Idle) {
       this.player.stop();
     }
     this.armIdleLeave();
+  }
+
+  /** A real PCM chunk arrived: the gap watchdog restarts from scratch. */
+  private notePcmActivity(): void {
+    this.clearKeepAlive();
+    if (!this.expectingPcm || this.paused) return;
+    this.keepAliveTimer = setTimeout(() => this.keepAliveTick(), VoiceManager.KEEPALIVE_ARM_MS);
+    this.keepAliveTimer.unref?.();
+  }
+
+  private clearKeepAlive(): void {
+    if (this.keepAliveTimer) clearTimeout(this.keepAliveTimer);
+    this.keepAliveTimer = null;
+    this.keepAliveSince = 0;
+  }
+
+  /**
+   * One cushion tick: PCM is still expected but absent, so push 20 ms of
+   * silence into the mix stream to keep the player off its missed-frames
+   * stop. `mixSfx` mixes any pending overlay (the crossfade head) over it, so
+   * the blend plays out instead of dying with the stream. Skips the write
+   * while the player is paused/auto-paused/idle — it is not counting missed
+   * frames then, and the silence would only pile up in the buffer.
+   */
+  private keepAliveTick(): void {
+    this.keepAliveTimer = null;
+    if (!this.expectingPcm || this.paused || !this.hasLiveStream()) return;
+    const now = Date.now();
+    if (this.keepAliveSince === 0) this.keepAliveSince = now;
+    if (now - this.keepAliveSince > VoiceManager.KEEPALIVE_MAX_MS) {
+      // A real outage, not a hand-off gap: stop cushioning and let the player
+      // fall Idle so the orphan path rebuilds the feed (unchanged recovery).
+      this.keepAliveSince = 0;
+      return;
+    }
+    const state = this.player?.state.status;
+    if (state === AudioPlayerStatus.Playing || state === AudioPlayerStatus.Buffering) {
+      const stream = this.stream;
+      // 20 ms of 48 kHz stereo s16 silence. A full buffer (backpressure) just
+      // skips this tick — the player drains it on its own pace.
+      if (stream && !stream.writableEnded && stream.writable) stream.write(Buffer.alloc(20 * 192));
+    }
+    this.keepAliveTimer = setTimeout(() => this.keepAliveTick(), VoiceManager.KEEPALIVE_TICK_MS);
+    this.keepAliveTimer.unref?.();
   }
 
   /** Write a raw PCM chunk (48 kHz stereo Int16) into the active stream. Returns false when full. */
@@ -3013,6 +3082,9 @@ export class VoiceManager implements AudioTransport {
       // set looked idle, so every sample and voice drop interrupted the decks
       // instead of layering on top of them.
       this.lastChunkAt = Date.now();
+      // Real audio is flowing again: the starvation cushion is not needed
+      // until the next gap (see keepAliveTick).
+      this.notePcmActivity();
       this.chunksSinceLog++;
       this.bytesSinceLog += data.length;
       return ok;
@@ -3026,6 +3098,7 @@ export class VoiceManager implements AudioTransport {
       this.streamStartTime = 0;
     }
     this.paused = true;
+    this.clearKeepAlive();
     this.player?.pause();
     this.armIdleLeave();
   }
