@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-import { beatPadMs, crossfadePcm, equalPowerIn, equalPowerOut, fadeInPcm } from '../crossfade.js';
+import { beatPadMs, crossfadePcm, equalPowerIn, equalPowerOut, fadeInPcm, handoffOffsetMs } from '../crossfade.js';
 
 /**
  * Audio-level checks for the blend, as opposed to the scheduling checks in
@@ -138,5 +138,22 @@ describe('beatPadMs', () => {
 
   it('is a no-op without a usable tempo', () => {
     expect(beatPadMs({ outgoingPositionMs: 1000, bpm: 0, incomingFirstBeatMs: 100 })).toBe(0);
+  });
+});
+
+describe('handoffOffsetMs', () => {
+  it('starts after the overlay whether beat alignment padded or trimmed', () => {
+    // Zero pad: xfadeMs of head played at ratio 1.
+    expect(handoffOffsetMs(3000, 0, 1)).toBe(3000);
+    // Positive pad: 150 ms silence + 2850 ms of head = ends at 2850 ms stretched.
+    expect(handoffOffsetMs(3000, 150, 1)).toBe(2850);
+    // Negative pad: 150 ms trimmed, then 2850 ms of head played -> ends at 3000 ms
+    // stretched, not 2850 ms (regression: it rewound by 150 ms here).
+    expect(handoffOffsetMs(3000, -150, 1)).toBe(3000);
+  });
+
+  it('accounts for the tempo stretch ratio in native track time', () => {
+    expect(handoffOffsetMs(3000, -150, 0.9)).toBe(2700);
+    expect(handoffOffsetMs(3000, 150, 1.1)).toBe(3135); // (3000 - 150) * 1.1
   });
 });

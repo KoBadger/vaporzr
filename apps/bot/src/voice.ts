@@ -18,7 +18,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { config } from '@vaporzr/core/config';
-import { DAVE_STALE_TRANSITION_MS, DaveOutputGate, daveSendSafe, shouldReconnectDave } from './daveGate.js';
+import {
+  DAVE_STALE_TRANSITION_MS,
+  DAVE_HOLD_MAX_MS,
+  DaveOutputGate,
+  daveSendSafe,
+  shouldReconnectDave,
+} from './daveGate.js';
 import { tailFadeSeconds } from '@vaporzr/core/crossfade';
 import type { AudioTransport } from '@vaporzr/core/transport';
 import { youtubeProxyHops } from '@vaporzr/core/youtube';
@@ -1916,10 +1922,14 @@ export class VoiceManager implements AudioTransport {
       return out;
     };
 
-    // The only way audio reaches the encoder. The gate refuses to release
-    // anything until DAVE can encrypt it, so a timeout in the readiness wait
-    // can no longer turn into plaintext frames (heard as static).
+    // The only way audio reaches the encoder. While DAVE cannot encrypt it,
+    // substitute silence of the same length (the send-time guard also blocks
+    // packets leaving) and never buffer audio. Buffering starved the AudioPlayer
+    // to Idle in ~100 ms — none of the held chunks reached the encoder — and then
+    // dumped up to 8 s of stale PCM when the handshake settled, heard as a jump
+    // or overlap at a crossfade.
     const gate = new DaveOutputGate({
+      live: true,
       encryptionOn: () => this.daveEncryption && !this.daveConfirmedOff,
       session: () => this.daveSessionState(),
       onOpen: (waitedMs) => {
@@ -1927,15 +1937,14 @@ export class VoiceManager implements AudioTransport {
         this.daveGateTelemetry.maxWaitMs = Math.max(this.daveGateTelemetry.maxWaitMs, waitedMs);
         if (waitedMs > 750) console.log(`[voice] DAVE gate opened after ${waitedMs}ms`);
       },
-      onOverflow: (chunks) => {
+      onOverflow: () => {
         this.daveGateTelemetry.overflows++;
         this.daveGateTelemetry.lastOverflowAt = Date.now();
         console.warn(
-          `[voice] DAVE still not ready after ${Math.round(gate.stats().waitedMs / 1000) || '>8'}s — dropped ${chunks} buffered chunks (silence, never static)`,
+          `[voice] DAVE still not ready after ${Math.round(gate.stats().waitedMs / 1000) || `>${Math.round(DAVE_HOLD_MAX_MS / 1000)}`}s — keeping silence and asking for a fresh voice session`,
         );
-        // Silence is the correct fallback for one backlog, but a handshake that
-        // never settles means the session is dead for its whole lifetime. Asking
-        // the voice server for a fresh session is the one thing that restarts it.
+        // Asking the voice server for a fresh session restarts a stuck handshake
+        // (recoverDaveHandshake enforces the 5-minute cooldown).
         this.recoverDaveHandshake();
       },
     });
@@ -1952,8 +1961,7 @@ export class VoiceManager implements AudioTransport {
       }
     };
 
-    /** Poll while holding: the handshake completes asynchronously and nothing
-     *  else calls back. Never releases anything unless the gate has opened. */
+    /** Poll while holding for the 3s log and the handshake-recovery timeout. */
     let holdSince = 0;
     let holdLogged = false;
     const armGate = (): void => {
@@ -1973,8 +1981,12 @@ export class VoiceManager implements AudioTransport {
             })`,
           );
         }
-        emit(gate.drain());
+        gate.drain();
         this.daveHolding = gate.holding;
+        if (!gate.holding) {
+          holdSince = 0;
+          holdLogged = false;
+        }
         if (gate.holding) armGate();
       }, 100);
       gateTimer.unref?.();
@@ -1989,21 +2001,21 @@ export class VoiceManager implements AudioTransport {
           cb();
           return;
         }
-        const out = gate.push(chunk as Buffer);
+        const pcm = gate.pushLive(chunk as Buffer);
         this.daveHolding = gate.holding;
-        if (out.length === 0) {
+        if (gate.holding) {
           if (holdSince === 0) holdSince = Date.now();
           armGate();
-          cb();
-          return;
+        } else {
+          clearGateTimer();
+          holdSince = 0;
+          holdLogged = false;
         }
-        clearGateTimer();
-        holdSince = 0;
-        holdLogged = false;
-        emit(out);
+        emit([pcm]);
         cb();
       },
     });
+    stream.on('close', clearGateTimer);
 
     stream.on('drain', () => {
       this.onStreamDrain?.();
@@ -2635,6 +2647,19 @@ export class VoiceManager implements AudioTransport {
     };
     this.fadeOutTimer = setTimeout(tick, interval);
     this.fadeOutTimer.unref?.();
+  }
+
+  /** Cancel a sequential tail fade / fade-in and restore the normal level. */
+  cancelTailFade(): void {
+    if (this.fadeOutTimer) {
+      clearTimeout(this.fadeOutTimer);
+      this.fadeOutTimer = null;
+    }
+    if (this.fadeInTimer) {
+      clearTimeout(this.fadeInTimer);
+      this.fadeInTimer = null;
+    }
+    this.applyVolumeToResource();
   }
 
   /** True after a sequential fade-out ran to zero and nothing restored the level. */

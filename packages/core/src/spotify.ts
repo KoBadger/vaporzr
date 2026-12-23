@@ -1173,38 +1173,48 @@ async function reccoBeatsFeatures(
   // mark its chunk, or one mirror hiccup hides those tracks for a day.
   const answered = new Set<string>();
   const RECCO_MAX = 40; // the mirror caps ids per request
-  for (let i = 0; i < ids.length; i += RECCO_MAX) {
-    const chunk = ids.slice(i, i + RECCO_MAX);
-    try {
-      const res = await fetchWithTimeout(`https://api.reccobeats.com/v1/audio-features?ids=${chunk.join(',')}`, {
-        headers: { Accept: 'application/json' },
-      });
-      if (!res.ok) continue;
-      for (const id of chunk) answered.add(id);
-      const data = (await res.json()) as {
-        content?: Array<Partial<AudioFeatures> & { href?: string; id?: string }>;
-      };
-      for (const f of data.content ?? []) {
-        const sid = f.href?.match(/track\/([A-Za-z0-9]{22})/)?.[1];
-        if (!sid) continue;
-        found.set(sid, {
-          danceability: f.danceability ?? 0.5,
-          energy: f.energy ?? 0.5,
-          valence: f.valence ?? 0.5,
-          tempo: f.tempo ?? 0,
-          acousticness: f.acousticness ?? 0.3,
-          instrumentalness: f.instrumentalness ?? 0,
-          liveness: f.liveness ?? 0.1,
-          speechiness: f.speechiness ?? 0.05,
-          key: f.key ?? -1,
-          mode: f.mode ?? 1,
-          time_signature: f.time_signature ?? 4,
-          duration_ms: f.duration_ms ?? 0,
-        });
-      }
-    } catch {
-      /* mirror unavailable — leave these featureless */
-    }
+  // Fetch chunks 4 at a time instead of strictly serially: a 500-track mix is
+  // ~13 chunks and took 5-8 s sequentially. Bounded concurrency keeps the
+  // mirror polite while making a big playlist menu load in ~1-2 s.
+  const chunks: string[][] = [];
+  for (let i = 0; i < ids.length; i += RECCO_MAX) chunks.push(ids.slice(i, i + RECCO_MAX));
+  const CONCURRENCY = 4;
+  for (let i = 0; i < chunks.length; i += CONCURRENCY) {
+    const wave = chunks.slice(i, i + CONCURRENCY);
+    await Promise.all(
+      wave.map(async (chunk) => {
+        try {
+          const res = await fetchWithTimeout(`https://api.reccobeats.com/v1/audio-features?ids=${chunk.join(',')}`, {
+            headers: { Accept: 'application/json' },
+          });
+          if (!res.ok) return;
+          for (const id of chunk) answered.add(id);
+          const data = (await res.json()) as {
+            content?: Array<Partial<AudioFeatures> & { href?: string; id?: string }>;
+          };
+          for (const f of data.content ?? []) {
+            const sid = f.href?.match(/track\/([A-Za-z0-9]{22})/)?.[1];
+            if (!sid) continue;
+            found.set(sid, {
+              danceability: f.danceability ?? 0.5,
+              energy: f.energy ?? 0.5,
+              valence: f.valence ?? 0.5,
+              tempo: f.tempo ?? 0,
+              acousticness: f.acousticness ?? 0.3,
+              instrumentalness: f.instrumentalness ?? 0,
+              liveness: f.liveness ?? 0.1,
+              speechiness: f.speechiness ?? 0.05,
+              key: f.key ?? -1,
+              mode: f.mode ?? 1,
+              time_signature: f.time_signature ?? 4,
+              duration_ms: f.duration_ms ?? 0,
+            });
+          }
+        } catch {
+          /* mirror unavailable — leave these featureless */
+        }
+      }),
+    );
   }
   return { found, answered };
 }

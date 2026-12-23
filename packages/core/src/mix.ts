@@ -58,9 +58,9 @@ function avg(values: (number | null)[]): number | null {
 /**
  * Camelot wheel code ("8B") for a Spotify key/mode pair, or null.
  * Spotify: key 0 = C … 11 = B; mode 1 = major, 0 = minor.
- * Wheel: minor keys sit on A (pitch class + 9 mod 12), major on B (+1?), and
- * each number advances chromatically. Only ADJACENCY matters below, so the
- * exact rotation just has to be consistent.
+ * Wheel: A minor and C major sit at 8A / 8B; minor keys map to their relative
+ * major (k + 3) mod 12 and each chromatic step advances by a fifth (7 semitones
+ * mod 12). Only ADJACENCY matters below.
  */
 export function camelot(key: number | undefined, mode: number | undefined): string | null {
   if (key === undefined || !Number.isFinite(key)) return null;
@@ -281,17 +281,28 @@ export function orderForFlow(tracks: MixTrack[], mode: MixOrder = 'vibe'): MixTr
       });
       out.push(pool.splice(best, 1)[0]);
     }
-    // Greedy nearest-neighbour can strand the last tracks; a short 2-opt pass
-    // costs nothing at playlist sizes and removes the worst jump.
-    if (out.length <= 60) {
-      const total = (arr: MixTrack[]): number => arr.slice(1).reduce((sum, t, i) => sum + cost(arr[i], t), 0);
+    // Greedy nearest-neighbour can strand the last tracks; a 2-opt pass removes
+    // the worst jumps. Reversing out[i+1..j] only changes two boundary edges
+    // (i→i+1 and j→j+1) and `cost` is symmetric, so scoring a candidate is O(1)
+    // instead of re-walking the whole path. That lets us polish full clusters
+    // (100-250 tracks) instead of skipping 2-opt above 60 tracks.
+    if (out.length <= 250) {
       for (let pass = 0; pass < 4; pass++) {
         let improved = false;
         for (let i = 0; i < out.length - 1; i++) {
           for (let j = i + 2; j < out.length; j++) {
-            const cand = [...out.slice(0, i + 1), ...out.slice(i + 1, j + 1).reverse(), ...out.slice(j + 1)];
-            if (total(cand) < total(out) - 1e-9) {
-              out.splice(0, out.length, ...cand);
+            const before = cost(out[i], out[i + 1]) + (j + 1 < out.length ? cost(out[j], out[j + 1]) : 0);
+            const after = cost(out[i], out[j]) + (j + 1 < out.length ? cost(out[i + 1], out[j + 1]) : 0);
+            if (after < before - 1e-9) {
+              let a = i + 1;
+              let b = j;
+              while (a < b) {
+                const tmp = out[a];
+                out[a] = out[b];
+                out[b] = tmp;
+                a++;
+                b--;
+              }
               improved = true;
             }
           }

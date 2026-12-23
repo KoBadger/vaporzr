@@ -107,6 +107,17 @@ describe('orderForFlow', () => {
     expect(ordered[0].uri).toBe('a');
   });
 
+  it('key mode 2-opt also polishes large clusters (>60 tracks) into a permutation', () => {
+    // Full-mix buckets on big playlists are well over 60 tracks; 2-opt used to
+    // skip entirely above 60.
+    const tracks = Array.from({ length: 120 }, (_, i) =>
+      track(`k${i}`, { energy: (i % 10) / 10, tempo: 110 + ((i * 17) % 40), key: (i * 5) % 12, mode: i % 2 }),
+    );
+    const out = orderForFlow(tracks, 'key');
+    expect(out).toHaveLength(120);
+    expect(new Set(out.map((t) => t.uri)).size).toBe(120);
+  });
+
   it('vibe mode starts calm and never loses a track', () => {
     const tracks = [0.9, 0.3, 0.6, 0.15, 0.75].map((e, i) =>
       track(`t${i}`, { energy: e, tempo: 100 + i * 10, key: i % 12, mode: 1 }),

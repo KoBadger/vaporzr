@@ -114,6 +114,36 @@ describe('getAudioFeatures resilience', () => {
     expect(out.get(D)?.key).toBe(11);
   });
 
+  it('fetches >100 ids in parallel batches of <=40 without exceeding concurrency 4', async () => {
+    // Mix menus used to slice to 100 ids; big playlists need the mirror batches
+    // to run concurrently (bounded) so menus load fast.
+    const ids = Array.from({ length: 240 }, (_, n) => n.toString(36).padStart(22, 'z'));
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const sizes: number[] = [];
+    // Delay happens inside res.json() (awaited by reccoBeatsFeatures) so the
+    // test can observe how many mirror batches are in flight at once.
+    mirrorResponder = (chunkIds) => {
+      sizes.push(chunkIds.length);
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      return {
+        ok: true,
+        async json() {
+          await new Promise((r) => setTimeout(r, 25));
+          inFlight--;
+          return { content: chunkIds.map((i) => mirrorEntry(i, 6)) };
+        },
+      } as unknown as Response;
+    };
+
+    const out = await getAudioFeatures(ids);
+    expect(out.size).toBe(240);
+    expect(Math.max(...sizes)).toBeLessThanOrEqual(40);
+    expect(maxInFlight).toBeGreaterThan(1);
+    expect(maxInFlight).toBeLessThanOrEqual(4);
+  });
+
   it('remembers an id the mirror answered but does not know', async () => {
     const E = id('E');
     spotifyFeaturesStatus = 403;

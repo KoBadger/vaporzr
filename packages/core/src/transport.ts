@@ -84,6 +84,8 @@ export interface AudioTransport {
    * inject silence into a full stream (it would play back as gaps in the music).
    */
   setFeedBackpressured?(paused: boolean): void;
+  /** Optional: cancels an in-progress tail fade and restores normal volume. */
+  cancelTailFade?(): void;
   setExpectingPcm(expected: boolean): void;
   /** Decks mark themselves as owning the PCM sink so queue-side stall recovery
    *  backs off. Optional: transports without decks can omit both. */

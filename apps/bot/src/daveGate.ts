@@ -141,6 +141,9 @@ export interface DaveGateStats {
 export class DaveOutputGate {
   private held: Buffer[] = [];
   private heldBytes = 0;
+  private liveHolding = false;
+  private liveHoldSince = 0;
+  private liveOverflowed = false;
   private opened = false;
   private waitedMs = 0;
   private overflows = 0;
@@ -152,6 +155,15 @@ export class DaveOutputGate {
       encryptionOn: () => boolean;
       session: () => DaveSessionLike | null;
       maxHoldBytes?: number;
+      /**
+       * Live-stream mode: never buffer PCM. While DAVE cannot encrypt, `pushLive`
+       * returns silence of the same length so the AudioPlayer keeps receiving a
+       * realtime frame stream instead of starving to Idle, and when the session
+       * is ready audio starts at the LIVE position instead of replaying a
+       * multi-second backlog. Packet sending is independently guarded by
+       * `daveSendSafe`, so silence is also all that can leave while holding.
+       */
+      live?: boolean;
       now?: () => number;
       onOpen?: (waitedMs: number) => void;
       onOverflow?: (heldChunks: number) => void;
@@ -176,7 +188,7 @@ export class DaveOutputGate {
 
   /** Audio is still waiting for the handshake. */
   get holding(): boolean {
-    return this.held.length > 0;
+    return this.opts.live ? this.liveHolding : this.held.length > 0;
   }
 
   private release(): void {
@@ -209,8 +221,45 @@ export class DaveOutputGate {
     return out;
   }
 
+  /**
+   * Live mode: pass `chunk` through when encryption is ready, otherwise return
+   * silence of the exact byte length (keeps OpusFrameEncoder's frame clock
+   * intact) without queueing audio to replay later.
+   */
+  pushLive(chunk: Buffer): Buffer {
+    if (daveSendSafe({ encryptionOn: this.opts.encryptionOn(), session: this.opts.session() })) {
+      this.liveHolding = false;
+      this.liveOverflowed = false;
+      this.release();
+      return chunk;
+    }
+    const now = this.now();
+    if (!this.liveHolding) {
+      this.liveHolding = true;
+      this.liveHoldSince = now;
+      this.liveOverflowed = false;
+    }
+    this.checkLiveOverflow(now);
+    return Buffer.alloc(chunk.length);
+  }
+
+  private checkLiveOverflow(now: number): void {
+    const maxBytes = this.opts.maxHoldBytes ?? DAVE_HOLD_MAX_MS * DAVE_BYTES_PER_MS;
+    const maxMs = Math.max(250, maxBytes / DAVE_BYTES_PER_MS);
+    if (!this.liveOverflowed && now - this.liveHoldSince > maxMs) {
+      this.liveOverflowed = true;
+      this.overflows++;
+      this.lastOverflowAt = now;
+      this.opts.onOverflow?.(0);
+    }
+  }
+
   /** Re-check while holding (called from a timer). Same contract as `push`. */
   drain(): Buffer[] {
+    if (this.opts.live) {
+      if (this.liveHolding) this.checkLiveOverflow(this.now());
+      return [];
+    }
     if (this.held.length === 0) return [];
     const verdict = this.verdict();
     if (verdict === 'overflow') {

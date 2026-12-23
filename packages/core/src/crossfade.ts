@@ -87,6 +87,25 @@ export function linearIn(t: number): number {
 }
 
 /**
+ * Where the NEXT track should start (native ms into the incoming track) after
+ * an overlay of `xfadeMs` with beat-alignment shift `padMs` and tempo stretch
+ * `ratio` (native ms advanced per played ms).
+ *
+ * `beatPadMs` is positive when silence is padded in front of the head (so the
+ * head's first beat lands on the next outgoing beat) and negative when that
+ * much head is trimmed from the front. Either way the native position where
+ * the overlay's content ends is `(playedStretchedMs) * ratio`:
+ *  - pad > 0: pad ms of silence + (xfadeMs - pad) ms of head -> `(xfadeMs - pad) * ratio`
+ *  - pad <= 0: -pad ms trimmed, then xfadeMs + pad ms of head played -> the last
+ *    sample played is at stretched offset `-pad + (xfadeMs + pad) = xfadeMs`,
+ *    i.e. `xfadeMs * ratio` (the old `xfadeMs - |pad|` formula rewound by |pad|).
+ */
+export function handoffOffsetMs(xfadeMs: number, padMs: number, ratio: number): number {
+  const playedMs = padMs > 0 ? Math.max(0, xfadeMs - padMs) : xfadeMs;
+  return Math.max(0, Math.round(playedMs * ratio));
+}
+
+/**
  * How long the baked ffmpeg tail fade should be for a stream, in seconds.
  *
  * The baked `afade=t=out` and a real crossfade describe the SAME handoff, and

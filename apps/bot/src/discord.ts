@@ -12502,10 +12502,10 @@ export class DiscordBot {
 
   /** Attach vibe features to tracks: Spotify/ReccoBeats first, measured as fallback. */
   private async mixWithFeatures(tracks: SavedTrack[]): Promise<{ tracks: MixTrack[]; withFeatures: number }> {
-    const ids = tracks
-      .map((t) => extractSpotifyId(t.uri))
-      .filter((x): x is string => !!x)
-      .slice(0, 100);
+    // getAudioFeatures batches internally (100 for Spotify, 40 for ReccoBeats);
+    // the old hard .slice(0, 100) left every track past 100 in a big playlist
+    // without vibe data, so they got round-robined randomly across clusters.
+    const ids = [...new Set(tracks.map((t) => extractSpotifyId(t.uri)).filter((x): x is string => !!x))].slice(0, 600);
     let api = new Map<string, AudioFeatures>();
     if (ids.length > 0) {
       try {
@@ -12638,7 +12638,9 @@ export class DiscordBot {
   ): { tracks: MixTrack[]; label: string } {
     if (value.startsWith('c:')) {
       const c = pending.clusters[Number.parseInt(value.slice(2), 10)];
-      return c ? { tracks: c.tracks, label: `${c.emoji} ${c.label}` } : { tracks: [], label: '' };
+      // Order within the vibe group too (energy arc + key/tempo fit), not raw
+      // playlist order — the point of a mix is smooth neighbours.
+      return c ? { tracks: orderForFlow(c.tracks, 'vibe'), label: `${c.emoji} ${c.label}` } : { tracks: [], label: '' };
     }
     const id = value.slice(2) as MixOrder | 'full';
     const info = MIX_MODE_INFO.find((m) => m.id === id);
@@ -12664,6 +12666,21 @@ export class DiscordBot {
     // Play next, not at the tail: a mix picked while a 200-track playlist is
     // queued used to land after it and never be heard ("V@mix did nothing").
     const failed = await this.playTracks(s, queued, addedBy, join, 'stack');
+    // A mix promises blended transitions: if crossfade is off in this server,
+    // turn it on (don't override a crossfade length the user already chose).
+    // Without this "Full mix" only blended when someone also ran V@crossfade.
+    let crossfadeChanged = false;
+    if (getCrossfadeMs(s.guildId) <= 0) {
+      const ms = config.crossfadeMs > 0 ? config.crossfadeMs : 6000;
+      const applied = setCrossfadeMs(s.guildId, ms);
+      s.playback.setCrossfade(applied);
+      s.voice.setFadeOut(applied / 1000);
+      crossfadeChanged = true;
+    }
+    // Tracks were inserted after the current song, so an already-armed blend
+    // still pointed at the OLD next track and would degrade to a bare fade.
+    s.playback.refreshCrossfadePlan();
+    const xfadeSec = getCrossfadeMs(s.guildId) / 1000;
     console.log(`[mix] queued ${label} (${value}) next for ${addedBy} — ${tracks.length} tracks`);
     const head = tracks
       .slice(0, 3)
@@ -12672,7 +12689,8 @@ export class DiscordBot {
     const more = tracks.length > 3 ? ` +${tracks.length - 3} more` : '';
     return (
       `${label} queued to play next — ${tracks.length} track${tracks.length === 1 ? '' : 's'} (${head}${more}).` +
-      `${failed ? `\n⚠️ ${failed}` : ''}\nTip: \`V@crossfade 8\` gives longer blends for a set.`
+      `${failed ? `\n⚠️ ${failed}` : ''}\n🎚️ ${xfadeSec.toFixed(1)}s blends on${crossfadeChanged ? ' (enabled for the mix)' : ''} — ` +
+      '`V@crossfade <2–15>` to change length.'
     );
   }
 
@@ -13407,6 +13425,7 @@ export class DiscordBot {
         }
         const applied = setCrossfadeMs(gid, ms);
         s.playback.setCrossfade(applied);
+        s.voice.setFadeOut(applied / 1000);
         return applied > 0 ? `crossfade ${(applied / 1000).toFixed(1)}s` : 'crossfade off';
       }
       case 'norm':
