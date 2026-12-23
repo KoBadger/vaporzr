@@ -167,6 +167,10 @@ export class PlaybackController {
   private bridgeRatio = 1;
   /** How much bridge audio has been queued to the mix stream. */
   private bridgePlayedMs = 0;
+  /** Wall-clock anchor for pacing the bridge feed (0 = not pacing yet). */
+  private bridgeClockAt = 0;
+  /** Bridge audio queued since the anchor, in ms of 48 kHz playback. */
+  private bridgeFedMs = 0;
   /** Initial position requested from the device for the bridged track. */
   private bridgeSpotifyStartMs = 0;
   /** True once the incoming Spotify PCM is aligned with the bridge. */
@@ -179,6 +183,12 @@ export class PlaybackController {
   private bridgeAlignAttempts = 0;
   /** 20 ms of 48 kHz stereo s16. */
   private static readonly BRIDGE_SLICE_BYTES = 3_840;
+  /**
+   * How far ahead of realtime the bridge feeds the mix stream. The player
+   * consumes one frame per tick, so a feed that is exactly realtime has no
+   * margin: any timer delay becomes a missed frame (audible stutter).
+   */
+  private static readonly BRIDGE_LEAD_MS = 200;
   /** How much incoming head to keep for covering the Spotify start. */
   private static readonly BRIDGE_MAX_MS = 6_000;
   /** Fade applied when Spotify's own PCM takes over. */
@@ -986,6 +996,8 @@ export class PlaybackController {
     this.bridgeLibrespotMs = this.currentStartOffsetMs;
     this.bridgeFastForwardPendingMs = null;
     this.bridgeAlignAttempts = 0;
+    this.bridgeClockAt = Date.now();
+    this.bridgeFedMs = 0;
     this.bridgeAligned = !this.librespot?.fastForwardPcm;
     this.bridgeFadeLeft = 0;
     this.bridgeArmed = false;
@@ -1015,21 +1027,40 @@ export class PlaybackController {
     ) {
       this.bridgeFadeLeft = PlaybackController.BRIDGE_FADE_MS;
     }
-    const slice = this.bridgePcm.subarray(0, PlaybackController.BRIDGE_SLICE_BYTES);
-    this.bridgePcm = this.bridgePcm.subarray(slice.length);
-    let out = slice;
-    const wasFading = this.bridgeFadeLeft > 0;
-    if (wasFading) {
-      const gain = Math.max(0, this.bridgeFadeLeft / PlaybackController.BRIDGE_FADE_MS);
-      out = Buffer.allocUnsafe(slice.length);
-      for (let i = 0; i + 1 < slice.length; i += 2) {
-        out.writeInt16LE(Math.round(slice.readInt16LE(i) * gain), i);
+    // Pace by the wall clock instead of one slice per timer tick. setInterval
+    // never fires EARLY, so one 20 ms slice per 20 ms tick delivers slightly
+    // less than realtime (timer overhead plus event-loop lag); with Spotify's
+    // PCM still dropped during the load, the mix stream only ever drains and
+    // the player starts missing frames within a couple of seconds - heard as
+    // stutter at every crossfade. Feeding everything that is due, with a small
+    // lead as a jitter buffer, keeps the stream ahead of the player.
+    const dueMs = Date.now() - this.bridgeClockAt + PlaybackController.BRIDGE_LEAD_MS;
+    for (let i = 0; i < 25; i++) {
+      if (this.bridgePcm.length < PlaybackController.BRIDGE_SLICE_BYTES) {
+        this.stopBridge();
+        return;
       }
-      this.bridgeFadeLeft -= 20;
+      if (this.bridgeFedMs >= dueMs) return;
+      const slice = this.bridgePcm.subarray(0, PlaybackController.BRIDGE_SLICE_BYTES);
+      this.bridgePcm = this.bridgePcm.subarray(slice.length);
+      let out = slice;
+      const wasFading = this.bridgeFadeLeft > 0;
+      if (wasFading) {
+        const gain = Math.max(0, this.bridgeFadeLeft / PlaybackController.BRIDGE_FADE_MS);
+        out = Buffer.allocUnsafe(slice.length);
+        for (let j = 0; j + 1 < slice.length; j += 2) {
+          out.writeInt16LE(Math.round(slice.readInt16LE(j) * gain), j);
+        }
+        this.bridgeFadeLeft -= 20;
+      }
+      this.voice.feedPcm(out);
+      this.bridgePlayedMs += slice.length / 192;
+      this.bridgeFedMs += slice.length / 192;
+      if (this.bridgePcm.length === 0 || (wasFading && this.bridgeFadeLeft <= 0)) {
+        this.stopBridge();
+        return;
+      }
     }
-    this.voice.feedPcm(out);
-    this.bridgePlayedMs += slice.length / 192;
-    if (this.bridgePcm.length === 0 || (wasFading && this.bridgeFadeLeft <= 0)) this.stopBridge();
   }
 
   /**
@@ -1045,7 +1076,10 @@ export class PlaybackController {
       this.bridgeLibrespotMs += this.bridgeFastForwardPendingMs;
       this.bridgeFastForwardPendingMs = null;
     }
-    const bridgeMs = this.bridgeStartMs + this.bridgePlayedMs * this.bridgeRatio;
+    // The bridge is fed ahead of realtime (BRIDGE_LEAD_MS of jitter buffer), so
+    // what the room has heard so far is the fed amount minus that lead.
+    const heardMs = Math.max(0, this.bridgePlayedMs - PlaybackController.BRIDGE_LEAD_MS);
+    const bridgeMs = this.bridgeStartMs + heardMs * this.bridgeRatio;
     const gapBytes = Math.floor((Math.max(0, bridgeMs - this.bridgeLibrespotMs) * 176.4) / 4) * 4;
     if (gapBytes <= 0) {
       this.bridgeAligned = true;
