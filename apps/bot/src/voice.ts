@@ -580,6 +580,12 @@ export class VoiceManager implements AudioTransport {
   private keepAliveTimer: NodeJS.Timeout | null = null;
   /** When the current cushioned gap started (0 = not cushioning). */
   private keepAliveSince = 0;
+  /**
+   * True while the PCM feed's stdout is paused because the mix stream's
+   * writable buffer is full (see PlaybackController.attachSpotifyPcm). The
+   * feed is queued, not dry, so the cushion must not write silence into it.
+   */
+  private feedBackpressured = false;
 
   /** Current link state name for logs and /diag ('none' without a connection). */
   connectionStatus(): string {
@@ -1478,6 +1484,7 @@ export class VoiceManager implements AudioTransport {
     this.pausedPositionMs = 0;
     this.everGotPcm = false;
     this.daveHolding = false;
+    this.feedBackpressured = false;
     const resource = this.makeResource(stream);
     this.resource = resource;
     this.applyVolumeToResource();
@@ -1557,6 +1564,16 @@ export class VoiceManager implements AudioTransport {
   /** Set the callback fired when the active stream can accept more PCM again. */
   setStreamDrain(cb: (() => void) | null): void {
     this.onStreamDrain = cb;
+  }
+
+  /** Feed stdout paused/resumed for mix-stream backpressure (PCM queued, not dry). */
+  setFeedBackpressured(paused: boolean): void {
+    this.feedBackpressured = paused;
+    if (!paused) {
+      // The feed is draining again; if the gap continues from here the cap
+      // should count from now, not from while audio was still queued.
+      this.keepAliveSince = 0;
+    }
   }
 
   /** Set the callback fired after repeated "audio expected but none received" warnings. */
@@ -3001,6 +3018,7 @@ export class VoiceManager implements AudioTransport {
     // can't bleed into the next track as a doubled/loud burst.
     this.sfxBuffer = null;
     this.clearKeepAlive();
+    this.feedBackpressured = false;
     if (this.player && this.player.state.status !== AudioPlayerStatus.Idle) {
       this.player.stop();
     }
@@ -3031,7 +3049,19 @@ export class VoiceManager implements AudioTransport {
    */
   private keepAliveTick(): void {
     this.keepAliveTimer = null;
-    if (!this.expectingPcm || this.paused || !this.hasLiveStream()) return;
+    if (!this.expectingPcm || this.paused || !this.hasLiveStream()) {
+      this.keepAliveSince = 0;
+      return;
+    }
+    // Backpressure pauses the resampler's stdout while the mix stream is full
+    // of queued PCM. That is not a dry feed: writing silence here queued up to
+    // 3 s of it behind the music, heard as the song pausing every few seconds.
+    // Poll through the pause instead and start the gap clock once it drains.
+    if (this.feedBackpressured) {
+      this.keepAliveSince = 0;
+      this.scheduleKeepAliveTick();
+      return;
+    }
     const now = Date.now();
     if (this.keepAliveSince === 0) this.keepAliveSince = now;
     if (now - this.keepAliveSince > VoiceManager.KEEPALIVE_MAX_MS) {
@@ -3042,11 +3072,26 @@ export class VoiceManager implements AudioTransport {
     }
     const state = this.player?.state.status;
     if (state === AudioPlayerStatus.Playing || state === AudioPlayerStatus.Buffering) {
+      // Only write once the player has actually run out: @discordjs/voice
+      // reads one Opus frame per tick and counts consecutive empty reads. While
+      // frames are still queued (normal 100 ms resampler chunk cadence, or a
+      // backpressured stream) missedFrames is 0 and silence would be an
+      // inserted gap, not a cushion. `missedFrames` is internal state at
+      // runtime (not in the public typings); a missing field (fakes/tests)
+      // counts as starving so the cushion still works.
+      const missed = (this.player?.state as unknown as { missedFrames?: number } | undefined)?.missedFrames;
+      const starving = state === AudioPlayerStatus.Buffering || (missed ?? 1) > 0;
       const stream = this.stream;
-      // 20 ms of 48 kHz stereo s16 silence. A full buffer (backpressure) just
-      // skips this tick — the player drains it on its own pace.
-      if (stream && !stream.writableEnded && stream.writable) stream.write(Buffer.alloc(20 * 192));
+      // 20 ms of 48 kHz stereo s16 silence.
+      if (starving && stream && !stream.writableEnded && stream.writable) {
+        const ok = stream.write(Buffer.alloc(20 * 192));
+        if (!ok) this.feedBackpressured = true;
+      }
     }
+    this.scheduleKeepAliveTick();
+  }
+
+  private scheduleKeepAliveTick(): void {
     this.keepAliveTimer = setTimeout(() => this.keepAliveTick(), VoiceManager.KEEPALIVE_TICK_MS);
     this.keepAliveTimer.unref?.();
   }

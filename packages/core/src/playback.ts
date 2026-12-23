@@ -2344,7 +2344,13 @@ export class PlaybackController {
         // startBridgeFor) watches this to know when to hand over.
         this.lastSpotifyPcmAt = Date.now();
         const ok = this.voice.feedPcm(d);
-        if (!ok) fOut.pause();
+        if (!ok) {
+          // The mix stream is full, not starved: tell the cushion so it does
+          // not take this pause for a dry feed and push silence into the
+          // backlog (audible as the music pausing every few seconds).
+          this.voice.setFeedBackpressured?.(true);
+          fOut.pause();
+        }
       });
       ff.on('error', (err) => console.warn(`[playback] resampler error: ${err.message}`));
       ff.on('exit', (code, signal) => {
@@ -2377,6 +2383,7 @@ export class PlaybackController {
       // Set up stream drain handler now that ff is available
       this.voice.setStreamDrain(() => {
         if (this.resampler === ff && ff.stdout && ff.stdout.isPaused()) {
+          this.voice.setFeedBackpressured?.(false);
           ff.stdout.resume();
         }
       });
@@ -2624,6 +2631,7 @@ export class PlaybackController {
     this.pcmAligner.reset();
     this.voice.setExpectingPcm(false);
     this.voice.setStreamDrain(null);
+    this.voice.setFeedBackpressured?.(false);
     if (this.resampler) {
       try {
         this.resampler.kill();
