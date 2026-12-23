@@ -266,6 +266,13 @@ export class PlaybackController {
   private resampler: ChildProcess | null = null;
   /** Resamplers whose stdio listeners are already attached (one write per chunk). */
   private pcmBound = new WeakSet<ChildProcess>();
+  /**
+   * Every resampler child that has not exited yet. `resampler` tracks only the
+   * current one, so a child abandoned by an error path used to keep its
+   * live-audio slot forever: the pool filled with idle ffmpeg processes and
+   * every new track died with "Process queue timeout".
+   */
+  private readonly pcmChildren = new Set<ChildProcess>();
   /** The PCM writer belonging to each bound resampler, so it can be re-installed. */
   private pcmWriters = new WeakMap<ChildProcess, (data: Buffer) => boolean>();
   /** Which resampler's writer is currently installed on librespot (see setPcmHandler). */
@@ -2354,11 +2361,23 @@ export class PlaybackController {
       fIn.on('error', (err) => {
         console.warn(`[playback] resampler stdin error: ${err instanceof Error ? err.message : err}`);
         if (this.resampler === ff) this.resampler = null;
+        // Kill it: nulling the reference alone left the child (and its limiter
+        // slot) alive forever, blocked on a pipe nobody writes to.
+        try {
+          ff.kill();
+        } catch {
+          /* already gone */
+        }
         this.librespot?.pauseSocket();
       });
       fOut.on('error', (err) => {
         console.warn(`[playback] resampler stdout error: ${err instanceof Error ? err.message : err}`);
         if (this.resampler === ff) this.resampler = null;
+        try {
+          ff.kill();
+        } catch {
+          /* already gone */
+        }
         this.librespot?.pauseSocket();
       });
       // ffmpeg's stderr was discarded, so a resampler that died on a bad pipe
@@ -2518,6 +2537,8 @@ export class PlaybackController {
       )
         .then((spawnedFf) => {
           this.resamplerStarting = false;
+          this.pcmChildren.add(spawnedFf);
+          spawnedFf.once('exit', () => this.pcmChildren.delete(spawnedFf));
           // A stop (or a newer start) happened while spawning: this child is
           // already obsolete, and installing it would hijack the PCM handler.
           if (gen !== this.resamplerGen || this.resampler) {
@@ -2673,6 +2694,15 @@ export class PlaybackController {
         /* ignore */
       }
       this.resampler = null;
+    }
+    // Anything else still alive from an earlier spawn (an error path that
+    // dropped the reference) would hold a live-audio slot forever.
+    for (const child of this.pcmChildren) {
+      try {
+        child.kill();
+      } catch {
+        /* already gone */
+      }
     }
   }
 

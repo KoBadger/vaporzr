@@ -445,6 +445,39 @@ describe('Spotify feed supervisor', () => {
     expect((ff as EventEmitter & { stdin: { write: unknown } }).stdin.write).toHaveBeenCalled();
   });
 
+  it('resampler pipe errors kill the child instead of leaking its slot', () => {
+    // Production: eight idle resamplers held every live-audio slot, so each
+    // new track waited 15 s and died with "Process queue timeout". The error
+    // handler used to null the reference without killing the process.
+    const { controller, ff } = build({});
+    const internal = controller as unknown as { attachSpotifyPcm(child: unknown): void; resampler: unknown };
+    internal.attachSpotifyPcm(ff);
+
+    (ff as EventEmitter & { stdout: EventEmitter }).stdout.emit('error', new Error('EPIPE'));
+
+    expect((ff as unknown as { kill: ReturnType<typeof vi.fn> }).kill).toHaveBeenCalled();
+    expect(internal.resampler).toBeNull();
+  });
+
+  it('stopping the feed kills every resampler it ever spawned', () => {
+    const { controller } = build({});
+    const a = fakeResampler().ff;
+    const b = fakeResampler().ff;
+    const internal = controller as unknown as {
+      pcmChildren: Set<unknown>;
+      stopSpotifyFeed(): void;
+      resampler: unknown;
+    };
+    internal.pcmChildren.add(a);
+    internal.pcmChildren.add(b);
+    internal.resampler = b;
+
+    internal.stopSpotifyFeed();
+
+    expect((a as unknown as { kill: ReturnType<typeof vi.fn> }).kill).toHaveBeenCalled();
+    expect((b as unknown as { kill: ReturnType<typeof vi.fn> }).kill).toHaveBeenCalled();
+  });
+
   it('crossfade bridge: keeps playing the incoming head until Spotify PCM arrives', () => {
     const { controller, queue, voice } = build({});
     const internal = controller as unknown as {
