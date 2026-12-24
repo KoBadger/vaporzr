@@ -156,5 +156,21 @@ describe('queueMix blending and cluster ordering', () => {
     expect(q.getState().activeMix?.value).toBe('c:0');
     expect(playback.refreshCrossfadePlan).toHaveBeenCalled();
     expect(msg).toContain('Peak');
+
+    // Idle / empty queue (currentIndex -1, not playing): no track may be inserted twice.
+    const q2 = new QueueManager();
+    q2.setState({
+      activeMix: {
+        sourceName: 'TestList',
+        label: '🌊 Flow',
+        value: 'm:vibe',
+        startedAt: 1,
+        options: [{ value: 'c:0', label: '🔥 Peak' }],
+      },
+    });
+    fn.call(bot, { guildId: 'jg', queue: q2, playback }, 'c:0');
+    const uris2 = q2.getSnapshot().tracks.map((t) => t.uri);
+    expect([...uris2].sort()).toEqual(['peak1', 'peak2']); // both present once, none duplicated
+    expect(q2.getSnapshot().currentIndex).toBe(0);
   });
 });

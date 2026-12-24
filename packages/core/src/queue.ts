@@ -403,6 +403,9 @@ export class QueueManager {
    */
   promoteUpcomingMatching(pred: (t: TrackInfo) => boolean): number {
     if (this.tracks.length === 0) return 0;
+    // Note: callers that just called insertAfterCurrent may have had currentIndex
+    // bumped from -1 to the inserted block's start; start is always after the
+    // live cursor so the currently-playing track is never moved.
     const start = this.currentIndex < 0 ? 0 : this.currentIndex + 1;
     const upcoming = this.tracks.slice(start);
     const hit: TrackInfo[] = [];
