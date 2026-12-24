@@ -118,6 +118,12 @@ describe('orderForFlow', () => {
     expect(new Set(out.map((t) => t.uri)).size).toBe(120);
   });
 
+  it('camelot rejects unknown/negative keys (-1) instead of treating them as B major', () => {
+    expect(camelot(-1, 1)).toBeNull();
+    expect(camelot(undefined, 1)).toBeNull();
+    expect(camelot(9, 0)).toBe('8A');
+  });
+
   it('vibe mode starts calm and never loses a track', () => {
     const tracks = [0.9, 0.3, 0.6, 0.15, 0.75].map((e, i) =>
       track(`t${i}`, { energy: e, tempo: 100 + i * 10, key: i % 12, mode: 1 }),

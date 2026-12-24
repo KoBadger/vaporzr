@@ -14,17 +14,19 @@ import { librespotDeviceId, type SpotifyBackend } from '@vaporzr/core/librespot'
 import { config } from '@vaporzr/core/config';
 import { analyzer } from './analyzer.js';
 import { LocalFeatureCollector, toAudioFeatures } from './audioFeatures.js';
-import { rememberMeasuredFeatures } from './featureStore.js';
+import { getMeasuredFeatures, rememberMeasuredFeatures } from './featureStore.js';
 import { writeJsonAtomicSync } from './jsonFile.js';
 import { buildAudioFxChain, isEqPreset } from './audiofx.js';
 import {
   beatPadMs,
+  camelotPairLabel,
   canCrossfade,
   equalPowerIn,
   equalPowerOut,
   fadeInPcm,
   handoffBufferMs,
   handoffOffsetMs,
+  keysClash,
   planCrossfade,
   tempoMatchRatio,
 } from './crossfade.js';
@@ -35,6 +37,8 @@ import { youtubeFallbackResumeMs } from './fallbackResume.js';
 import * as EW from '@vaporzr/core/endlesswave';
 import { fetchSkipSegments, type SkipSegment } from './sponsorblock.js';
 import {
+  extractSpotifyId,
+  getAudioFeatures,
   spotifyPause,
   spotifyPlay,
   spotifyResume,
@@ -69,6 +73,14 @@ async function spawnFfmpeg(
 }
 
 export type SendFn = (msg: CommandMessage) => void;
+
+/** Measured (local) and/or Spotify-catalog audio features for crossfading. */
+interface TrackAudioMeta {
+  tempo: number | null;
+  key: number | null;
+  mode: number | null;
+  energy: number | null;
+}
 
 /** How long before a track ends we re-resolve the next one. The early warm in
  *  schedulePreload normally has it done already; this is the backstop for a
@@ -151,6 +163,27 @@ export class PlaybackController {
   private crossfadeTimer: NodeJS.Timeout | null = null;
   /** Delayed start of a sequential fade (tracked so a skip/pause cancels it). */
   private sequentialFadeTimer: NodeJS.Timeout | null = null;
+  /** Per-track tempo/key/energy metadata cache (local measured + Spotify API). */
+  private readonly audioMetaCache = new Map<string, { meta: TrackAudioMeta; at: number }>();
+  /** Head of the next track pre-rendered minutes ahead of the crossfade window. */
+  private preRenderedHead: {
+    uri: string;
+    xfadeMs: number;
+    bridgeMs: number;
+    ratio: number;
+    outTempo: number | null;
+    pcm: Buffer;
+  } | null = null;
+  /** In-flight pre-render task; `decode` (once started) can be shared with startCrossfade. */
+  private preRenderTask: {
+    uri: string;
+    xfadeMs: number;
+    ratio: number;
+    outTempo: number | null;
+    decode?: Promise<Buffer | null>;
+    promise: Promise<void>;
+  } | null = null;
+  private preRenderGen = 0;
   /** Live crossfade/tail-fade length in ms (0 = off). Set per guild at runtime. */
   private xfadeMs = config.crossfadeOverlap ? config.crossfadeMs : 0;
   /** Seek offset for the track we crossfaded into; consumed by play(). */
@@ -683,6 +716,9 @@ export class PlaybackController {
       clearTimeout(this.sequentialFadeTimer);
       this.sequentialFadeTimer = null;
     }
+    this.preRenderGen++;
+    this.preRenderedHead = null;
+    this.preRenderTask = null;
   }
 
   /** Keep the panel progress in sync while a server-side stream is playing. */
@@ -836,6 +872,9 @@ export class PlaybackController {
       Math.min(plan.waitMs, 6 * 60 * 60 * 1000),
     );
     this.crossfadeTimer.unref?.();
+    // Render the blend head in the background NOW (minutes ahead of the window)
+    // so startCrossfade uses ready PCM instead of waiting on yt-dlp/ffmpeg.
+    this.kickPrerenderHead(outgoingUri, next, xfadeMs);
   }
 
   /**
@@ -868,56 +907,146 @@ export class PlaybackController {
     return url ?? null;
   }
 
-  private async startCrossfade(outgoingUri: string | null, next: TrackInfo, xfadeMs: number): Promise<void> {
-    // Spotify→Spotify has no second decodable stream (librespot plays one at a
-    // time). Decide that before waiting on the resolver, so the sequential fade
-    // starts on the scheduled beat instead of two seconds late.
-    const known = next.source === 'local' ? next.filePath : this.streamCache.get(next.uri)?.streamUrl;
-    if (!known && next.source === 'spotify') {
-      console.log(`[playback] crossfade: sequential fade for "${next.name}" (librespot has one stream)`);
-      this.sequentialFade(next, xfadeMs, outgoingUri);
-      return;
+  /** Start pre-rendering the planned blend head in the background (idempotent). */
+  private kickPrerenderHead(outgoingUri: string | null, next: TrackInfo, xfadeMs: number): void {
+    if (!outgoingUri || !canCrossfade(xfadeMs)) return;
+    if (this.preRenderTask && this.preRenderTask.uri === next.uri && this.preRenderTask.xfadeMs === xfadeMs) return;
+    const gen = this.preRenderGen;
+    const task: NonNullable<PlaybackController['preRenderTask']> = {
+      uri: next.uri,
+      xfadeMs,
+      ratio: 1,
+      outTempo: null,
+      promise: Promise.resolve(),
+    };
+    task.promise = this.prerenderHead(outgoingUri, next, xfadeMs, gen, task)
+      .catch(() => {
+        /* pre-render is an optimisation — live decode still runs as fallback */
+      })
+      .finally(() => {
+        if (this.preRenderTask?.promise === task.promise) this.preRenderTask = null;
+      });
+    this.preRenderTask = task;
+  }
+
+  /**
+   * Decode the next track's blend head + bridge ahead of time so the crossfade
+   * window itself never blocks on YouTube resolution or ffmpeg decoding.
+   * Aborts cleanly if the queue, crossfade setting or target track changed.
+   */
+  private async prerenderHead(
+    outgoingUri: string,
+    next: TrackInfo,
+    xfadeMs: number,
+    gen: number,
+    task?: NonNullable<PlaybackController['preRenderTask']>,
+  ): Promise<void> {
+    const fresh = (): boolean => gen === this.preRenderGen && this.nextIsStill(outgoingUri, next);
+    if (!fresh()) return;
+    const pickUrl = (): string | undefined =>
+      this.streamCache.get(next.uri)?.streamUrl ?? (next.source === 'local' ? next.filePath : undefined);
+    let url = pickUrl();
+    // streamCache may still be resolving from the prefetch kicked above — give
+    // it up to 45 s (well inside a track's remaining time; give up on skips).
+    for (let i = 0; !url && i < 45 && fresh(); i++) {
+      await new Promise<void>((r) => {
+        const t = setTimeout(r, 1000);
+        t.unref?.();
+      });
+      url = pickUrl();
     }
-    const url = await this.resolveBlendUrl(outgoingUri, next);
-    if (!url) {
-      // No decodable incoming stream (Spotify→Spotify via librespot plays one
-      // track at a time, so there's no second stream to blend in). Fall back to a
-      // sequential fade: ramp the outgoing volume to zero over xfadeMs so the
-      // handoff isn't a hard cut, and the next track fades in when play() starts.
-      console.log(`[playback] crossfade: sequential fade for "${next.name}" (no blend stream)`);
-      // `resolveBlendUrl` returns null both when the stream never appears AND when
-      // the outgoing track ended while we waited. Fading after a natural advance
-      // would grab the freshly started incoming resource and mute it — only fade
-      // while the outgoing track is still the current one.
-      if (this.queue.getCurrentTrack()?.uri === outgoingUri) {
-        this.sequentialFade(next, xfadeMs, outgoingUri);
-      }
-      return;
-    }
-    if (!outgoingUri) return;
-    // Tempo-match the incoming head to the outgoing track when we have Spotify
-    // features for both (best-effort with a short timeout — never blocks the blend).
-    const [outTempo, inTempo] = await Promise.all([
-      this.trackTempo(this.queue.getCurrentTrack()),
-      this.trackTempo(next),
-    ]);
-    const ratio = tempoMatchRatio(outTempo, inTempo);
-    // A Spotify handoff has no second stream: decode a little extra head so it
-    // can keep playing while librespot loads and starts the next track.
+    if (!url || !fresh()) return;
+
+    const current = this.queue.getCurrentTrack();
+    const [outMeta, inMeta] = await Promise.all([this.trackAudioMeta(current), this.trackAudioMeta(next)]);
+    if (!fresh()) return;
+    const ratio = tempoMatchRatio(outMeta.tempo, inMeta.tempo);
     const bridgeMs = next.source === 'spotify' && !this.spotifyFallback ? PlaybackController.BRIDGE_MAX_MS : 0;
-    const head = await this.voice.decodeHeadPcm(url, xfadeMs + bridgeMs, ratio);
+    const decode = this.voice.decodeHeadPcm(url, xfadeMs + bridgeMs, ratio);
+    if (task) {
+      task.ratio = ratio;
+      task.outTempo = outMeta.tempo;
+      task.decode = decode;
+    }
+    const pcm = await decode;
+    if (!pcm || !fresh()) return;
+    this.preRenderedHead = { uri: next.uri, xfadeMs, bridgeMs, ratio, outTempo: outMeta.tempo, pcm };
+    console.log(
+      `[playback] crossfade: pre-rendered "${next.name}" head (${Math.round(pcm.length / 192)}ms, ratio x${ratio.toFixed(3)})` +
+        `${camelotPairLabel(outMeta, inMeta) ? ` [${camelotPairLabel(outMeta, inMeta)}]` : ''}`,
+    );
+  }
+
+  private async startCrossfade(outgoingUri: string | null, next: TrackInfo, xfadeMs: number): Promise<void> {
+    const bridgeMs = next.source === 'spotify' && !this.spotifyFallback ? PlaybackController.BRIDGE_MAX_MS : 0;
+    if (!outgoingUri) return;
+
+    // Keys decide whether an overlap blend sounds harmonic or like a clash.
+    // Unknown keys never block a blend (keysClash returns false for null).
+    const currentTrack = this.queue.getCurrentTrack() ?? undefined;
+    const [outMeta, inMeta] = await Promise.all([this.trackAudioMeta(currentTrack), this.trackAudioMeta(next)]);
+    if (!this.nextIsStill(outgoingUri, next)) {
+      if (this.queue.getCurrentTrack()?.uri === outgoingUri) this.voice.fadeOutResource(xfadeMs);
+      return;
+    }
+    if (keysClash(outMeta, inMeta)) {
+      console.log(
+        `[playback] crossfade: keys clash (${camelotPairLabel(outMeta, inMeta)}) — quick cut into "${next.name}" instead of blending`,
+      );
+      this.pendingXfadeSeekMs = 0;
+      this.pendingBridge = null;
+      this.sequentialFade(next, Math.min(xfadeMs, 900), outgoingUri, xfadeMs);
+      return;
+    }
+
+    // Use the pre-rendered head if it is ready (or share its in-flight decode if
+    // it already started decoding): no second ffmpeg spawn at crossfade time.
+    // If pre-render is still polling for a URL we do NOT wait on it — decode live.
+    const task = this.preRenderTask;
+    let head: Buffer | null = null;
+    let ratio = tempoMatchRatio(outMeta.tempo, inMeta.tempo);
+    let outTempo: number | null = outMeta.tempo;
+    const pr = this.preRenderedHead;
+    if (pr && pr.uri === next.uri && pr.xfadeMs === xfadeMs && pr.bridgeMs === bridgeMs) {
+      head = pr.pcm;
+      ratio = pr.ratio;
+      outTempo = pr.outTempo;
+      this.preRenderedHead = null;
+      console.log(`[playback] crossfade: using pre-rendered head for "${next.name}"`);
+    } else if (task && task.uri === next.uri && task.xfadeMs === xfadeMs && task.decode) {
+      const timeout = new Promise<null>((r) => {
+        const t = setTimeout(() => r(null), 2500);
+        t.unref?.();
+      });
+      head = await Promise.race([task.decode, timeout]);
+      ratio = task.ratio;
+      outTempo = task.outTempo;
+    } else {
+      // Spotify→Spotify without a pre-rendered/blend stream has no second source.
+      const known = next.source === 'local' ? next.filePath : this.streamCache.get(next.uri)?.streamUrl;
+      if (!known && next.source === 'spotify') {
+        console.log(`[playback] crossfade: sequential fade for "${next.name}" (librespot has one stream)`);
+        this.sequentialFade(next, xfadeMs, outgoingUri);
+        return;
+      }
+      const url = await this.resolveBlendUrl(outgoingUri, next);
+      if (!url) {
+        console.log(`[playback] crossfade: sequential fade for "${next.name}" (no blend stream)`);
+        if (this.queue.getCurrentTrack()?.uri === outgoingUri) {
+          this.sequentialFade(next, xfadeMs, outgoingUri);
+        }
+        return;
+      }
+      outTempo = outMeta.tempo;
+      ratio = tempoMatchRatio(outMeta.tempo, inMeta.tempo);
+      head = await this.voice.decodeHeadPcm(url, xfadeMs + bridgeMs, ratio);
+    }
     if (!head) {
       console.log(`[playback] crossfade skipped — could not decode the head of "${next.name}"`);
       return;
     }
     // The queue may have changed while decoding — don't mix over the wrong song.
     if (!this.nextIsStill(outgoingUri, next)) {
-      // `nextIsStill` is false for two reasons: the upcoming track changed while
-      // the outgoing still plays (degrade to a sequential fade), OR the outgoing
-      // ended and the queue advanced (the handoff already happened). Fading in
-      // that second case would grab the freshly started incoming resource and
-      // mute it — the "song cuts out, pause, next song" bug. Only fade while the
-      // outgoing track is still the current one.
       if (this.queue.getCurrentTrack()?.uri === outgoingUri) {
         this.voice.fadeOutResource(xfadeMs);
       }
@@ -981,7 +1110,12 @@ export class PlaybackController {
    * near the end (remaining within a few fade windows); anything else
    * starts the fade now. Never fades a track that is no longer current.
    */
-  private sequentialFade(next: TrackInfo, xfadeMs: number, outgoingUri: string | null): void {
+  private sequentialFade(
+    next: TrackInfo,
+    xfadeMs: number,
+    outgoingUri: string | null,
+    planWindowMs: number = xfadeMs,
+  ): void {
     // Never leave two pending sequential fades armed (they would stack their
     // volume ramps and their handoffs).
     if (this.sequentialFadeTimer) {
@@ -995,13 +1129,13 @@ export class PlaybackController {
       if (outgoingUri && this.queue.getCurrentTrack()?.uri !== outgoingUri) return;
       this.voice.fadeOutResource(fadeMs, () => this.handoffAfterFade(next));
     };
-    if (next.source !== 'spotify' || fadeMs >= xfadeMs) {
+    if (fadeMs >= planWindowMs) {
       start();
       return;
     }
     const outgoing = this.queue.getCurrentTrack();
     const remaining = (outgoing?.durationMs ?? 0) - (this.queue.getState().positionMs ?? 0);
-    const delay = remaining > fadeMs && remaining < xfadeMs * 3 ? remaining - fadeMs : 0;
+    const delay = remaining > fadeMs && remaining < planWindowMs * 3 ? remaining - fadeMs : 0;
     if (delay > 0) {
       const t = setTimeout(start, delay);
       t.unref?.();
@@ -1316,26 +1450,75 @@ export class PlaybackController {
     if (this.onTrackEnd) this.onTrackEnd(cur);
   }
 
-  /** Spotify tempo (BPM) for a track, best-effort (cached; short timeout). */
-  private async trackTempo(track: TrackInfo | undefined): Promise<number | null> {
-    if (!track?.uri?.startsWith('spotify:track:')) return null;
-    let timer: NodeJS.Timeout | undefined;
-    try {
-      const feat = await Promise.race([
-        EW.fetchFeatures(track),
-        new Promise<null>((resolve) => {
-          timer = setTimeout(() => resolve(null), 1500);
-          timer.unref?.();
-        }),
-      ]);
-      return feat?.tempo ?? null;
-    } catch {
-      return null;
-    } finally {
-      // The timeout used to survive a fast answer, holding the closure for the
-      // rest of its 1.5s. Clear it whichever side of the race won.
-      if (timer) clearTimeout(timer);
+  /**
+   * Tempo / key / energy for crossfading, from ANY source.
+   *
+   * Local measured features (feature-store.json, measured from the actual audio
+   * we played) win for tempo and key: they cover YouTube/local/Apple tracks that
+   * have no Spotify ID and match the exact version being played. When local
+   * data is incomplete we fill gaps from Spotify / ReccoBeats via
+   * getAudioFeatures (cached, batched) with a short timeout. Never uses
+   * metadata-guessed `estimatedFeatures` for tempo/key.
+   */
+  private async trackAudioMeta(track: TrackInfo | undefined): Promise<TrackAudioMeta> {
+    if (!track?.uri) return { tempo: null, key: null, mode: null, energy: null };
+    const hit = this.audioMetaCache.get(track.uri);
+    if (hit && Date.now() - hit.at < 10 * 60_000) return hit.meta;
+
+    const local = getMeasuredFeatures(track.uri);
+    const spId = extractSpotifyId(track.uri);
+    const localComplete =
+      !!local &&
+      typeof local.tempo === 'number' &&
+      local.tempo > 0 &&
+      typeof local.key === 'number' &&
+      local.key >= 0 &&
+      local.key < 12;
+
+    let api: Partial<import('./spotify.js').AudioFeatures> | null = null;
+    if (spId && !localComplete) {
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        const map = await Promise.race([
+          getAudioFeatures([spId]).catch(() => new Map<string, import('./spotify.js').AudioFeatures>()),
+          new Promise<Map<string, import('./spotify.js').AudioFeatures>>((resolve) => {
+            timer = setTimeout(() => resolve(new Map()), 1200);
+            timer.unref?.();
+          }),
+        ]);
+        api = map.get(spId) ?? null;
+      } catch {
+        api = null;
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
     }
+
+    const num = (v: unknown, pred: (n: number) => boolean): number | null =>
+      typeof v === 'number' && Number.isFinite(v) && pred(v) ? v : null;
+    const localTempo = num(local?.tempo, (n) => n > 0);
+    const localKey = num(local?.key, (n) => n >= 0 && n < 12);
+    const meta: TrackAudioMeta = {
+      tempo: localTempo ?? num(api?.tempo, (n) => n > 0),
+      key: localKey ?? num(api?.key, (n) => n >= 0 && n < 12),
+      mode:
+        localKey !== null
+          ? (num(local?.mode, (n) => n === 0 || n === 1) ?? 1)
+          : (num(api?.mode, (n) => n === 0 || n === 1) ?? 1),
+      energy: num(local?.energy, (n) => n >= 0) ?? num(api?.energy, (n) => n >= 0),
+    };
+    this.audioMetaCache.set(track.uri, { meta, at: Date.now() });
+    while (this.audioMetaCache.size > 400) {
+      const oldest = this.audioMetaCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.audioMetaCache.delete(oldest);
+    }
+    return meta;
+  }
+
+  /** Tempo (BPM) for any track with local measured or Spotify features. */
+  private async trackTempo(track: TrackInfo | undefined): Promise<number | null> {
+    return (await this.trackAudioMeta(track)).tempo;
   }
 
   /** Pre-resolve the next track's stream URL so it can start with no yt-dlp delay. */

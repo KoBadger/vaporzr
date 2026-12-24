@@ -63,7 +63,9 @@ function avg(values: (number | null)[]): number | null {
  * mod 12). Only ADJACENCY matters below.
  */
 export function camelot(key: number | undefined, mode: number | undefined): string | null {
-  if (key === undefined || !Number.isFinite(key)) return null;
+  // -1 (and non-integers outside 0..11) mean "unknown" in Spotify/audioFeatures;
+  // treating -1 as key 11 would invent a key and cause false harmonic matches.
+  if (key === undefined || !Number.isFinite(key) || key < 0 || key >= 12) return null;
   const k = ((Math.round(key) % 12) + 12) % 12;
   const major = mode === undefined ? true : mode !== 0;
   // Circle-of-fifths position of the (relative-major) key: C = 8B, A minor = 8A.
