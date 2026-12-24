@@ -60,7 +60,10 @@ API=https://api.github.com/repos/$GH_BACKUP_REPO
 # api.github.com/releases/{id}/assets returns 404 and looks like a bad id.
 UPLOAD=https://uploads.github.com/repos/$GH_BACKUP_REPO
 NAME="$(basename "$SOURCE").enc"
-TMP=$(mktemp -d)
+# Write encrypted blob on DISK ($OUT), not /tmp — /tmp is tmpfs RAM on the VPS
+# and a 1.3 GB encrypted copy there consumes a third of the host's RAM.
+mkdir -p "$OUT"
+TMP=$(mktemp -d "$OUT/.gh-enc.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT
 
 api() {

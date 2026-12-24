@@ -9,7 +9,7 @@ Two copies exist, and they must not be on the same disk:
 
 | Copy | Where | Kept by | Retention |
 | --- | --- | --- | --- |
-| Local archive | `/opt/backups/vaporzr-data-*.tgz` on the VPS | `deploy/backup.sh` (cron) | 4 newest |
+| Local archive | `/opt/backups/vaporzr-data-*.tgz` on the VPS | `deploy/backup.sh` (cron) | 3 newest, capped by a free-space floor (default 6 GB; `BACKUP_MIN_FREE_MB` / `BACKUP_LOCAL_KEEP` env overrides) |
 | Off-site, option A | S3-compatible bucket (R2, B2, …) | `deploy/backup-offsite.sh` | 7 daily / 5 weekly / 6 monthly |
 | Off-site, option B | GitHub Release asset, encrypted | `deploy/backup-github.sh` | newest 6 |
 
