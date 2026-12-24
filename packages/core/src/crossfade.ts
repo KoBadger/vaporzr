@@ -81,9 +81,45 @@ export function handoffBufferMs(xfadeMs: number): number {
   return xfadeMs > 0 ? 400 : 6000;
 }
 
+import { camelot, harmonicDistance } from './mix.js';
+
 /** Linear ramp in [0,1]. */
 export function linearIn(t: number): number {
   return Math.max(0, Math.min(1, t));
+}
+
+/**
+ * Harmonic distance on the Camelot wheel above which overlapping two melodic
+ * tracks sounds like a key clash rather than a blend. Allows same key (0),
+ * relative major/minor and ±1 wheel neighbours (1–1.5) and ±2 within the same
+ * A/B family (2.0); blocks 2 steps across families (2.5) and wider (≥3).
+ */
+export const KEY_CLASH_DISTANCE = 2.5;
+
+/**
+ * True when both tracks' musical keys are known AND they clash musically.
+ * Unknown keys (null or -1) never count as clashing — a track without key data
+ * still gets a normal crossfade.
+ */
+export function keysClash(
+  a: { key?: number | null; mode?: number | null } | null | undefined,
+  b: { key?: number | null; mode?: number | null } | null | undefined,
+): boolean {
+  if (!a || !b) return false;
+  const ka = camelot(a.key ?? undefined, a.mode ?? undefined);
+  const kb = camelot(b.key ?? undefined, b.mode ?? undefined);
+  if (!ka || !kb) return false;
+  return harmonicDistance(ka, kb) >= KEY_CLASH_DISTANCE;
+}
+
+/** Camelot pair label ("8A → 4B") for transition logs, or null if unknown. */
+export function camelotPairLabel(
+  a: { key?: number | null; mode?: number | null } | null | undefined,
+  b: { key?: number | null; mode?: number | null } | null | undefined,
+): string | null {
+  const ka = camelot(a?.key ?? undefined, a?.mode ?? undefined);
+  const kb = camelot(b?.key ?? undefined, b?.mode ?? undefined);
+  return ka && kb ? `${ka} → ${kb}` : null;
 }
 
 /**

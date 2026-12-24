@@ -1,6 +1,15 @@
 import crypto from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-import { beatPadMs, crossfadePcm, equalPowerIn, equalPowerOut, fadeInPcm, handoffOffsetMs } from '../crossfade.js';
+import {
+  beatPadMs,
+  camelotPairLabel,
+  crossfadePcm,
+  equalPowerIn,
+  equalPowerOut,
+  fadeInPcm,
+  handoffOffsetMs,
+  keysClash,
+} from '../crossfade.js';
 
 /**
  * Audio-level checks for the blend, as opposed to the scheduling checks in
@@ -155,5 +164,25 @@ describe('handoffOffsetMs', () => {
   it('accounts for the tempo stretch ratio in native track time', () => {
     expect(handoffOffsetMs(3000, -150, 0.9)).toBe(2700);
     expect(handoffOffsetMs(3000, 150, 1.1)).toBe(3135); // (3000 - 150) * 1.1
+  });
+});
+
+describe('keysClash', () => {
+  it('allows adjacent keys and relative major/minor, blocks distant keys', () => {
+    const aMinor = { key: 9, mode: 0 }; // 8A
+    expect(keysClash(aMinor, { key: 0, mode: 1 })).toBe(false); // 8B relative major (dist 1)
+    expect(keysClash(aMinor, { key: 2, mode: 0 })).toBe(false); // 9A (dist 1)
+    expect(keysClash(aMinor, { key: 6, mode: 0 })).toBe(true); // 11A (dist 3)
+  });
+
+  it('never treats unknown keys (null, -1) as clashing', () => {
+    expect(keysClash({ key: -1, mode: 1 }, { key: 6, mode: 0 })).toBe(false);
+    expect(keysClash({ key: null, mode: null }, { key: 6, mode: 0 })).toBe(false);
+    expect(keysClash(null, { key: 6, mode: 0 })).toBe(false);
+  });
+
+  it('formats a camelot pair label for logs', () => {
+    expect(camelotPairLabel({ key: 9, mode: 0 }, { key: 0, mode: 1 })).toBe('8A → 8B');
+    expect(camelotPairLabel({ key: -1, mode: 1 }, { key: 0, mode: 1 })).toBeNull();
   });
 });
