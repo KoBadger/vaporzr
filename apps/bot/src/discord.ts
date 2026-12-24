@@ -1100,6 +1100,8 @@ export class DiscordBot {
       createdAt: number;
     }
   >();
+  /** guildId -> last queued mix's source tracks/clusters, for Now Playing jump chips. */
+  private activeMixSources = new Map<string, { tracks: MixTrack[]; clusters: MixCluster[]; at: number }>();
   /** token -> pending /skipto picker. */
   private pendingSkipTo = new Map<string, { guildId: string; createdAt: number }>();
   /**
@@ -1399,6 +1401,13 @@ export class DiscordBot {
     // interaction to read a member from), so the bridge asks the bot to join
     // wherever the listeners are.
     bridge.onEnsureJoined = (guildId) => this.joinWhereListenersAre(guildId);
+    bridge.onMixJump = async (guildId, value) => {
+      const s = this.sessionFor(guildId);
+      if (!s.voice.isJoined()) await this.joinWhereListenersAre(guildId).catch(() => false);
+      const msg = this.jumpMixSession(s, value);
+      if (!s.queue.getState().playing) await s.playback.play().catch(() => {});
+      return msg;
+    };
     // Live decks: the bridge carries the sockets, the bot owns the mixers.
     bridge.onDeckAction = (guildId, msg) => {
       void this.handleDeckMessage(guildId, msg).catch((err) => {
@@ -4531,7 +4540,12 @@ export class DiscordBot {
             await interaction.editReply(
               await this.queueMix(
                 s,
-                { guildId: interaction.guildId, tracks: loaded.tracks, clusters: clusterTracks(loaded.tracks) },
+                {
+                  guildId: interaction.guildId,
+                  tracks: loaded.tracks,
+                  clusters: clusterTracks(loaded.tracks),
+                  sourceName: loaded.name,
+                },
                 value,
                 interaction.user.username,
                 () => this.ensureJoinedForPlayback(interaction, s),
@@ -6298,7 +6312,7 @@ export class DiscordBot {
             if (typeof loaded === 'string') return void (await message.reply(loaded));
             const reply = await this.queueMix(
               s,
-              { guildId, tracks: loaded.tracks, clusters: clusterTracks(loaded.tracks) },
+              { guildId, tracks: loaded.tracks, clusters: clusterTracks(loaded.tracks), sourceName: loaded.name },
               parsed.mode,
               message.author.username,
               () => this.ensureJoinedForMessage(message, s),
@@ -12655,7 +12669,13 @@ export class DiscordBot {
   /** Queue a mix pick and describe what was queued. */
   private async queueMix(
     s: Session,
-    pending: { guildId: string; tracks: MixTrack[]; clusters: MixCluster[] },
+    pending: {
+      guildId: string;
+      tracks: MixTrack[];
+      clusters: MixCluster[];
+      playlistName?: string;
+      sourceName?: string;
+    },
     value: string,
     addedBy: string,
     join: () => Promise<boolean>,
@@ -12666,6 +12686,23 @@ export class DiscordBot {
     // Play next, not at the tail: a mix picked while a 200-track playlist is
     // queued used to land after it and never be heard ("V@mix did nothing").
     const failed = await this.playTracks(s, queued, addedBy, join, 'stack');
+    // Remember the mix session so Now Playing can show "Mix · <label>" and offer
+    // one-click vibe jumps. Persisted state (activeMix) survives restarts; the
+    // source tracks/clusters live in memory for re-ordering jumps.
+    this.activeMixSources.set(s.guildId, { tracks: pending.tracks, clusters: pending.clusters, at: Date.now() });
+    const options = [
+      ...pending.clusters.map((c) => ({ value: `c:${c.index}`, label: `${c.emoji} ${c.label}` })),
+      ...MIX_MODE_INFO.map((m) => ({ value: `m:${m.id}`, label: `${m.emoji} ${m.label}` })),
+    ].slice(0, 12);
+    s.queue.setState({
+      activeMix: {
+        sourceName: (pending.sourceName ?? pending.playlistName ?? 'Mix').slice(0, 80),
+        label,
+        value,
+        startedAt: Date.now(),
+        options,
+      },
+    });
     // A mix promises blended transitions: if crossfade is off in this server,
     // turn it on (don't override a crossfade length the user already chose).
     // Without this "Full mix" only blended when someone also ran V@crossfade.
@@ -12692,6 +12729,45 @@ export class DiscordBot {
       `${failed ? `\n⚠️ ${failed}` : ''}\n🎚️ ${xfadeSec.toFixed(1)}s blends on${crossfadeChanged ? ' (enabled for the mix)' : ''} — ` +
       '`V@crossfade <2–15>` to change length.'
     );
+  }
+
+  /**
+   * Now Playing "jump" chips: bring another vibe group / mix mode up next from
+   * the active mix without duplicating tracks that are already queued.
+   */
+  private jumpMixSession(s: Session, value: string): string {
+    const am = s.queue.getState().activeMix;
+    if (!am) return 'No mix session is active — start one with `V@mix <playlist>`.';
+    const src = this.activeMixSources.get(s.guildId);
+    if (!src || Date.now() - src.at > 6 * 60 * 60_000) {
+      return 'That mix’s track list isn’t cached anymore — run `V@mix` again to reload its vibe groups.';
+    }
+    const { tracks: pickTracks, label } = this.mixPick({ tracks: src.tracks, clusters: src.clusters }, value);
+    if (pickTracks.length === 0 || !label) return 'Nothing to jump to for that pick.';
+
+    const snap = s.queue.getSnapshot();
+    const playingUri = snap.currentIndex >= 0 ? snap.tracks[snap.currentIndex]?.uri : undefined;
+    const upcoming = snap.tracks.slice(Math.max(0, snap.currentIndex + 1));
+    const existingUris = new Set(upcoming.map((t) => t.uri));
+
+    // Clusters promote every already-queued track of that vibe; mode picks
+    // promote the top slice of the mode's ordered list so upcoming follows it.
+    const scopeTracks = value.startsWith('c:') ? pickTracks : pickTracks.slice(0, 40);
+    const targetUris = new Set(scopeTracks.map((t) => t.uri));
+    const missing = scopeTracks.filter((t) => !existingUris.has(t.uri) && t.uri !== playingUri).slice(0, 30);
+
+    if (missing.length > 0) {
+      const addable = missing.map((t) => ({ ...t, source: t.source as ResolvedTrack['source'] }));
+      s.queue.insertAfterCurrent(addable, 'mix', { stackRequesterBatch: true });
+    }
+    const promoted = s.queue.promoteUpcomingMatching((t) => targetUris.has(t.uri));
+    s.queue.setState({ activeMix: { ...am, label, value } });
+    s.playback.refreshCrossfadePlan();
+
+    const parts: string[] = [];
+    if (promoted > 0) parts.push(`${promoted} queued track${promoted === 1 ? '' : 's'} moved next`);
+    if (missing.length > 0) parts.push(`${missing.length} more added`);
+    return `${label} — ${parts.length > 0 ? parts.join(', ') : 'already lined up next'} (mix: ${am.sourceName}).`;
   }
 
   /** Select-menu handler for the V@mix menu. */

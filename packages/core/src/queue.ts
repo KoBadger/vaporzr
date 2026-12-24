@@ -395,6 +395,27 @@ export class QueueManager {
   }
 
   /**
+   * Move already-upcoming tracks matching `pred` to the front of the upcoming
+   * list, keeping their relative order and the relative order of everything
+   * else. Used by panel mix-jump chips ("Jump to 🔥 Peak") to bring a vibe
+   * group's already-queued songs up next without duplicating them. Returns the
+   * number of upcoming tracks that matched.
+   */
+  promoteUpcomingMatching(pred: (t: TrackInfo) => boolean): number {
+    if (this.tracks.length === 0) return 0;
+    const start = this.currentIndex < 0 ? 0 : this.currentIndex + 1;
+    const upcoming = this.tracks.slice(start);
+    const hit: TrackInfo[] = [];
+    const rest: TrackInfo[] = [];
+    for (const t of upcoming) (pred(t) ? hit : rest).push(t);
+    if (hit.length > 0) {
+      this.tracks.splice(start, upcoming.length, ...hit, ...rest);
+      this.emitQueue();
+    }
+    return hit.length;
+  }
+
+  /**
    * Shuffle the upcoming tracks (everything after the current one).
    *
    * Endless Wave filler is deliberately NOT shuffled: it stays behind the user's
@@ -569,7 +590,9 @@ export class QueueManager {
     this.tracks = [keep];
     this.currentIndex = 0;
     this.clearPlayedThrough();
+    this.state = { ...this.state, activeMix: null };
     this.emitQueue();
+    this.emitState();
     return upcoming;
   }
 
@@ -579,6 +602,7 @@ export class QueueManager {
     this.clearPlayedThrough();
     this.state = {
       ...this.state,
+      activeMix: null,
       track: undefined,
       playing: false,
       positionMs: 0,
@@ -594,6 +618,9 @@ export class QueueManager {
     if (this.currentIndex < this.tracks.length - 1) {
       this.currentIndex += 1;
       this.emitQueue();
+      if (this.state.activeMix && !this.tracks.slice(this.currentIndex).some((t) => t.mixPick)) {
+        this.setState({ activeMix: null });
+      }
       return true;
     }
     return false;

@@ -43,10 +43,12 @@ describe('queueMix blending and cluster ordering', () => {
       refreshCrossfadePlan: vi.fn(),
     };
     const voice = { setFadeOut: vi.fn() };
-    const s = { guildId, playback, voice };
+    const queue = { setState: vi.fn() };
+    const s = { guildId, playback, voice, queue };
     const self = {
       mixPick: (DiscordBot.prototype as unknown as Record<string, unknown>).mixPick,
       playTracks: vi.fn(async () => null),
+      activeMixSources: new Map(),
     };
     const pending = { guildId, tracks: [mixTrack('a', 0.3)], clusters: [] };
     const fn = (DiscordBot.prototype as unknown as Record<string, unknown>).queueMix as (
@@ -95,5 +97,64 @@ describe('queueMix blending and cluster ordering', () => {
     const out = mixPick({ tracks: cluster.tracks, clusters: [cluster] }, 'c:0');
     expect(out.tracks[0].uri).toBe('low'); // calm start inside the group
     expect(out.tracks.map((t) => t.uri).sort()).toEqual(['hot', 'low', 'mid'].sort());
+  });
+
+  it('jumpMixSession brings target vibe tracks next without duplicating them and updates badge', async () => {
+    const { QueueManager } = await import('@vaporzr/core/queue');
+    const bot = Object.create(DiscordBot.prototype) as DiscordBot;
+    const r = bot as unknown as Record<string, unknown>;
+    const p1 = mixTrack('peak1', 0.95);
+    const p2 = mixTrack('peak2', 0.9);
+    const w1 = mixTrack('warm1', 0.2);
+    const cluster: MixCluster = {
+      index: 0,
+      label: 'Peak',
+      emoji: '🔥',
+      tracks: [p1, p2],
+      avgEnergy: 0.92,
+      avgTempo: 120,
+      artists: ['A'],
+    };
+    r.activeMixSources = new Map([['jg', { tracks: [p1, p2, w1], clusters: [cluster], at: Date.now() }]]);
+    r.mixPick = (DiscordBot.prototype as unknown as Record<string, unknown>).mixPick;
+
+    const item = (id: string) => ({
+      uri: id,
+      name: id,
+      artists: ['A'],
+      album: '',
+      durationMs: 120_000,
+      source: 'spotify' as const,
+    });
+    const q = new QueueManager();
+    q.enqueueMany([item('cur'), item('peak1')], 'tester'); // 'peak1' already queued after current
+    q.setState({ playing: true, track: q.getCurrentTrack()! });
+    q.setState({
+      activeMix: {
+        sourceName: 'TestList',
+        label: '🌊 Flow',
+        value: 'm:vibe',
+        startedAt: 1,
+        options: [{ value: 'c:0', label: '🔥 Peak' }],
+      },
+    });
+    const playback = { refreshCrossfadePlan: vi.fn() };
+    const s = { guildId: 'jg', queue: q, playback };
+
+    const fn = (DiscordBot.prototype as unknown as Record<string, unknown>).jumpMixSession as (
+      this: unknown,
+      s: unknown,
+      v: string,
+    ) => string;
+    const msg = fn.call(bot, s, 'c:0');
+
+    const snap = q.getSnapshot();
+    expect(snap.tracks[snap.currentIndex]?.uri).toBe('cur'); // current song untouched
+    const upcomingUris = snap.tracks.slice(snap.currentIndex + 1).map((t) => t.uri);
+    expect(upcomingUris.slice(0, 2).sort()).toEqual(['peak1', 'peak2']);
+    expect(upcomingUris.filter((u) => u === 'peak1')).toHaveLength(1);
+    expect(q.getState().activeMix?.value).toBe('c:0');
+    expect(playback.refreshCrossfadePlan).toHaveBeenCalled();
+    expect(msg).toContain('Peak');
   });
 });
