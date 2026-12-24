@@ -18,6 +18,7 @@ import { getMeasuredFeatures, rememberMeasuredFeatures } from './featureStore.js
 import { writeJsonAtomicSync } from './jsonFile.js';
 import { buildAudioFxChain, isEqPreset } from './audiofx.js';
 import {
+  adaptiveCrossfadeMs,
   beatPadMs,
   camelotPairLabel,
   canCrossfade,
@@ -1052,8 +1053,12 @@ export class PlaybackController {
       }
       return;
     }
+    // Adaptive length within the user's cap: compatible keys & energy get the
+    // full cap; a key step or energy jump shortens the overlap.
+    const adapt = adaptiveCrossfadeMs(xfadeMs, outMeta, inMeta);
+    const blendMs = adapt.ms;
     // 48 kHz stereo s16 = 192 bytes per millisecond.
-    const blendBytes = Math.min(head.length, Math.round(xfadeMs * 192));
+    const blendBytes = Math.min(head.length, Math.round(blendMs * 192));
     const blend = head.subarray(0, blendBytes);
     // Beat-align the incoming head to the outgoing track's grid. Tempo
     // matching alone leaves two tracks at the same BPM half a beat apart,
@@ -1065,7 +1070,7 @@ export class PlaybackController {
       const pos = (st.positionMs ?? 0) + Math.max(0, Date.now() - (st.updatedAt || Date.now()));
       padMs = beatPadMs({ outgoingPositionMs: pos, bpm: outTempo, incomingFirstBeatMs: firstBeat });
     }
-    const faded = fadeInPcm(blend, xfadeMs);
+    const faded = fadeInPcm(blend, blendMs);
     const padBytes = Math.round(padMs * 192);
     this.voice.queueSfxPcm(
       padBytes >= 0
@@ -1074,26 +1079,23 @@ export class PlaybackController {
     );
     // Keep the rest of the head: it covers librespot's start latency once the
     // outgoing tail is gone (see startBridgeFor). `bridgeOffsetBytes` is the
-    // stretched-PCM position where the blend left off: for a positive beat pad
-    // the first `padMs` was silence, and for a negative one `|padMs|` of head
-    // was trimmed from the start. Computing the next track's start offset from
-    // that exact byte count keeps `pendingXfadeSeekMs` and `bridge.startMs`
-    // identical for every sign of padMs (the old `xfadeMs - |padMs|` formula
-    // rewound by |padMs| whenever beat alignment trimmed the head).
+    // stretched-PCM position where the blend left off (relative to blendMs, so
+    // shortened adaptive blends still hand over at the exact content point).
     const bridgeOffsetBytes = padMs > 0 ? Math.max(0, blendBytes - Math.round(padMs * 192)) : blendBytes;
-    const consumedNativeMs = handoffOffsetMs(xfadeMs, padMs, ratio);
+    const consumedNativeMs = handoffOffsetMs(blendMs, padMs, ratio);
     this.pendingXfadeSeekMs = consumedNativeMs;
     this.pendingBridge =
       bridgeMs > 0 && head.length > bridgeOffsetBytes
         ? {
             uri: next.uri,
-            pcm: head.subarray(bridgeOffsetBytes),
+            pcm: head.subarray(bridgeOffsetBytes, bridgeOffsetBytes + Math.round(bridgeMs * 192)),
             startMs: consumedNativeMs,
             ratio,
           }
         : null;
     console.log(
-      `[playback] crossfade: blending "${next.name}" over the last ${(xfadeMs / 1000).toFixed(1)}s` +
+      `[playback] crossfade: blending "${next.name}" over the last ${(blendMs / 1000).toFixed(1)}s` +
+        `${adapt.reason ? ` (adaptive from ${(xfadeMs / 1000).toFixed(1)}s: ${adapt.reason})` : ''}` +
         `${ratio !== 1 ? ` (tempo x${ratio.toFixed(3)})` : ''}` +
         `${padMs !== 0 ? ` (beat-aligned ${padMs > 0 ? '+' : ''}${padMs}ms)` : ''} — next starts ${(this.pendingXfadeSeekMs / 1000).toFixed(1)}s in` +
         `${this.pendingBridge ? ` + ${Math.round(this.pendingBridge.pcm.length / 192)}ms bridge` : ''}`,

@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import {
+  adaptiveCrossfadeMs,
   beatPadMs,
   camelotPairLabel,
   crossfadePcm,
@@ -184,5 +185,34 @@ describe('keysClash', () => {
   it('formats a camelot pair label for logs', () => {
     expect(camelotPairLabel({ key: 9, mode: 0 }, { key: 0, mode: 1 })).toBe('8A → 8B');
     expect(camelotPairLabel({ key: -1, mode: 1 }, { key: 0, mode: 1 })).toBeNull();
+  });
+});
+
+describe('adaptiveCrossfadeMs', () => {
+  it('keeps the full cap for harmonic, similar-energy neighbours and never exceeds cap', () => {
+    const out = { key: 9, mode: 0, energy: 0.6 }; // 8A
+    const inp = { key: 2, mode: 0, energy: 0.65 }; // 7A (1 step away)
+    const r = adaptiveCrossfadeMs(8000, out, inp);
+    expect(r.ms).toBe(8000);
+    expect(r.reason).toBeNull();
+  });
+
+  it('shortens on a key step or an energy jump, within the cap and above the floor', () => {
+    const out = { key: 9, mode: 0, energy: 0.3 }; // 8A
+    const inp = { key: 11, mode: 0, energy: 0.9 }; // check non-clash? key step/energy jump
+    const energyOnly = adaptiveCrossfadeMs(8000, { key: 9, mode: 0, energy: 0.3 }, { key: 9, mode: 0, energy: 0.9 });
+    expect(energyOnly.ms).toBeLessThan(8000);
+    expect(energyOnly.ms).toBeGreaterThanOrEqual(1500);
+    expect(energyOnly.reason).toContain('energy');
+
+    // Small cap (2 s): floor never below 1500 ms and never above cap.
+    const small = adaptiveCrossfadeMs(2000, { energy: 0.1, key: 9, mode: 0 }, { energy: 0.9, key: 11, mode: 0 });
+    expect(small.ms).toBeLessThanOrEqual(2000);
+    expect(small.ms).toBeGreaterThanOrEqual(1500);
+    void inp;
+  });
+
+  it('returns 0 when crossfade is off', () => {
+    expect(adaptiveCrossfadeMs(0, null, null).ms).toBe(0);
   });
 });

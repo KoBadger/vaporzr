@@ -137,6 +137,7 @@ const DJ_COMMANDS = new Set([
   'dedupe',
   'skipto',
   'crossfade',
+  'mixJump',
   'bass',
   'speed',
   'sfx',
@@ -1112,9 +1113,24 @@ export class Bridge {
         // shortcut. 0 = off, otherwise overlap + tail fade in ms.
         if (msg.ms != null && s.guildId) {
           const ms = setCrossfadeMs(s.guildId, Number(msg.ms));
+          // Must apply to the LIVE controller/transport too — previously the
+          // panel buttons only wrote crossfade.json and kept playing with the
+          // old crossfade until a restart.
+          s.playback.setCrossfade(ms);
+          s.voice.setFadeOut(ms / 1000);
           this.notice('success', ms > 0 ? `Crossfade ${ms / 1000}s` : 'Crossfade off');
           for (const panel of this.panels)
             if (this.clientOf(panel.socket)?.guildId === s.guildId) this.sendSnapshot(panel.socket);
+        }
+        break;
+      }
+      case 'mixJump': {
+        if (msg.mixValue && this.onMixJump) {
+          void this.onMixJump(s.guildId, msg.mixValue)
+            .then((text) => {
+              if (text) this.notice('info', text);
+            })
+            .catch((err: unknown) => this.notice('error', err instanceof Error ? err.message : String(err)));
         }
         break;
       }
@@ -1714,6 +1730,10 @@ export class Bridge {
    *  command that needs one. The panel has no channel of its own, so the bot
    *  joins wherever the listeners are. */
   onEnsureJoined: ((guildId?: string) => Promise<boolean>) | null = null;
+
+  /** Wired by the bot at startup: jump an active V@mix session to another vibe
+   *  group / mode from the Now Playing chips. Returns a user-facing summary. */
+  onMixJump: ((guildId: string, value: string) => Promise<string>) | null = null;
 
   /** Wired by the bot at startup: post the jam invite card (link + QR) into the
    *  panel's text channel. A hook rather than an import for the same reason as

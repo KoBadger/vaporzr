@@ -39,7 +39,21 @@ export interface TrackInfo {
   mixPick?: boolean;
 }
 
+export interface ActiveMixState {
+  /** Playlist or link label the mix came from. */
+  sourceName: string;
+  /** Currently queued mix option label, e.g. '🔥 Peak'. */
+  label: string;
+  /** Currently queued mix option value ('c:0' or 'm:full'). */
+  value: string;
+  startedAt: number;
+  /** Quick-jump chips shown on Now Playing (label includes emoji). */
+  options: Array<{ value: string; label: string }>;
+}
+
 export interface PlaybackState {
+  /** Present while a V@mix session's tracks are current or upcoming. */
+  activeMix?: ActiveMixState | null;
   deviceId?: string;
   deviceName?: string;
   playing: boolean;
@@ -385,6 +399,7 @@ export type CommandName =
   | 'dedupe'
   | 'skipto'
   | 'crossfade'
+  | 'mixJump'
   | 'shoutout'
   | 'share-jam';
 
@@ -420,6 +435,8 @@ export interface CommandMessage {
   factor?: number;
   /** Crossfade length in ms for command: 'crossfade' (0 = off). */
   ms?: number;
+  /** Mix option value ('c:0' or 'm:full') for command: 'mixJump'. */
+  mixValue?: string;
   /** Ambient intermission on/off for command: 'ambient'. */
   ambient?: boolean;
   /** Vote-to-skip on/off for command: 'voteskip'. */

@@ -83,6 +83,51 @@ export function handoffBufferMs(xfadeMs: number): number {
 
 import { camelot, harmonicDistance } from './mix.js';
 
+/**
+ * Adaptive blend length within a user's `V@crossfade` cap: harmonic, similar-
+ * energy neighbours get the full blend; a key step of 2 (or an energy jump)
+ * shortens the overlap so two mismatched tracks don't fight over 8-10 seconds.
+ * The cap is never exceeded and a blend never shrinks below 1.5 s (or capMs
+ * when capMs itself is smaller). Key clashes (>= 2.5) are handled separately
+ * by `keysClash` (quick cut, no overlap).
+ */
+export function adaptiveCrossfadeMs(
+  capMs: number,
+  out?: { key?: number | null; mode?: number | null; energy?: number | null } | null,
+  inT?: { key?: number | null; mode?: number | null; energy?: number | null } | null,
+): { ms: number; factor: number; reason: string | null } {
+  if (capMs <= 0) return { ms: 0, factor: 1, reason: null };
+  let factor = 1;
+  const why: string[] = [];
+
+  const ka = camelot(out?.key ?? undefined, out?.mode ?? undefined);
+  const kb = camelot(inT?.key ?? undefined, inT?.mode ?? undefined);
+  if (ka && kb) {
+    const d = harmonicDistance(ka, kb);
+    if (d >= 2) {
+      factor *= 0.7;
+      why.push(`keys ${ka}→${kb}`);
+    }
+  }
+
+  const eo = out?.energy;
+  const ei = inT?.energy;
+  if (typeof eo === 'number' && Number.isFinite(eo) && typeof ei === 'number' && Number.isFinite(ei)) {
+    const de = Math.abs(eo - ei);
+    if (de > 0.35) {
+      factor *= 0.6;
+      why.push(`energy Δ${de.toFixed(2)}`);
+    } else if (de > 0.2) {
+      factor *= 0.85;
+      why.push(`energy Δ${de.toFixed(2)}`);
+    }
+  }
+
+  const floorMs = Math.min(capMs, 1500);
+  const ms = factor >= 1 ? capMs : Math.max(floorMs, Math.round(capMs * factor));
+  return { ms, factor: ms / capMs, reason: ms < capMs ? why.join(', ') : null };
+}
+
 /** Linear ramp in [0,1]. */
 export function linearIn(t: number): number {
   return Math.max(0, Math.min(1, t));

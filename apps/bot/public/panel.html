@@ -2189,6 +2189,10 @@
         </div>
         <input id="progress" type="range" min="0" max="1000" value="0" step="1" />
         <div id="time"><span id="t-now">0:00</span><span id="t-dur">0:00</span></div>
+        <div id="mix-bar" class="row" style="display: none; margin-top: 8px; flex-wrap: wrap; gap: 6px">
+          <span id="mix-badge" style="font-size: 12px; color: var(--accent); font-weight: 600"></span>
+          <div id="mix-chips" class="row" style="flex-wrap: wrap; gap: 4px"></div>
+        </div>
         <canvas id="spectrum"></canvas>
         <div class="row" style="margin-top: 10px">
           <button id="btn-clear" class="danger" data-tip="Clear the upcoming queue - the current song keeps playing">
@@ -2793,6 +2797,7 @@
           return document.getElementById(id);
         };
         var el = {};
+        var lastMixSig = '';
         [
           'voice',
           'dj-badge',
@@ -2801,6 +2806,9 @@
           'sfx-status',
           'track-name',
           'track-meta',
+          'mix-bar',
+          'mix-badge',
+          'mix-chips',
           'src-badge',
           'art',
           'wave-select',
@@ -3047,6 +3055,7 @@
           dedupe: 1,
           skipto: 1,
           crossfade: 1,
+          mixJump: 1,
           bass: 1,
           speed: 1,
           sfx: 1,
@@ -3597,6 +3606,44 @@
                   : 'Tap Search or Queue to play';
               el['mini-play'].textContent = state.playing ? '⏸' : '▶';
             }
+          }
+          var am = state && state.activeMix;
+          if (am && am.options) {
+            el['mix-bar'].style.display = 'flex';
+            var srcShort = am.sourceName ? String(am.sourceName).slice(0, 26) : 'Mix';
+            el['mix-badge'].textContent = '🎛️ Mix · ' + am.label + ' (' + srcShort + ')';
+            var sig =
+              am.label +
+              '|' +
+              am.value +
+              '|' +
+              (GUEST ? 'g' : 'c') +
+              '|' +
+              am.options
+                .map(function (o) {
+                  return o.value;
+                })
+                .join(',');
+            if (sig !== lastMixSig) {
+              lastMixSig = sig;
+              el['mix-chips'].innerHTML = '';
+              if (!GUEST) {
+                am.options.forEach(function (o) {
+                  var b = document.createElement('button');
+                  b.className = o.value === am.value ? 'active' : '';
+                  b.style.cssText = 'font-size:11px;padding:2px 8px;border-radius:999px;min-width:0';
+                  b.textContent = o.label;
+                  b.setAttribute('data-tip', 'Bring ' + o.label + ' up next in the mix');
+                  b.onclick = function () {
+                    cmd('mixJump', { mixValue: o.value });
+                  };
+                  el['mix-chips'].appendChild(b);
+                });
+              }
+            }
+          } else if (el['mix-bar']) {
+            el['mix-bar'].style.display = 'none';
+            lastMixSig = '';
           }
           renderQueue();
           renderDj();

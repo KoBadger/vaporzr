@@ -8,6 +8,7 @@ import { config } from '@vaporzr/core/config';
 import { burst, TTLMap } from '@vaporzr/core/limits';
 import { clientIp, isLoopbackAddress } from './clientIp.js';
 import { ffmpegLimiter, liveAudioLimiter } from '@vaporzr/core/processLimiter';
+import { evaluateTripwires } from './tripwires.js';
 import {
   activePlan,
   annualAvailable,
@@ -239,9 +240,53 @@ import {
   ytDlpVersion,
   youtubeHealth,
 } from '@vaporzr/core/youtube';
-import { addPushSubscription, pushPublicKey, pushSubscriptionCount, removePushSubscription } from './push.js';
+import {
+  addPushSubscription,
+  pushBroadcast,
+  pushPublicKey,
+  pushSubscriptionCount,
+  removePushSubscription,
+} from './push.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+/** Aggregate DAVE gate counters across every guild session (each has its own VoiceManager). */
+function sumDaveGate(
+  all: Array<{
+    voice: {
+      daveGateStatus: () => {
+        opens: number;
+        overflows: number;
+        maxWaitMs: number;
+        lastOverflowAt: number | null;
+        blockedPackets: number;
+        lastBlockedAt: number | null;
+      };
+    };
+  }>,
+) {
+  return all.reduce(
+    (acc, s) => {
+      const g = s.voice.daveGateStatus();
+      return {
+        opens: acc.opens + g.opens,
+        overflows: acc.overflows + g.overflows,
+        maxWaitMs: Math.max(acc.maxWaitMs, g.maxWaitMs),
+        lastOverflowAt: Math.max(acc.lastOverflowAt ?? 0, g.lastOverflowAt ?? 0) || null,
+        blockedPackets: acc.blockedPackets + g.blockedPackets,
+        lastBlockedAt: Math.max(acc.lastBlockedAt ?? 0, g.lastBlockedAt ?? 0) || null,
+      };
+    },
+    {
+      opens: 0,
+      overflows: 0,
+      maxWaitMs: 0,
+      lastOverflowAt: null as number | null,
+      blockedPackets: 0,
+      lastBlockedAt: null as number | null,
+    },
+  );
+}
 
 /**
  * Cached health of the bgutil YouTube PO-token provider (host loopback :4416).
@@ -332,6 +377,11 @@ export function startServer(sessions: SessionManager, perms: PermissionsManager)
         all[0];
       const quality = audioHost?.voice.opusStatus();
       const plan = opusPlan();
+      const daveGateAgg = sumDaveGate(all);
+      const tripwireAlerts = evaluateTripwires({
+        ffmpeg: { live: liveAudioLimiter.getMetrics(), transcode: ffmpegLimiter.getMetrics() },
+        dave: { overflows: daveGateAgg.overflows, lastOverflowAt: daveGateAgg.lastOverflowAt },
+      });
       const body = JSON.stringify({
         ok: true,
         uptimeSec: Math.round(process.uptime()),
@@ -440,27 +490,13 @@ export function startServer(sessions: SessionManager, perms: PermissionsManager)
           // only come from frames that bypassed this gate.
           // Summed over every guild session: each has its own VoiceManager, so
           // reading one host made the counters look dead while logs showed opens.
-          daveGate: all.reduce(
-            (acc, s) => {
-              const g = s.voice.daveGateStatus();
-              return {
-                opens: acc.opens + g.opens,
-                overflows: acc.overflows + g.overflows,
-                maxWaitMs: Math.max(acc.maxWaitMs, g.maxWaitMs),
-                lastOverflowAt: Math.max(acc.lastOverflowAt ?? 0, g.lastOverflowAt ?? 0) || null,
-                blockedPackets: acc.blockedPackets + g.blockedPackets,
-                lastBlockedAt: Math.max(acc.lastBlockedAt ?? 0, g.lastBlockedAt ?? 0) || null,
-              };
-            },
-            {
-              opens: 0,
-              overflows: 0,
-              maxWaitMs: 0,
-              lastOverflowAt: null as number | null,
-              blockedPackets: 0,
-              lastBlockedAt: null as number | null,
-            },
-          ),
+          daveGate: daveGateAgg,
+          // Tripwires: Uptime Kuma can monitor `"tripwires":{"ok":true}` as a
+          // keyword check; the bot also self-checks these every 30 s below.
+          tripwires: {
+            ok: tripwireAlerts.length === 0,
+            alerts: tripwireAlerts,
+          },
           // Per-session PCM liveness. A session reporting `stream: false` (or an
           // ever-growing `msSinceChunk`) while a track says "playing" is the
           // silent-in-voice failure: librespot keeps decoding — the position
@@ -506,6 +542,44 @@ export function startServer(sessions: SessionManager, perms: PermissionsManager)
   probePoTokenProvider();
   const poTimer = setInterval(probePoTokenProvider, 30_000);
   poTimer.unref?.();
+
+  // Pool / DAVE self-check tripwire: catches pool saturation in ~60 s from inside
+  // the process instead of waiting for a 15-minute external probe. Logs loudly
+  // on change and pushes one owner browser notification per 30-minute episode
+  // when pool pressure persists for two consecutive checks (~60 s).
+  let poolStrikes = 0;
+  let lastTripwireLog = '';
+  let lastTripwirePushAt = 0;
+  const checkTripwires = (): void => {
+    try {
+      const dave = sumDaveGate(sessions.all());
+      const alerts = evaluateTripwires({
+        ffmpeg: { live: liveAudioLimiter.getMetrics(), transcode: ffmpegLimiter.getMetrics() },
+        dave: { overflows: dave.overflows, lastOverflowAt: dave.lastOverflowAt },
+      });
+      const poolAlerts = alerts.filter((a) => a.includes('pool') || a.includes('transcode'));
+      poolStrikes = poolAlerts.length > 0 ? poolStrikes + 1 : 0;
+      const key = alerts.slice().sort().join(' | ');
+      const now = Date.now();
+      if (key !== lastTripwireLog) {
+        if (key) console.error(`[tripwire] ${key}`);
+        lastTripwireLog = key;
+      }
+      if (poolStrikes >= 2 && now - lastTripwirePushAt > 30 * 60_000) {
+        lastTripwirePushAt = now;
+        console.error(`[tripwire] sustained pool pressure (~${poolStrikes * 30}s) — ${poolAlerts.join(' | ')}`);
+        void pushBroadcast({
+          title: '⚠️ Vaporzr audio pool warning',
+          body: poolAlerts.join(' · ').slice(0, 220),
+          url: '/panel',
+        }).catch(() => {});
+      }
+    } catch {
+      /* tripwire self-check must never throw */
+    }
+  };
+  const tripTimer = setInterval(checkTripwires, 30_000);
+  tripTimer.unref?.();
 
   // One-shot: the yt-dlp version only changes when the image does.
   void probeYtDlpVersion();

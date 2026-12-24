@@ -72,6 +72,9 @@ jobs:
           echo "$body" | jq -e '.backup.stale == false' >/dev/null || fail "off-site backup is stale (no successful push in 48h)"
           echo "$body" | jq -e '(.backup.error // null) == null' >/dev/null || fail "the last backup run failed"
           echo "$body" | jq -e '.youtube != "blocked"' >/dev/null || fail "YouTube is blocked for this host"
+          # Live-audio pool saturation is the signature of the resampler leak
+          # ("Process queue timeout" — every new song fails to start).
+          echo "$body" | jq -e '((.ffmpeg.live.queued // 0) == 0) and ((.ffmpeg.live.active // 0) < (.ffmpeg.live.maxConcurrent // 8))' >/dev/null || fail "live-audio ffmpeg pool is saturated ($(echo "$body" | jq -c '.ffmpeg.live'))"
 
       - name: Quality signals
         id: quality
