@@ -30,6 +30,7 @@ const MAX_CONCURRENT = 2;
 
 type Job = 'preparing' | 'failed';
 const jobs = new Map<string, Job>();
+let lastRequestPruneAt = 0;
 
 function cacheDir(): string {
   const dir = path.join(config.dataDir, 'video-cache');
@@ -37,14 +38,48 @@ function cacheDir(): string {
   return dir;
 }
 
-function prune(dir: string): void {
+/** Prune abandoned temp downloads older than this long. */
+const PARTIAL_MAX_AGE_MS = 30 * 60_000;
+
+/**
+ * Keep `video-cache` bounded no matter how jobs end.
+ *
+ * Historically `prune` ran ONLY on a successful new download: once video
+ * downloads started failing (YouTube bot walls / size cap), it never ran again,
+ * and old oversized files stayed forever — 526 MP4s grew to 6.4 GB and filled
+ * the VPS disk to 0 bytes free (ENOSPC on queue saves). Now it also removes:
+ *  - completed MP4s larger than `maxBytes` (legacy uncapped downloads),
+ *  - abandoned `.tmp-*.mp4` / `*.part` files older than 30 minutes,
+ *  - everything past the newest `keepFiles` completed MP4s.
+ */
+export function pruneVideoCache(dir: string, opts?: { keepFiles?: number; maxBytes?: number; now?: number }): void {
   try {
-    const files = fs
-      .readdirSync(dir)
-      .filter((f) => f.endsWith('.mp4'))
-      .map((f) => ({ f, m: fs.statSync(path.join(dir, f)).mtimeMs }))
-      .sort((a, b) => b.m - a.m);
-    for (const old of files.slice(KEEP_FILES)) {
+    const keepFiles = opts?.keepFiles ?? KEEP_FILES;
+    const maxBytes = opts?.maxBytes ?? MAX_BYTES;
+    const now = opts?.now ?? Date.now();
+    const keep: Array<{ f: string; m: number }> = [];
+    for (const f of fs.readdirSync(dir)) {
+      const p = path.join(dir, f);
+      let st: fs.Stats;
+      try {
+        st = fs.statSync(p);
+      } catch {
+        continue;
+      }
+      const isTemp = f.startsWith('.tmp-') || f.endsWith('.part') || f.endsWith('.part.mp4');
+      if (isTemp) {
+        if (now - st.mtimeMs > PARTIAL_MAX_AGE_MS) fs.rmSync(p, { force: true });
+        continue;
+      }
+      if (!f.endsWith('.mp4')) continue;
+      if (st.size > maxBytes) {
+        fs.rmSync(p, { force: true });
+        continue;
+      }
+      keep.push({ f, m: st.mtimeMs });
+    }
+    keep.sort((a, b) => b.m - a.m);
+    for (const old of keep.slice(keepFiles)) {
       fs.rmSync(path.join(dir, old.f), { force: true });
     }
   } catch {
@@ -115,9 +150,21 @@ function startJob(id: string, file: string): void {
     // Not fatal: the page retries, and a slot usually frees within a minute.
     return;
   }
+  const dir = path.dirname(file);
+  // Real .mp4 suffix so yt-dlp never appends its own extension; dot-prefixed so
+  // pruneVideoCache never mistakes an in-flight download for a cached file.
+  const tmp = path.join(dir, `.tmp-${id}.mp4`);
   jobs.set(id, 'preparing');
-  const tmp = `${file}.part`;
-  void downloadYoutubeVideo(id, tmp, 360)
+  const cleanup = (): void => {
+    try {
+      fs.rmSync(tmp, { force: true });
+      fs.rmSync(`${tmp}.mp4`, { force: true });
+    } catch {
+      /* best effort */
+    }
+    pruneVideoCache(dir);
+  };
+  void downloadYoutubeVideo(id, tmp, 360, MAX_BYTES)
     .then((ok) => {
       let size = 0;
       try {
@@ -126,31 +173,24 @@ function startJob(id: string, file: string): void {
         /* no file */
       }
       if (!ok || size < 1024 || size > MAX_BYTES) {
-        try {
-          fs.rmSync(tmp, { force: true });
-        } catch {
-          /* best effort */
-        }
         failJob(id);
+        cleanup();
         return;
       }
       try {
         fs.renameSync(tmp, file);
       } catch {
         failJob(id);
+        cleanup();
         return;
       }
       jobs.delete(id);
-      prune(path.dirname(file));
+      pruneVideoCache(dir);
       console.log(`[video] cached ${id} (${(size / (1024 * 1024)).toFixed(1)} MB)`);
     })
     .catch(() => {
       failJob(id);
-      try {
-        fs.rmSync(tmp, { force: true });
-      } catch {
-        /* best effort */
-      }
+      cleanup();
     });
 }
 
@@ -167,7 +207,14 @@ export function handleVideoProxy(
     res.end();
     return;
   }
-  const file = path.join(cacheDir(), `${id}.mp4`);
+  const dir = cacheDir();
+  // Housekeep on requests too (throttled), not only on successful downloads:
+  // when downloads fail, that was the only caller of prune and it stopped running.
+  if (Date.now() - lastRequestPruneAt > 60_000) {
+    lastRequestPruneAt = Date.now();
+    pruneVideoCache(dir);
+  }
+  const file = path.join(dir, `${id}.mp4`);
   const ready = fs.existsSync(file);
 
   // Serving a file already on disk is harmless. STARTING a download is the part

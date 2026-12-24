@@ -289,15 +289,20 @@ export function isStreamRefused(msg: string): boolean {
  * would need muxing after the fact, which doubles the CPU for no visible gain —
  * the client mutes the element, so the bundled audio track is harmless.
  */
-export async function downloadYoutubeVideo(videoId: string, outPath: string, maxHeight = 360): Promise<boolean> {
+export async function downloadYoutubeVideo(
+  videoId: string,
+  outPath: string,
+  maxHeight = 360,
+  maxBytes?: number,
+): Promise<boolean> {
   const format = `best[height<=${maxHeight}][ext=mp4]/best[height<=${maxHeight}]/best`;
+  const args = ['-f', format, '--no-progress', '--no-part'];
+  // Abort before pulling a huge body onto disk just to reject it after the
+  // fact (uncached 500 MB MP4s filled the VPS to 0 bytes free).
+  if (maxBytes && maxBytes > 0) args.push('--max-filesize', String(Math.floor(maxBytes)));
+  args.push('-o', outPath, `https://www.youtube.com/watch?v=${videoId}`);
   try {
-    await runYtDlp(
-      ['-f', format, '--no-progress', '--no-part', '-o', outPath, `https://www.youtube.com/watch?v=${videoId}`],
-      1,
-      undefined,
-      120_000,
-    );
+    await runYtDlp(args, 1, undefined, 120_000);
   } catch (err) {
     console.warn(`[youtube] video download ${videoId} failed: ${err instanceof Error ? err.message : err}`);
     return false;

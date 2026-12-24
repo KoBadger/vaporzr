@@ -24,15 +24,18 @@
 #   (crontab -l; echo "0 4 * * * /opt/vaporzr/backup.sh >> /var/log/vaporzr-backup.log 2>&1") | crontab -
 set -euo pipefail
 
-DATA=/var/lib/docker/volumes/vaporzr-data/_data
-OUT=/opt/backups
-ENV_FILE=/etc/vaporzr/backup.env
+DATA=${BACKUP_DATA_DIR:-/var/lib/docker/volumes/vaporzr-data/_data}
+OUT=${BACKUP_OUT_DIR:-/opt/backups}
+ENV_FILE=${BACKUP_ENV_FILE:-/etc/vaporzr/backup.env}
 EXCLUDES=${BACKUP_EXCLUDES_FILE:-/opt/vaporzr/backup-excludes.txt}
 STATE="$DATA/backup-state.json"
 ERRFILE="$DATA/backup-last-error.txt"
-# Four archives, not seven: stems are included now, which roughly doubles each
-# one. The off-site copy (six assets) is the one that survives the host anyway.
-KEEP=4
+# Three local archives (off-site keeps six encrypted assets). Also capped by a
+# free-space floor below: local archives live on the SAME disk as the bot's live
+# queue/state files, and filling that disk to ENOSPC stops playback (2026-12-24).
+KEEP=${BACKUP_LOCAL_KEEP:-3}
+MIN_FREE_MB=${BACKUP_MIN_FREE_MB:-6144}
+PARTIAL=""
 STAMP=$(date +%Y%m%d-%H%M)
 
 if [ ! -d "$DATA" ]; then
@@ -60,16 +63,24 @@ fi
 
 # A run that fails must leave a visible marker AND tell an outside service. The
 # old scheme had neither: five weeks of failures looked exactly like success.
-on_error() {
-  local code=$?
-  trap - ERR
-  echo "!! backup failed (exit $code)" >&2
-  printf '%s backup.sh exited %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$code" > "$ERRFILE"
+mark_fail() {
+  local reason=$1
+  printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$reason" > "$ERRFILE"
   if [ -n "${BACKUP_HEALTHCHECK_URL:-}" ]; then
     # healthchecks.io treats <url>/fail as a failure signal, which starts its
     # grace timer instead of waiting for the next missed ping.
     curl -fsS -m 10 --retry 2 "${BACKUP_HEALTHCHECK_URL%/}/fail" >/dev/null 2>&1 || true
   fi
+}
+
+on_error() {
+  local code=$?
+  trap - ERR
+  # Never leave a partial archive behind: old runs left 1.3 GB truncated files in
+  # /opt/backups that rotation never counted (script exited before rotating).
+  if [ -n "${PARTIAL:-}" ]; then rm -f "$PARTIAL"; fi
+  echo "!! backup failed (exit $code)" >&2
+  mark_fail "backup.sh exited $code"
   exit "$code"
 }
 trap on_error ERR
@@ -83,7 +94,29 @@ trap on_error ERR
 STATE_LIST=$(mktemp)
 ARCHIVE_LIST=$(mktemp)
 MISSING=$(mktemp)
-trap 'rm -f "${STATE_LIST:-}" "${ARCHIVE_LIST:-}" "${MISSING:-}"' EXIT
+trap 'rm -f "${STATE_LIST:-}" "${ARCHIVE_LIST:-}" "${MISSING:-}" "${PARTIAL:-}"' EXIT
+
+# Clean hidden temp files left by interrupted earlier runs.
+rm -f "$OUT"/.partial-*.tgz 2>/dev/null || true
+rm -rf "$OUT"/.gh-enc.* 2>/dev/null || true
+
+# Free-space floor: a local archive on the same filesystem as live queues must
+# never push the disk into ENOSPC. Drop OLD local archives first (off-site holds
+# the real backups); refuse to write only if even one local copy can't fit.
+avail_mb() { df -Pm "$OUT" | awk 'NR==2{print $4}'; }
+data_mb=$(du -sm "$DATA" 2>/dev/null | awk '{print $1}'); data_mb=${data_mb:-4096}
+while [ "$(ls -1 "$OUT"/vaporzr-data-*.tgz 2>/dev/null | wc -l)" -gt 1 ] &&
+  [ "$(( $(avail_mb) - data_mb ))" -lt "$MIN_FREE_MB" ]; do
+  oldest=$(ls -1t "$OUT"/vaporzr-data-*.tgz | tail -n 1)
+  echo "!! low disk headroom — removing oldest local archive $(basename "$oldest") to protect live writes" >&2
+  rm -f "$oldest"
+done
+if [ "$(( $(avail_mb) - data_mb ))" -lt 2048 ]; then
+  echo "!! not enough free disk for a safe local archive — refusing to write and fill the disk" >&2
+  mark_fail "backup.sh refused: not enough free disk for a safe local archive"
+  exit 1
+fi
+
 # Prefix matching, not a regex built from the file: the exclusion list is a list
 # of names, and a name containing a dot must not quietly become a wildcard.
 find "$DATA" -type f -printf '%P\n' |
@@ -97,7 +130,10 @@ find "$DATA" -type f -printf '%P\n' |
       print }' |
   LC_ALL=C sort >"$STATE_LIST" || true
 
-tar czf "$OUT/vaporzr-data-$STAMP.tgz" \
+# Build under a dot-prefixed temp name and rename ONLY after self-check passes:
+# failed runs can never leave a *.tgz that rotation or backup-github.sh picks up.
+PARTIAL="$OUT/.partial-$STAMP.tgz"
+tar czf "$PARTIAL" \
   -C "$DATA" \
   --exclude-from="$EXCLUDES" \
   .
@@ -107,7 +143,7 @@ tar czf "$OUT/vaporzr-data-$STAMP.tgz" \
 # first production run printed "comm: input is not in sorted order" and still
 # reported no gaps, which is a false negative in the one check that guards the
 # backup.
-tar tzf "$OUT/vaporzr-data-$STAMP.tgz" | sed 's|^\./||' | grep -v '/$' |
+tar tzf "$PARTIAL" | sed 's|^\./||' | grep -v '/$' |
   LC_ALL=C sort >"$ARCHIVE_LIST" || true
 LC_ALL=C comm -23 "$STATE_LIST" "$ARCHIVE_LIST" >"$MISSING" || true
 if [ -s "$MISSING" ]; then
@@ -116,9 +152,12 @@ if [ -s "$MISSING" ]; then
   head -20 "$MISSING" >&2 || true
   printf 'backup.sh: archive missing %s state file(s), first: %s\n' \
     "$count" "$(head -1 "$MISSING")" >"$ERRFILE"
-  rm -f "$OUT/vaporzr-data-$STAMP.tgz"
+  rm -f "$PARTIAL"
+  PARTIAL=""
   exit 1
 fi
+mv -f "$PARTIAL" "$OUT/vaporzr-data-$STAMP.tgz"
+PARTIAL=""
 echo "self-check: $(wc -l <"$ARCHIVE_LIST") files archived, no state gaps"
 
 # Rotate: keep the newest $KEEP archives.
