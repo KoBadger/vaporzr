@@ -189,14 +189,31 @@ function stageCookieCopy(): string | null {
   }
 }
 
+/** Internal marker for a hedged route attempt that lost (or was cancelled). */
+class YoutubeAbortError extends Error {
+  constructor() {
+    super('yt-dlp attempt cancelled');
+    this.name = 'AbortError';
+  }
+}
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof YoutubeAbortError;
+}
+
 function ytDlpOnce(
   args: string[],
   proxy = '',
   skipCookies = false,
   timeoutMs = 20_000,
   withCookies = true,
+  signal?: AbortSignal,
 ): Promise<string> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new YoutubeAbortError());
+      return;
+    }
     const noProxyEnv = Object.fromEntries(
       Object.entries(process.env).filter(([k]) => !k.toLowerCase().endsWith('_proxy')),
     );
@@ -218,18 +235,40 @@ function ytDlpOnce(
     // must never receive it — that would hand the session to every site.
     const cookieCopy = withCookies && !skipCookies ? stageCookieCopy() : null;
     if (cookieCopy) flags.push('--cookies', cookieCopy);
-    execFile(
+
+    let settled = false;
+    let child: ReturnType<typeof execFile> | null = null;
+    const cleanupCookie = (): void => {
+      if (!cookieCopy) return;
+      try {
+        fs.rmSync(cookieCopy, { force: true });
+      } catch {
+        /* best effort */
+      }
+    };
+    const onAbort = (): void => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener('abort', onAbort);
+      cleanupCookie();
+      try {
+        child?.kill();
+      } catch {
+        /* already gone */
+      }
+      reject(new YoutubeAbortError());
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    child = execFile(
       config.ytDlpPath,
       [...flags, ...args],
       { windowsHide: true, timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, env: noProxyEnv },
       (err, stdout, stderr) => {
-        if (cookieCopy) {
-          try {
-            fs.rmSync(cookieCopy, { force: true });
-          } catch {
-            /* best effort */
-          }
-        }
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener('abort', onAbort);
+        cleanupCookie();
         if (err) {
           const detail = (stderr || err.message).toString();
           // The anti-bot wall is NOT proof of expired cookies — see describeBotWall().
@@ -253,6 +292,26 @@ function ytDlpOnce(
       },
     );
   });
+}
+
+type YtDlpRunner = (
+  args: string[],
+  proxy: string,
+  skipCookies: boolean,
+  timeoutMs: number,
+  withCookies: boolean,
+  signal?: AbortSignal,
+) => Promise<string>;
+
+let ytDlpRunner: YtDlpRunner = (args, proxy, skipCookies, timeoutMs, withCookies, signal) =>
+  ytDlpOnce(args, proxy, skipCookies, timeoutMs, withCookies, signal);
+
+/** Test seam: replace the yt-dlp process runner (null restores the real one). */
+export function setYtDlpRunnerForTests(runner: YtDlpRunner | null): void {
+  ytDlpRunner =
+    runner ??
+    ((args, proxy, skipCookies, timeoutMs, withCookies, signal) =>
+      ytDlpOnce(args, proxy, skipCookies, timeoutMs, withCookies, signal));
 }
 
 /** YouTube's anti-bot / sign-in wall. It appears when the cookies are stale,
@@ -388,8 +447,7 @@ export async function proxyReachable(url: string, timeoutMs = 4000): Promise<boo
  * rewriting the string, and mangling it (appending `;sessid.x` to a plain
  * user:pass) would break the hop entirely.
  */
-export function rotateYoutubeFallbackProxy(): string {
-  const cur = config.youtubeProxyFallback;
+export function rotateFallbackProxyValue(cur: string): string {
   if (!cur) return '';
   // Only DataImpulse-style rotating pools understand the `;sessid.X` syntax
   // (residential: tagged in the username) or the sticky-port dance (datacenter:
@@ -399,29 +457,30 @@ export function rotateYoutubeFallbackProxy(): string {
   // The username carries the session tag (DataImpulse residential:
   // `acct__sessid.X;sessttl.N`). A URL round-trip would drop the `;sessttl`
   // param, so rewrite the raw string.
-  let out: string;
   if (/sessid\./i.test(cur)) {
-    out = cur.replace(/sessid\.[^;:@]*/i, `sessid.${sess}`);
-  } else {
-    // No sessid — a DATACENTER plan. DataImpulse documents `sessid` for
-    // residential only; on datacenter the sticky exit is bound to the PORT
-    // (10000-20000), so rotating means moving to a different sticky port.
-    // Appending a sessid there would not change the exit at all.
-    const stickyPort = /:(\d{4,5})\/?$/.exec(cur);
-    const n = stickyPort ? Number(stickyPort[1]) : NaN;
-    if (Number.isFinite(n) && n >= 10000 && n <= 20000) {
-      // Stay inside the sticky range; 1..9999 offset so we never land on the
-      // same port (which would keep the flagged exit).
-      const next = 10000 + ((n - 10000 + 1 + Math.floor(Math.random() * 9998)) % 10000);
-      out = cur.replace(/:(\d{4,5})(\/?)$/, `:${next}$2`);
-    } else {
-      out = cur.replace(
-        /^(https?:\/\/)([^:@/]+)/i,
-        (_m, scheme: string, user: string) => `${scheme}${user};sessid.${sess}`,
-      );
-    }
+    return cur.replace(/sessid\.[^;:@]*/i, `sessid.${sess}`);
   }
-  config.youtubeProxyFallback = out;
+  // No sessid — a DATACENTER plan. DataImpulse documents `sessid` for
+  // residential only; on datacenter the sticky exit is bound to the PORT
+  // (10000-20000), so rotating means moving to a different sticky port.
+  // Appending a sessid there would not change the exit at all.
+  const stickyPort = /:(\d{4,5})\/?$/.exec(cur);
+  const n = stickyPort ? Number(stickyPort[1]) : NaN;
+  if (Number.isFinite(n) && n >= 10000 && n <= 20000) {
+    // Stay inside the sticky range; 1..9999 offset so we never land on the
+    // same port (which would keep the flagged exit).
+    const next = 10000 + ((n - 10000 + 1 + Math.floor(Math.random() * 9998)) % 10000);
+    return cur.replace(/:(\d{4,5})(\/?)$/, `:${next}$2`);
+  }
+  return cur.replace(
+    /^(https?:\/\/)([^:@/]+)/i,
+    (_m, scheme: string, user: string) => `${scheme}${user};sessid.${sess}`,
+  );
+}
+
+export function rotateYoutubeFallbackProxy(): string {
+  const out = rotateFallbackProxyValue(config.youtubeProxyFallback);
+  if (out) config.youtubeProxyFallback = out;
   return out;
 }
 
@@ -515,11 +574,48 @@ export function shouldRetryYtDlp(
   return false;
 }
 
+/** Delay that rejects immediately when a parallel route wins/cancels. */
+function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) return new Promise((r) => setTimeout(r, ms));
+  if (signal.aborted) return Promise.reject(new YoutubeAbortError());
+  return new Promise((resolve, reject) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(new YoutubeAbortError());
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/**
+ * How long the first route gets a head start before the next route is launched.
+ * Direct + free hops normally answer within a few seconds; a walled route used
+ * to burn 8-12s sequentially before the next hop was even tried, which made a
+ * pasted YouTube link take 35-90s when the first two routes were flagged.
+ */
+const ROUTE_HEDGE_MS = 1200;
+/** Prefer the last route that actually worked for this long before re-trying
+ *  the whole chain from direct. Cuts repeat resolves from ~10-35s to a single
+ *  successful attempt, while still letting direct reclaim the chain later. */
+const ROUTE_MEMORY_TTL_MS = 10 * 60_000;
+let lastWorkingRoute: { proxy: string; at: number } | null = null;
+
+/** Forget the last working route (tests / config reloads). */
+export function resetYoutubeRouteMemory(): void {
+  lastWorkingRoute = null;
+}
+
 /** Run yt-dlp with retries. `route` pins the network path so the health canary
  *  can attribute a failure correctly: `''` = a direct connection only; a proxy
  *  URL = that hop only (no fallback, no direct — otherwise a dead hop would be
  *  masked by a route that happens to work). Undefined = the normal chain:
- *  direct first, then every configured proxy hop in trial order. */
+ *  direct and every configured proxy hop are hedged (staggered starts), with
+ *  the first success winning and the rest cancelled. The last route that
+ *  worked gets a 10-minute head start. */
 async function runYtDlp(
   args: string[],
   retries = 2,
@@ -527,25 +623,33 @@ async function runYtDlp(
   timeoutMs = 20_000,
   withCookies = true,
 ): Promise<string> {
-  let lastErr: unknown;
-
-  /** Retry a single network path (`proxy` = '' is a direct connection). */
-  const attemptOn = async (proxy: string, tries: number, rotating = false): Promise<string> => {
+  const attemptOn = async (
+    proxy: string,
+    tries: number,
+    rotating = false,
+    signal?: AbortSignal,
+  ): Promise<{ raw: string; proxy: string }> => {
     let curProxy = proxy;
+    let lastErr: unknown;
     for (let attempt = 0; attempt <= tries; attempt++) {
+      if (signal?.aborted) throw new YoutubeAbortError();
       try {
         // On a rotating residential fallback retry, drop the cookie jar so a
         // flagged/invalidated session cookie doesn't poison the clean exit IP.
-        return await ytDlpOnce(args, curProxy, rotating && attempt > 0, timeoutMs, withCookies);
+        const raw = await ytDlpRunner(args, curProxy, rotating && attempt > 0, timeoutMs, withCookies, signal);
+        return { raw, proxy: curProxy };
       } catch (err) {
         lastErr = err;
+        if (signal?.aborted || isAbortError(err)) throw new YoutubeAbortError();
         const msg = err instanceof Error ? err.message : String(err);
         if (!shouldRetryYtDlp(msg, { attempt, maxAttempts: tries, hasProxy: !!curProxy, rotating })) break;
         if (rotating && isBotWall(msg)) {
-          const rotated = rotateYoutubeFallbackProxy();
+          // Rotate a private copy; only the winning route updates the shared
+          // config (hedged attempts must not race each other's session).
+          const rotated = rotateFallbackProxyValue(curProxy);
           if (rotated) curProxy = rotated;
         }
-        await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
+        await abortableDelay(700 * (attempt + 1), signal);
       }
     }
     throw lastErr;
@@ -555,31 +659,95 @@ async function runYtDlp(
   const proxyTries = Math.max(retries, 3);
 
   if (route !== undefined) {
-    return attemptOn(route, retries, route === config.youtubeProxyFallback);
+    const result = await attemptOn(route, retries, route === config.youtubeProxyFallback);
+    lastWorkingRoute = { proxy: result.proxy, at: Date.now() };
+    return result.raw;
   }
 
-  // Normal chain. DIRECT is tier 1: with cookies + PO tokens it is the normal
-  // path on a clean host, costs nothing, and has no hop that can go down on its
-  // own. A wall or a flagged host IP therefore no longer takes YouTube down —
-  // the proxy hops are tried after it, in trial order: the free alt hop (a
-  // local WARP proxy) covers a flagged host IP, and the metered residential
-  // fallback is reached only when both free routes fail, so its balance is
-  // spent only on a real block. Fixed hops get a single retry for transient
-  // hiccups; the rotating fallback gets more, because each try is a new exit.
-  try {
-    return await attemptOn('', retries);
-  } catch {
-    /* fall through to the proxy hops */
+  interface RouteLane {
+    proxy: string;
+    /** Canonical order (direct=0, hops follow) used to pick the final error. */
+    order: number;
+    tries: number;
+    rotating: boolean;
   }
-  for (const hop of youtubeProxyHops()) {
-    const rotating = hop === config.youtubeProxyFallback;
-    try {
-      return await attemptOn(hop, rotating ? proxyTries : 1, rotating);
-    } catch {
-      /* fall through to the next hop */
-    }
-  }
-  throw lastErr;
+  const lanes: RouteLane[] = [
+    { proxy: '', order: 0, tries: retries, rotating: false },
+    ...youtubeProxyHops().map((hop, i) => {
+      const rotating = hop === config.youtubeProxyFallback;
+      return {
+        proxy: hop,
+        order: i + 1,
+        tries: rotating ? proxyTries : 1,
+        rotating,
+      };
+    }),
+  ];
+
+  // Try the route that most recently worked first. The others still launch
+  // shortly after, so if that route has gone bad the chain recovers in ~1s
+  // instead of waiting for its full timeout/retry cycle.
+  const recent = lastWorkingRoute && Date.now() - lastWorkingRoute.at < ROUTE_MEMORY_TTL_MS ? lastWorkingRoute : null;
+  const preferredIndex = recent ? lanes.findIndex((l) => l.proxy === recent.proxy) : -1;
+  const ordered =
+    preferredIndex > 0 ? [lanes[preferredIndex]!, ...lanes.filter((_, i) => i !== preferredIndex)] : lanes;
+
+  return await new Promise<string>((resolve, reject) => {
+    let finished = false;
+    let remaining = ordered.length;
+    const controllers = new Set<AbortController>();
+    const timers = new Set<ReturnType<typeof setTimeout>>();
+    const errors = new Map<number, unknown>();
+
+    const clearTimers = (): void => {
+      for (const timer of timers) clearTimeout(timer);
+      timers.clear();
+    };
+
+    const startLane = (lane: RouteLane): void => {
+      if (finished) return;
+      const controller = new AbortController();
+      controllers.add(controller);
+      void attemptOn(lane.proxy, lane.tries, lane.rotating, controller.signal)
+        .then((result) => {
+          if (finished) return;
+          finished = true;
+          clearTimers();
+          for (const c of controllers) {
+            if (c !== controller) c.abort();
+          }
+          // The stream URL is IP-bound to the exit that minted it; make sure
+          // later stream fetches use the exact fallback session that won.
+          if (lane.rotating && result.proxy) config.youtubeProxyFallback = result.proxy;
+          lastWorkingRoute = { proxy: result.proxy, at: Date.now() };
+          resolve(result.raw);
+        })
+        .catch((err: unknown) => {
+          controllers.delete(controller);
+          if (finished || isAbortError(err)) return;
+          errors.set(lane.order, err);
+          remaining--;
+          if (remaining === 0) {
+            finished = true;
+            clearTimers();
+            const orderedErrors = [...errors.entries()].sort((a, b) => a[0] - b[0]);
+            reject(orderedErrors[orderedErrors.length - 1]?.[1] ?? err);
+          }
+        });
+    };
+
+    ordered.forEach((lane, slot) => {
+      if (slot === 0) {
+        startLane(lane);
+        return;
+      }
+      const timer = setTimeout(() => {
+        timers.delete(timer);
+        startLane(lane);
+      }, slot * ROUTE_HEDGE_MS);
+      timers.add(timer);
+    });
+  });
 }
 
 /**
