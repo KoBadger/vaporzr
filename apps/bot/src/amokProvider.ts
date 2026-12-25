@@ -130,6 +130,10 @@ function cloudflareAccountId(): string {
  * chain believe an OpenRouter fallback is usable.
  */
 function keyFor(name: string): string {
+  // Cloudflare needs both an account id and a token from the env; the panel
+  // cannot supply an account id, so its generic key slot must never hijack
+  // Cloudflare with a stale key left over from another provider.
+  if (name === 'cloudflare') return vendorKey('cloudflare');
   const explicit = (setting('AMOK_PROVIDER') || '').toLowerCase();
   const generic = name === explicit ? setting('AMOK_API_KEY') : '';
   return generic || vendorKey(name);
@@ -156,13 +160,15 @@ function modelFor(name: string, override?: string): string {
 /** Providers with credentials, in the order they should be tried. */
 export function amokProviderChain(): string[] {
   const primary = (setting('AMOK_PROVIDER') || '').toLowerCase();
-  // With no explicit choice, prefer a non-Google vendor: the usual reason to
-  // be reading this file is that Google is the thing that broke.
-  const fallbackDefault = vendorKey('openrouter')
-    ? 'openrouter'
-    : vendorKey('cloudflare') && cloudflareAccountId()
-      ? 'cloudflare'
-      : 'vertex,google';
+  // Prefer Cloudflare when configured: it is the only vendor here that needs
+  // no per-turn credit balance, so a zero-credit OpenRouter key must not sit in
+  // front of it and fail every chat turn first.
+  const fallbackDefault =
+    vendorKey('cloudflare') && cloudflareAccountId()
+      ? 'cloudflare,openrouter'
+      : vendorKey('openrouter')
+        ? 'openrouter'
+        : 'vertex,google';
   const chain: string[] = [];
   const push = (name: string) => {
     const n = name.trim().toLowerCase();

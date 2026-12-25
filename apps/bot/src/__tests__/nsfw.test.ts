@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { channelIsNsfw } from '../nsfw.js';
+import { afterEach, describe, expect, it } from 'vitest';
+import { channelIsNsfw, unhingedGlobally } from '../nsfw.js';
 
 // The roast tone keys off this: a false negative makes HAL hold back in a room
 // that is explicitly age-gated, and a false positive would make it filthy in a
@@ -32,5 +32,27 @@ describe('channelIsNsfw', () => {
     const channel: { nsfw: boolean; parent?: unknown } = { nsfw: false };
     channel.parent = channel;
     expect(channelIsNsfw(channel)).toBe(false);
+  });
+});
+
+describe('unhingedGlobally', () => {
+  const prev = process.env.AMOK_UNHINGED;
+  afterEach(() => {
+    if (prev === undefined) delete process.env.AMOK_UNHINGED;
+    else process.env.AMOK_UNHINGED = prev;
+  });
+
+  it('is off by default', () => {
+    delete process.env.AMOK_UNHINGED;
+    expect(unhingedGlobally()).toBe(false);
+  });
+
+  it('turns on for 1/true/yes only', () => {
+    for (const value of ['1', ' true ', 'YES']) {
+      process.env.AMOK_UNHINGED = value;
+      expect(unhingedGlobally()).toBe(true);
+    }
+    process.env.AMOK_UNHINGED = '0';
+    expect(unhingedGlobally()).toBe(false);
   });
 });

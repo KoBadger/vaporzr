@@ -66,8 +66,9 @@ describe('AMOK 9000 persona', () => {
 });
 
 describe('amokPersona tone knob', () => {
-  it('is unchanged by default', () => {
-    expect(amokPersona()).toBe(AMOK_PERSONA);
+  it('includes the base persona and register examples by default', () => {
+    expect(amokPersona()).toContain(AMOK_PERSONA);
+    expect(amokPersona()).toMatch(/Examples of register/i);
   });
 
   it('appends warmth when asked', () => {
@@ -84,7 +85,8 @@ describe('amokPersona tone knob', () => {
 
   it('ignores unknown values so a typo cannot change the character', () => {
     process.env.AMOK_TONE = 'surfer-dude';
-    expect(amokPersona()).toBe(AMOK_PERSONA);
+    expect(amokPersona()).toContain(AMOK_PERSONA);
+    expect(amokPersona()).not.toMatch(/warmth|maximise restraint/i);
   });
 
   it('leaves the NSFW floor in place regardless of tone', () => {

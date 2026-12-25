@@ -1,4 +1,16 @@
 /**
+ * Owner-level "unhinged everywhere" switch.
+ *
+ * Off by default: roasts stay PG-13 in non-age-gated channels unless the
+ * operator explicitly opts the whole deployment in with AMOK_UNHINGED=1.
+ * The hard legal/safety floor in the prompt still applies in both modes.
+ */
+export function unhingedGlobally(): boolean {
+  const flag = (process.env.AMOK_UNHINGED ?? '').trim().toLowerCase();
+  return flag === '1' || flag === 'true' || flag === 'yes';
+}
+
+/**
  * Whether a channel counts as age-gated.
  *
  * Discord marks text/forum/voice-text channels with `nsfw`, but a THREAD has no
