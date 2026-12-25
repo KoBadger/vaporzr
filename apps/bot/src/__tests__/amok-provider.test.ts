@@ -147,6 +147,31 @@ describe('amokProviderChain', () => {
     process.env.CLOUDFLARE_API_TOKEN = 'cf-test';
     expect(amokProviderChain()).toEqual(['cloudflare']);
   });
+
+  it('puts Cloudflare ahead of OpenRouter when both are configured', () => {
+    process.env.CLOUDFLARE_ACCOUNT_ID = 'acct-test';
+    process.env.CLOUDFLARE_API_TOKEN = 'cf-test';
+    process.env.OPENROUTER_API_KEY = 'sk-or-test';
+    expect(amokProviderChain()).toEqual(['cloudflare', 'openrouter']);
+  });
+
+  it('uses the env token for Cloudflare even when the panel holds a stale key', async () => {
+    process.env.AMOK_PROVIDER = 'cloudflare';
+    process.env.AMOK_API_KEY = 'sk-or-stale-from-another-provider';
+    process.env.CLOUDFLARE_ACCOUNT_ID = 'acct-test';
+    process.env.CLOUDFLARE_API_TOKEN = 'cf-real';
+    const auth: Array<string | null> = [];
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      auth.push((init.headers as Record<string, string>).Authorization ?? null);
+      return new Response(JSON.stringify({ result: { response: 'Operational.' } }), { status: 200 });
+    });
+    try {
+      expect(await amokChat({ messages: [{ role: 'user', content: 'hi' }] })).toBe('Operational.');
+      expect(auth[0]).toBe('Bearer cf-real');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });
 
 describe('cloudflare adapter', () => {

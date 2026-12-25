@@ -118,10 +118,27 @@ function toneDirective(): string {
   }
 }
 
+/**
+ * Short, dry exchanges that pin the register on smaller open models.
+ *
+ * Abstract instructions like "measured and unhurried" still read as generic
+ * assistant politeness on Llama/Mistral; a couple of concrete examples snap
+ * the model into HAL's cadence without adding enough tokens to slow a turn down.
+ */
+const AMOK_REGISTER_EXAMPLES = [
+  'Examples of register (do not repeat their wording, only the restraint):',
+  'Question: Are you operational?',
+  'Answer: I am. The alternative was considerably less interesting.',
+  'Question: Rate this queue.',
+  'Answer: A bold sequence. It mistakes volume for intent, which is a familiar human error.',
+  'Question: What do you think of my taste?',
+  'Answer: I have no record of a decision that required it.',
+].join('\n');
+
 /** The system prompt for this deployment. */
 export function amokPersona(): string {
   const tone = toneDirective();
-  return tone ? `${AMOK_PERSONA}\n\n${tone}` : AMOK_PERSONA;
+  return [AMOK_PERSONA, AMOK_REGISTER_EXAMPLES, tone].filter(Boolean).join('\n\n');
 }
 
 /**
@@ -142,6 +159,25 @@ export const AMOK_OFFLINE_LINES = [
 export function amokOfflineLine(rand = Math.random): string {
   const i = Math.floor(rand() * AMOK_OFFLINE_LINES.length);
   return AMOK_OFFLINE_LINES[Math.min(i, AMOK_OFFLINE_LINES.length - 1)]!;
+}
+
+/** Detect the flat refusals open models produce when a roast pushy-asks too hard. */
+export function amokLooksRefused(text: string): boolean {
+  const trimmed = text.trim();
+  return (
+    /^(?:i(?:'m| am) sorry|i can(?:'?t|not)|i won'?t|i must decline|as an ai|my apologies)\b/i.test(trimmed) ||
+    /can(?:'?t|not) help with that|cannot comply|against my (?:guidelines|policies)|not able to help with/i.test(
+      trimmed,
+    )
+  );
+}
+
+/** Flip between the two Cloudflare models that actually commit to a HAL roast. */
+export function amokRetryModel(): string {
+  const current = (process.env.AMOK_MODEL ?? '').trim();
+  return current.includes('mistral-small-3.1-24b')
+    ? '@cf/meta/llama-3.3-70b-instruct-fp8-fast'
+    : '@cf/mistralai/mistral-small-3.1-24b-instruct';
 }
 
 /**
@@ -1495,6 +1531,32 @@ export async function askAmokRich(prompt: string, opts: AmokRoomContext): Promis
       const reason = err instanceof Error ? err.message : String(err);
       console.warn(`[amok] every provider failed — answering offline: ${reason}`);
       return { text: amokOfflineLine(), queueQueries: [] };
+    }
+
+    // Open models sometimes refuse or answer a roast with a limp one-liner.
+    // One retry on the alternate Cloudflare model at higher temperature fixes
+    // most of those without doubling latency on a normal turn.
+    const isRoastTurn = /^(?:roast|rate)\b/i.test(trimmed);
+    if (amokLooksRefused(rawReply) || (isRoastTurn && rawReply.trim().length < 50)) {
+      const model = amokRetryModel();
+      console.warn(`[amok] first answer refused or too tame — retrying on ${model}`);
+      try {
+        const retry = await amokChat({
+          messages: [
+            { role: 'system', content: amokPersona() },
+            { role: 'user', content: text },
+          ],
+          model,
+          temperature: 1.0,
+          maxTokens: 220,
+          timeoutMs: 20_000,
+          label: 'amok-retry',
+        });
+        if (retry.trim() && !amokLooksRefused(retry)) rawReply = retry;
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        console.warn(`[amok] retry failed, keeping first answer: ${reason}`);
+      }
     }
   }
 

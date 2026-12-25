@@ -2397,8 +2397,15 @@
             <button id="btn-amok-test" class="mini-btn" style="height: 30px">Test</button>
           </div>
           <div style="display: flex; gap: 6px; margin-top: 6px">
+            <select id="amok-model-preset" data-tip="Quick model presets for Cloudflare Workers AI">
+              <option value="">model preset...</option>
+              <option value="@cf/meta/llama-3.3-70b-instruct-fp8-fast">Llama 3.3 70B (HAL default)</option>
+              <option value="@cf/mistralai/mistral-small-3.1-24b-instruct">Mistral Small 3.1 24B</option>
+              <option value="@cf/openai/gpt-oss-20b">GPT-OSS 20B</option>
+              <option value="@cf/google/gemma-4-26b-a4b-it">Gemma 4 26B</option>
+            </select>
             <input id="amok-model" placeholder="model (optional - blank uses the default)" style="flex: 1" />
-            <input id="amok-fallback" placeholder="fallback (optional, e.g. cloudflare,google)" style="flex: 1" />
+            <input id="amok-fallback" placeholder="fallback (optional, e.g. cloudflare,openrouter)" style="flex: 1" />
             <button id="btn-amok-clear" class="mini-btn">Clear</button>
           </div>
           <div style="font-size: 11px; color: var(--muted); margin-top: 6px">
@@ -2904,6 +2911,7 @@
           'amok-provider',
           'amok-key',
           'amok-model',
+          'amok-model-preset',
           'amok-fallback',
           'btn-amok-save',
           'btn-amok-test',
@@ -5036,6 +5044,7 @@
           el['amok-badge'].className = 'badge' + (d.ready ? '' : ' warn');
           if (d.provider) el['amok-provider'].value = d.provider;
           el['amok-model'].value = d.model || '';
+          el['amok-model-preset'].value = d.model || '';
           el['amok-fallback'].value = d.fallback || '';
           var bits = [];
           bits.push(chain.length ? 'chain: ' + chain.join(' → ') : 'no provider configured — AMOK answers offline');
@@ -5061,6 +5070,10 @@
             });
         }
         el['btn-amok-refresh'].onclick = loadAmok;
+        el['amok-model-preset'].onchange = function () {
+          if (el['amok-model-preset'].value) el['amok-model'].value = el['amok-model-preset'].value;
+          else el['amok-model'].value = '';
+        };
         el['btn-amok-test'].onclick = function () {
           var typed = el['amok-key'].value.trim();
           el['amok-status'].textContent = typed ? 'Saving the key, then testing…' : 'Testing the provider…';
@@ -5162,6 +5175,7 @@
             })
             .then(function (d) {
               el['amok-model'].value = '';
+              el['amok-model-preset'].value = '';
               el['amok-fallback'].value = '';
               renderAmok(d);
               toast('info', 'Cleared the saved AI provider.');

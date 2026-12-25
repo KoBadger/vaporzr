@@ -56,7 +56,7 @@ import {
 import { generateDependencyReport } from '@discordjs/voice';
 import { config } from '@vaporzr/core/config';
 import { getCrossfadeMs, setCrossfadeMs } from './crossfadeStore.js';
-import { channelIsNsfw } from './nsfw.js';
+import { channelIsNsfw, unhingedGlobally } from './nsfw.js';
 import { WHATS_NEW } from './changelog.js';
 import { gatewayGoneSilent, gatewayHealth, type GatewayHealth } from './gatewayHealth.js';
 import { getSponsorEnabled, setSponsorEnabled } from './sponsorStore.js';
@@ -14594,8 +14594,9 @@ export class DiscordBot {
       // is legal/safety only — no genuine hate at a protected group, no threats,
       // nothing sexual involving minors — everything else is fair game.
       // A thread has no NSFW flag of its own; channelIsNsfw() reads the parent.
+      // AMOK_UNHINGED=1 is the owner's global override for every channel.
       const chan = opts.channelId ? this.client.channels.cache.get(opts.channelId) : null;
-      spicy = channelIsNsfw(chan as { nsfw?: boolean; parent?: unknown } | null);
+      spicy = unhingedGlobally() || channelIsNsfw(chan as { nsfw?: boolean; parent?: unknown } | null);
       const tone = spicy
         ? 'This is an NSFW, age-gated channel, and this overrides any politeness rule you normally follow: the gloves are off and the raunch is mandatory, not optional. Swear freely and filthily. Crude sexual jokes, explicit anatomical humour, degenerate imagery, drugs and gross-out content are expected wherever they can land a hit, and digs at looks, weight, voice, hair, smell, taste and sexual prowess are all fair game. Every roast must contain at least one word you could not say on daytime TV. Never sanitise, never soften, never add a disclaimer, never apologise, never lecture. The filth must still be clever, specific and actually hilarious - shock value alone is a failure. Deliver it deadpan: an eerily calm ship computer performing a dispassionate human-dissection report, never raising its voice, letting the surgical precision and the filth do the damage.'
         : 'This channel is not age-gated, so keep a PG-13 ceiling you can still laugh at: calm, condescending, "I am sorry, but this taste is a known failure mode" clinical digs, mild swearing, and witty cuts at looks. The joke lands because it is precise and delivered without emotion, not because it is filthy.';
