@@ -44,6 +44,7 @@ import {
   type ChatInputCommandInteraction,
   type Guild,
   type GuildBasedChannel,
+  type GuildMember,
   type GuildTextBasedChannel,
   type Interaction,
   type Message,
@@ -130,6 +131,7 @@ import { renderPanelIconPng, PANEL_ICON_FALLBACKS } from './panelIcons.js';
 import { jamJoinLinks, type Bridge } from './bridge.js';
 import { DeckController, stemsKeyFor } from './decks.js';
 import { writeJsonAtomicSync } from '@vaporzr/core/jsonFile';
+import { SongRequestQueue, type SongRequestItem } from '@vaporzr/core/songRequestQueue';
 import { KaraokeNight, karaokeQueueText, stemBackendAvailable } from './karaoke.js';
 import { setMasterKey } from './masterKey.js';
 import { playbackSourceStatus, setPreferYoutube } from './playbackSettings.js';
@@ -1352,8 +1354,32 @@ export class DiscordBot {
   /** Per-user-per-command rate limiting (key: `${userId}:${command}` -> last use). */
   private cooldowns = new Map<string, number>();
   private readonly COMMAND_COOLDOWN_MS = 2000;
-  /** Commands that never trigger the cooldown (read-only / informational). */
-  private static readonly NO_COOLDOWN = new Set(['help', 'stats', 'queue', 'nowplaying', 'perms', 'viz', 'invite']);
+  /** Commands that never trigger the cooldown (read-only / informational / song intake). */
+  private static readonly NO_COOLDOWN = new Set([
+    'help',
+    'stats',
+    'queue',
+    'nowplaying',
+    'perms',
+    'viz',
+    'invite',
+    'play',
+    'insert',
+  ]);
+  /** Durable per-guild queue for typed song requests (persisted across restarts). */
+  private songRequests = new SongRequestQueue();
+  private songRequestsLoaded = false;
+  private songRequestWorkers = new Set<string>();
+  private songRequestNotice = new Map<
+    string,
+    {
+      channelId: string;
+      message: Promise<Message | null>;
+      queued: number;
+      added: number;
+      failed: number;
+    }
+  >();
   /** Since this bot process started. */
   private startedAt = Date.now();
   /** Cumulative slash + prefix commands handled. */
@@ -2494,6 +2520,8 @@ export class DiscordBot {
       // seamless restart resume) run at boot instead of waiting for the first
       // event in that guild.
       for (const g of this.client.guilds.cache.values()) this.sessions.get(g.id);
+      // Resume any song requests that were still waiting when the bot stopped.
+      this.resumePendingSongRequests();
       // Re-arm AMOK 9000's voice ears for guilds that had `V@h listen on`
       // before the last restart — otherwise the feature silently stays off.
       this.restoreWeaselVoiceState();
@@ -3549,13 +3577,23 @@ export class DiscordBot {
           );
         } else if (!query) {
           await interaction.editReply('Give a track name/link, or attach an audio/video file.');
-        } else if (isUrlPlayInput(query)) {
-          const tracks = await resolvePlayInput(query);
-          const isPlaylist = tracks.length > 1;
-          if (this.userQueueMode(s) === 'insert' || isPlaylist) await this.insertToQueue(interaction, tracks);
-          else await this.addToQueue(interaction, tracks);
         } else {
-          await this.presentSearch(interaction, query);
+          const pos = await this.enqueueSongRequest(
+            {
+              guildId: interaction.guildId ?? '',
+              channelId: interaction.channelId ?? '',
+              userId: interaction.user.id,
+              username: interaction.user.username,
+              query,
+              kind: 'play',
+            },
+            interaction.channel ?? undefined,
+          );
+          await interaction.editReply(
+            pos > 1
+              ? `📝 Queued — ${pos} song requests waiting; I'll add them in order as I go.`
+              : '🔎 Queued — adding your song now…',
+          );
         }
         break;
       }
@@ -3563,8 +3601,22 @@ export class DiscordBot {
       case 'insert': {
         const query = interaction.options.getString('query', true);
         await interaction.deferReply();
-        const tracks = await resolvePlayInput(query);
-        await this.insertToQueue(interaction, tracks, isUrlPlayInput(query) ? undefined : query);
+        const pos = await this.enqueueSongRequest(
+          {
+            guildId: interaction.guildId ?? '',
+            channelId: interaction.channelId ?? '',
+            userId: interaction.user.id,
+            username: interaction.user.username,
+            query,
+            kind: 'insert',
+          },
+          interaction.channel ?? undefined,
+        );
+        await interaction.editReply(
+          pos > 1
+            ? `📝 Queued to play next — ${pos} song requests waiting.`
+            : '🔎 Queued to play next — adding your song now…',
+        );
         break;
       }
 
@@ -5433,6 +5485,241 @@ export class DiscordBot {
     this.commandsRun++;
   }
 
+  // ---- Durable song-request intake ----
+
+  private songRequestFile(): string {
+    return path.join(config.dataDir, 'song-requests.json');
+  }
+
+  private loadSongRequests(): void {
+    if (this.songRequestsLoaded) return;
+    this.songRequestsLoaded = true;
+    try {
+      const raw = readFileSync(this.songRequestFile(), 'utf8');
+      this.songRequests.load(JSON.parse(raw));
+      if (this.songRequests.size > 0) {
+        console.log(`[discord] restored ${this.songRequests.size} pending song request(s)`);
+      }
+    } catch {
+      /* no pending requests yet (or unreadable file) */
+    }
+  }
+
+  private persistSongRequests(): void {
+    try {
+      mkdirSync(config.dataDir, { recursive: true });
+      writeJsonAtomicSync(this.songRequestFile(), this.songRequests.all());
+    } catch (err) {
+      console.warn(`[discord] could not persist song requests: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  /** Resume pending song requests after a restart once the client is ready. */
+  private resumePendingSongRequests(): void {
+    this.loadSongRequests();
+    const guilds = new Set(this.songRequests.all().map((r) => r.guildId));
+    for (const guildId of guilds) this.kickSongRequestWorker(guildId);
+  }
+
+  private async requestChannel(
+    channelId: string,
+    provided?: unknown,
+  ): Promise<{ send: (payload: unknown) => Promise<Message> } | null> {
+    if (provided && typeof (provided as { send?: unknown }).send === 'function') {
+      return provided as { send: (payload: unknown) => Promise<Message> };
+    }
+    if (!channelId) return null;
+    const ch = await this.client.channels.fetch(channelId).catch(() => null);
+    if (ch && 'send' in ch && typeof (ch as unknown as { send?: unknown }).send === 'function') {
+      return ch as unknown as { send: (payload: unknown) => Promise<Message> };
+    }
+    return null;
+  }
+
+  /**
+   * Capture a typed song request immediately, persist it, acknowledge the first
+   * request in a burst with one short message, and process per guild in order.
+   * Returns the request's 1-based position within that guild.
+   */
+  private async enqueueSongRequest(
+    info: Omit<SongRequestItem, 'id' | 'createdAt'>,
+    channel?: unknown,
+  ): Promise<number> {
+    this.loadSongRequests();
+    const item: SongRequestItem = {
+      ...info,
+      id: randomBytes(6).toString('hex'),
+      createdAt: Date.now(),
+    };
+    const position = this.songRequests.enqueue(item);
+    this.persistSongRequests();
+    this.noteSongRequestQueued(item, channel);
+    this.kickSongRequestWorker(item.guildId);
+    return position;
+  }
+
+  private noteSongRequestQueued(item: SongRequestItem, channel?: unknown): void {
+    const existing = this.songRequestNotice.get(item.guildId);
+    if (existing && existing.channelId === item.channelId) {
+      existing.queued++;
+      return;
+    }
+    const pending = this.songRequests.pendingForGuild(item.guildId);
+    const entry = {
+      channelId: item.channelId,
+      message: Promise.resolve(null as Message | null),
+      queued: 1,
+      added: 0,
+      failed: 0,
+    };
+    entry.message = (async () => {
+      try {
+        const ch = await this.requestChannel(item.channelId, channel);
+        if (!ch) return null;
+        return await ch.send({
+          content:
+            `📝 Queued song request${pending === 1 ? '' : `s (${pending} waiting)`} — ` +
+            "I'll keep adding them in order, so keep typing.",
+        });
+      } catch {
+        return null;
+      }
+    })();
+    this.songRequestNotice.set(item.guildId, entry);
+  }
+
+  private kickSongRequestWorker(guildId: string): void {
+    if (this.songRequestWorkers.has(guildId)) return;
+    this.songRequestWorkers.add(guildId);
+    void (async () => {
+      try {
+        for (;;) {
+          const req = this.songRequests.nextForGuild(guildId);
+          if (!req) break;
+          let ok = false;
+          let failure = '';
+          try {
+            await this.processSongRequest(req);
+            ok = true;
+          } catch (err) {
+            failure = err instanceof Error ? err.message : String(err);
+            console.warn(`[discord] song request failed for "${req.query}": ${failure}`);
+          }
+          // Persist after the attempt (at-least-once across crashes; the queue
+          // de-duplicates against tracks already waiting anyway).
+          this.persistSongRequests();
+          this.noteSongRequestResult(guildId, req, ok, failure);
+        }
+      } finally {
+        this.songRequestWorkers.delete(guildId);
+        if (this.songRequests.pendingForGuild(guildId) > 0) this.kickSongRequestWorker(guildId);
+        else this.finishSongRequestNotice(guildId);
+      }
+    })();
+  }
+
+  private noteSongRequestResult(guildId: string, req: SongRequestItem, ok: boolean, failure: string): void {
+    const entry = this.songRequestNotice.get(guildId);
+    if (entry) {
+      if (ok) entry.added++;
+      else entry.failed++;
+    }
+    if (ok) return;
+    const friendly = /Received one or more errors|fetch failed|ENOTFOUND|ETIMEDOUT|ECONNRESET|EAI_AGAIN/i.test(failure)
+      ? 'Network hiccup reaching Discord/YouTube — try that song again.'
+      : failure;
+    void (async () => {
+      try {
+        const ch = await this.requestChannel(req.channelId);
+        if (!ch) return;
+        await ch.send({
+          content: `❌ Couldn't add \`${truncate(req.query, 60)}\`: ${truncate(friendly, 180)}`,
+          ...(req.messageId ? { reply: { messageReference: req.messageId, failIfNotExists: false } } : {}),
+        });
+      } catch {
+        /* channel gone or rate-limited */
+      }
+    })();
+  }
+
+  private finishSongRequestNotice(guildId: string): void {
+    const entry = this.songRequestNotice.get(guildId);
+    if (!entry) return;
+    this.songRequestNotice.delete(guildId);
+    void (async () => {
+      try {
+        const msg = await entry.message;
+        if (!msg) return;
+        const text =
+          entry.failed > 0
+            ? `✅ Song requests processed — ${entry.added} added, ${entry.failed} couldn't be added.`
+            : `✅ Song requests processed — ${entry.added} added.`;
+        const edited = await msg.edit({ content: text, embeds: [], components: [] });
+        const t = setTimeout(() => void edited.delete().catch(() => {}), 8000);
+        t.unref?.();
+      } catch {
+        /* message deleted or channel gone */
+      }
+    })();
+  }
+
+  private async processSongRequest(req: SongRequestItem): Promise<void> {
+    const ch = await this.requestChannel(req.channelId);
+    if (!ch) throw new Error('the channel no longer exists');
+    let guild: Guild | null = this.client.guilds.cache.get(req.guildId) ?? null;
+    if (!guild && req.guildId) {
+      guild = await this.client.guilds.fetch(req.guildId).catch(() => null);
+    }
+    let member: GuildMember | null = null;
+    if (guild) {
+      member = await guild.members.fetch(req.userId).catch(() => null);
+    }
+    const send = (payload: unknown): Promise<Message> => {
+      const body = (typeof payload === 'string' ? { content: payload } : payload) as Record<string, unknown>;
+      const withReply = req.messageId
+        ? { ...body, reply: { messageReference: req.messageId, failIfNotExists: false } }
+        : body;
+      return ch.send(withReply);
+    };
+    // A Message-shaped target so the existing queue/search helpers (which reply
+    // through message.reply and resolve the member's voice channel) work even
+    // after a restart, when the original Message object is gone.
+    const target = {
+      id: req.messageId ?? req.id,
+      guildId: req.guildId || null,
+      channelId: req.channelId,
+      author: { id: req.userId, username: req.username, bot: false },
+      member,
+      guild,
+      inGuild: () => Boolean(guild),
+      reply: (payload: unknown) => send(payload),
+    } as unknown as Message;
+    const s = this.sessionFor(req.guildId);
+    const run = async (): Promise<void> => {
+      if (req.kind === 'insert') {
+        const tracks = await resolvePlayInput(req.query);
+        await this.insertToQueueMsg(target, tracks, isUrlPlayInput(req.query) ? undefined : req.query);
+        return;
+      }
+      if (isUrlPlayInput(req.query)) {
+        const tracks = await resolvePlayInput(req.query);
+        const isPlaylist = tracks.length > 1;
+        if (this.userQueueMode(s) === 'insert' || isPlaylist) await this.insertToQueueMsg(target, tracks);
+        else await this.addToQueueMsg(target, tracks);
+        return;
+      }
+      await this.presentSearch(target, req.query, true);
+    };
+    const before = s.queue.getSnapshot().tracks.length;
+    try {
+      await run();
+    } catch (err) {
+      if (!isTransientNetError(err) || s.queue.getSnapshot().tracks.length !== before) throw err;
+      await new Promise((r) => setTimeout(r, 800));
+      await run();
+    }
+  }
+
   // ---- Prefix commands (V@…) ----
 
   private async handleMessageCommand(message: Message): Promise<void> {
@@ -5518,43 +5805,36 @@ export class DiscordBot {
             break;
           }
           if (!args) return void (await message.reply('Usage: `V@p <track name or link>` — or attach a file'));
-          await this.withAck(message, '🔎 Working on it…', async () => {
-            const run = async (): Promise<void> => {
-              if (isUrlPlayInput(args)) {
-                const tracks = await resolvePlayInput(args);
-                // A pasted playlist lands right after the current track, like
-                // V@insert, instead of behind everything already queued. A
-                // single request does the same while a playlist is still
-                // queued (see userQueueMode) so it is not a whole playlist
-                // away; with a normal queue it keeps the usual tail placement.
-                const isPlaylist = tracks.length > 1;
-                if (this.userQueueMode(s) === 'insert' || isPlaylist) await this.insertToQueueMsg(message, tracks);
-                else await this.addToQueueMsg(message, tracks);
-              } else {
-                await this.presentSearch(message, args);
-              }
-            };
-            const before = s.queue.getSnapshot().tracks.length;
-            try {
-              await run();
-            } catch (err) {
-              // A transient network blip shouldn't lose the command — retry once,
-              // unless the first attempt already changed the queue (no double-add).
-              if (!isTransientNetError(err) || s.queue.getSnapshot().tracks.length !== before) throw err;
-              await new Promise((r) => setTimeout(r, 800));
-              await run();
-            }
-          });
+          await this.enqueueSongRequest(
+            {
+              guildId: message.guildId ?? '',
+              channelId: message.channelId,
+              messageId: message.id,
+              userId: message.author.id,
+              username: message.author.username,
+              query: args,
+              kind: 'play',
+            },
+            message.channel,
+          );
           break;
         }
 
         case 'i':
         case 'insert': {
           if (!args) return void (await message.reply('Usage: `V@i <track name or link>`'));
-          await this.withAck(message, '🔎 Working on it…', async () => {
-            const tracks = await resolvePlayInput(args);
-            await this.insertToQueueMsg(message, tracks, isUrlPlayInput(args) ? undefined : args);
-          });
+          await this.enqueueSongRequest(
+            {
+              guildId: message.guildId ?? '',
+              channelId: message.channelId,
+              messageId: message.id,
+              userId: message.author.id,
+              username: message.author.username,
+              query: args,
+              kind: 'insert',
+            },
+            message.channel,
+          );
           break;
         }
 
@@ -10048,7 +10328,11 @@ export class DiscordBot {
     return EW.isAutoActive(s.endlessWave) || s.queue.hasQueuedPlaylist() ? 'insert' : 'queue';
   }
 
-  private async presentSearch(target: Message | ChatInputCommandInteraction, query: string): Promise<void> {
+  private async presentSearch(
+    target: Message | ChatInputCommandInteraction,
+    query: string,
+    queued = false,
+  ): Promise<void> {
     let candidates: ResolvedTrack[] = [];
     const isMsg = 'author' in target;
     // Spotify search first (best metadata); on ANY failure (no account, quota,
@@ -10083,7 +10367,7 @@ export class DiscordBot {
       if (insert) await this.insertToQueue(target as ChatInputCommandInteraction, [best]);
       else await this.addToQueue(target as ChatInputCommandInteraction, [best]);
     }
-    if (candidates.length === 1) return;
+    if (candidates.length === 1 || queued) return;
 
     const token = randomBytes(6).toString('hex');
     const userId = isMsg ? (target as Message).author.id : (target as ChatInputCommandInteraction).user.id;
