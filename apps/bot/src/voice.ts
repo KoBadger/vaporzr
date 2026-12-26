@@ -581,11 +581,15 @@ export class VoiceManager implements AudioTransport {
   private static readonly KEEPALIVE_ARM_MS = 60;
   /** Silence cadence while cushioning a gap (one player tick). */
   private static readonly KEEPALIVE_TICK_MS = 20;
+  /** Frames written at once when the player first runs dry (buffer vs timer jitter). */
+  private static readonly KEEPALIVE_BURST_FRAMES = 5;
   /** Hard stop: longer than this is a real outage, not a hand-off gap. */
   private static readonly KEEPALIVE_MAX_MS = 3_000;
   private keepAliveTimer: NodeJS.Timeout | null = null;
   /** When the current cushioned gap started (0 = not cushioning). */
   private keepAliveSince = 0;
+  /** True once silence has started filling this gap (keep a lead until PCM returns). */
+  private keepAlivePrimed = false;
   /**
    * True while the PCM feed's stdout is paused because the mix stream's
    * writable buffer is full (see PlaybackController.attachSpotifyPcm). The
@@ -863,7 +867,9 @@ export class VoiceManager implements AudioTransport {
             // is the moment the mix stream stops being playable.
             if (this.expectingPcm) {
               console.warn(
-                '[voice] audio player went Idle while PCM was expected — the mix stream is no longer playing',
+                '[voice] audio player went Idle while PCM was expected — the mix stream is no longer playing' +
+                  ` (cushion=${this.keepAliveTimer ? 'armed' : 'off'}, backpressured=${this.feedBackpressured}, ` +
+                  `lastChunk=${this.lastChunkAt ? Date.now() - this.lastChunkAt : 'never'}ms)`,
               );
             }
             this.stream = null;
@@ -3100,6 +3106,7 @@ export class VoiceManager implements AudioTransport {
     if (this.keepAliveTimer) clearTimeout(this.keepAliveTimer);
     this.keepAliveTimer = null;
     this.keepAliveSince = 0;
+    this.keepAlivePrimed = false;
   }
 
   /**
@@ -3114,6 +3121,7 @@ export class VoiceManager implements AudioTransport {
     this.keepAliveTimer = null;
     if (!this.expectingPcm || this.paused || !this.hasLiveStream()) {
       this.keepAliveSince = 0;
+      this.keepAlivePrimed = false;
       return;
     }
     // Backpressure pauses the resampler's stdout while the mix stream is full
@@ -3131,11 +3139,12 @@ export class VoiceManager implements AudioTransport {
       // A real outage, not a hand-off gap: stop cushioning and let the player
       // fall Idle so the orphan path rebuilds the feed (unchanged recovery).
       this.keepAliveSince = 0;
+      this.keepAlivePrimed = false;
       return;
     }
     const state = this.player?.state.status;
     if (state === AudioPlayerStatus.Playing || state === AudioPlayerStatus.Buffering) {
-      // Only write once the player has actually run out: @discordjs/voice
+      // Only start once the player has actually run out: @discordjs/voice
       // reads one Opus frame per tick and counts consecutive empty reads. While
       // frames are still queued (normal 100 ms resampler chunk cadence, or a
       // backpressured stream) missedFrames is 0 and silence would be an
@@ -3145,9 +3154,16 @@ export class VoiceManager implements AudioTransport {
       const missed = (this.player?.state as unknown as { missedFrames?: number } | undefined)?.missedFrames;
       const starving = state === AudioPlayerStatus.Buffering || (missed ?? 1) > 0;
       const stream = this.stream;
-      // 20 ms of 48 kHz stereo s16 silence.
-      if (starving && stream && !stream.writableEnded && stream.writable) {
-        const ok = stream.write(Buffer.alloc(20 * 192));
+      if ((starving || this.keepAlivePrimed) && stream && !stream.writableEnded && stream.writable) {
+        // On the first dry tick write a short burst, not a single 20 ms frame:
+        // the player stops after 5 empty ticks, and event-loop stalls during
+        // track handoffs (YouTube resolves, device calls) routinely delayed the
+        // 20 ms timer long enough to miss them — the player then went Idle and
+        // the rebuilt stream skipped. Once primed, keep one frame per tick
+        // flowing regardless of missedFrames until real PCM returns.
+        const frames = this.keepAlivePrimed ? 1 : VoiceManager.KEEPALIVE_BURST_FRAMES;
+        this.keepAlivePrimed = true;
+        const ok = stream.write(Buffer.alloc(20 * 192 * frames));
         if (!ok) this.feedBackpressured = true;
       }
     }

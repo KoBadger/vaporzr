@@ -349,8 +349,8 @@ describe('Spotify feed supervisor', () => {
     ).startCrossfade(queue.getCurrentTrack()!.uri, nextTrack, 3000);
 
     // The blend was armed far from the end (position 30s of 180s), so the
-    // short fade starts now — at 900ms, not the full 3s window.
-    expect(fade.ms).toBe(900);
+    // short fade starts now — at 350ms, not the full 3s window.
+    expect(fade.ms).toBe(350);
     expect(fade.cb).toBeTypeOf('function');
   });
 
@@ -364,10 +364,10 @@ describe('Spotify feed supervisor', () => {
     ).startCrossfade(queue.getCurrentTrack()!.uri, nextTrack, 2500);
 
     // Nothing fades yet: the outgoing tail stays at full level until the
-    // last 900ms, so the room does not hear the song die 2.5s early.
+    // last 350ms, so the room does not hear the song die 2.5s early.
     expect(fade.cb).toBeNull();
-    vi.advanceTimersByTime(1600);
-    expect(fade.ms).toBe(900);
+    vi.advanceTimersByTime(2200);
+    expect(fade.ms).toBe(350);
     expect(fade.cb).toBeTypeOf('function');
   });
 
@@ -618,8 +618,8 @@ describe('Spotify feed supervisor', () => {
     };
     const track = queue.getCurrentTrack()!;
     // Half-speed stretch: 1200 ms of bridge audio covers 600 ms of content. The
-    // 1600 ms content pre-roll would want 3200 ms played, but the head minus
-    // the 500 ms fade reserve caps it at 700 ms played (350 ms of content).
+    // 6000 ms content pre-roll would want 12 s played, but the head minus the
+    // 500 ms fade reserve caps it at 700 ms played (350 ms of content).
     internal.pendingBridge = { uri: track.uri, pcm: Buffer.alloc(60 * 3840), startMs: 0, ratio: 0.5 };
     internal.startBridgeFor(track);
     expect(internal.bridgePreRollContentMs).toBe(350);
@@ -770,7 +770,7 @@ describe('Spotify feed supervisor', () => {
     // bridge fades over to it. The pre-roll means Spotify's own audio is ready
     // (and queued) before the bridge reaches it.
     internal.armBridge();
-    for (let i = 0; i < 30 && internal.bridgePcm !== null; i++) {
+    for (let i = 0; i < 70 && internal.bridgePcm !== null; i++) {
       (ff.stdout as EventEmitter).emit('data', spotifyChunk);
       vi.advanceTimersByTime(100);
     }
@@ -823,22 +823,23 @@ describe('Spotify feed supervisor', () => {
       return buf;
     };
     const at = (pcm: Buffer, ms: number, lenMs: number): Buffer => pcm.subarray(ms * 48 * 4, (ms + lenMs) * 48 * 4);
-    // 20 s of "the song", indexed by content ms. Bridge head = content
-    // 8000..14000 (startMs 8000, ratio 1); the device was asked to start at
-    // 8000+1600=9600, but its first queued frames are the previous track's
-    // 400 ms tail still flushing through the pipeline — so the queue head is
-    // really content 9200 and the true correction is -400 ms.
-    const song = signal(20_000 * 48, 12345);
+    // 24 s of "the song", indexed by content ms. Bridge head = content
+    // 8000..18000 (startMs 8000, ratio 1); with the 6000 ms content pre-roll
+    // the device is asked to start at 14000, but its first queued frames are
+    // the previous track's 400 ms tail still flushing through the pipeline —
+    // so the first matching content is offset by 400 ms and the true
+    // correction is -400 ms.
+    const song = signal(24_000 * 48, 12345);
     const tail = signal(400 * 48, 999);
-    const deviceStream = Buffer.concat([tail, at(song, 9600, 4000)]);
+    const deviceStream = Buffer.concat([tail, at(song, 14_000, 8000)]);
 
-    internal.pendingBridge = { uri: track.uri, pcm: Buffer.from(at(song, 8000, 6000)), startMs: 8000, ratio: 1 };
+    internal.pendingBridge = { uri: track.uri, pcm: Buffer.from(at(song, 8000, 10_000)), startMs: 8000, ratio: 1 };
     internal.startBridgeFor(track);
     internal.attachSpotifyPcm(ff);
     internal.armBridge();
 
     let sent = 0;
-    for (let i = 0; i < 40 && internal.bridgePcm !== null; i++) {
+    for (let i = 0; i < 140 && internal.bridgePcm !== null; i++) {
       const chunk = deviceStream.subarray(sent, sent + 19_200);
       sent += chunk.length;
       (ff.stdout as EventEmitter).emit('data', Buffer.from(chunk));

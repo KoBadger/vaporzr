@@ -59,10 +59,12 @@ describe('VoiceManager starvation cushion', () => {
     vi.advanceTimersByTime(60); // arm delay elapsed, gap still open
     vi.advanceTimersByTime(100); // five player ticks would have stopped it
     expect(writes.length).toBeGreaterThan(1);
-    for (const b of writes.slice(1)) {
-      expect(b.length).toBe(20 * 192); // 20 ms of 48 kHz stereo s16
-      expect(b.every((byte) => byte === 0)).toBe(true);
-    }
+    const silence = writes.slice(1);
+    // First dry tick writes a 100 ms burst to ride out timer/event-loop jitter,
+    // then one 20 ms frame per tick while the gap stays open.
+    expect(silence[0].length).toBe(5 * 20 * 192);
+    for (const b of silence.slice(1)) expect(b.length).toBe(20 * 192);
+    for (const b of silence) expect(b.every((byte) => byte === 0)).toBe(true);
   });
 
   it('does not inject silence while the player is still reading queued frames', () => {
@@ -75,7 +77,9 @@ describe('VoiceManager starvation cushion', () => {
     state.missedFrames = 1; // now the player really ran dry
     vi.advanceTimersByTime(40);
     expect(writes.length).toBeGreaterThan(1);
-    for (const b of writes.slice(1)) expect(b.length).toBe(20 * 192);
+    const silence = writes.slice(1);
+    expect(silence[0].length).toBe(5 * 20 * 192);
+    for (const b of silence.slice(1)) expect(b.length).toBe(20 * 192);
   });
 
   it('does not cushion while the feed stdout is paused for stream backpressure', () => {
@@ -90,10 +94,10 @@ describe('VoiceManager starvation cushion', () => {
     v.setFeedBackpressured(false);
     vi.advanceTimersByTime(40);
     expect(writes.length).toBeGreaterThan(1);
-    for (const b of writes.slice(1)) {
-      expect(b.length).toBe(20 * 192);
-      expect(b.every((byte) => byte === 0)).toBe(true);
-    }
+    const silence = writes.slice(1);
+    expect(silence[0].length).toBe(5 * 20 * 192);
+    for (const b of silence.slice(1)) expect(b.length).toBe(20 * 192);
+    for (const b of silence) expect(b.every((byte) => byte === 0)).toBe(true);
   });
 
   it('cushion silence that hits a full stream also backs off', () => {
