@@ -74,30 +74,50 @@ async function egressIp(proxy: string, family: 4 | 6): Promise<string> {
 async function mediaFetch(url: string, init: RequestInit): Promise<Response> {
   // A stalled socket used to hang downloadToTempFile's promise forever (the
   // playback path has MEDIA_REQUEST_TIMEOUT_MS; this one had none).
-  const withTimeout: RequestInit = init.signal ? init : { ...init, signal: AbortSignal.timeout(30_000) };
-  if (!/googlevideo\.com\//.test(url)) return safeFetch(url, withTimeout);
+  const outer = init.signal as AbortSignal | null | undefined;
+  const requestInit = (): RequestInit => ({
+    ...init,
+    signal: outer ? AbortSignal.any([outer, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000),
+  });
+  if (!/googlevideo\.com\//.test(url)) return safeFetch(url, requestInit());
   const mintedIp = decodeURIComponent(/[?&]ip=([^&]+)/.exec(url)?.[1] ?? '');
   const family: 4 | 6 = mintedIp.includes(':') ? 6 : 4;
   const hops = youtubeProxyHops();
-  let route: string | null = null;
+  let matched: string | null = null;
   if (mintedIp) {
     for (const candidate of [...hops, '']) {
       const ip = await egressIp(candidate, family);
       if (ip && ip === mintedIp) {
-        route = candidate;
+        matched = candidate;
         break;
       }
     }
   }
-  // No route matched (the URL names no IP, or the minting hop is gone): prefer
-  // the first configured hop, else go direct. A 403 afterwards is survivable —
-  // the caller refreshes the URL, which re-resolves through whatever works now.
-  if (route === null) route = hops[0] ?? '';
-  try {
-    return await fetchViaProxy(url, route, withTimeout);
-  } catch {
-    return fetch(url, withTimeout);
+  // Same bounded route pass as VoiceManager.mediaFetch: a matched/minted route
+  // can still be wrong (rotating exits); try every hop and direct before
+  // giving up so a fallback-minted URL is downloaded through its own exit.
+  const candidates: string[] = [];
+  const addCandidate = (candidate: string): void => {
+    if (!candidates.includes(candidate)) candidates.push(candidate);
+  };
+  if (matched !== null) addCandidate(matched);
+  for (const hop of hops) addCandidate(hop);
+  addCandidate('');
+
+  let lastRes: Response | null = null;
+  let lastErr: unknown = null;
+  for (const route of candidates) {
+    if (outer?.aborted) break;
+    try {
+      const res = await fetchViaProxy(url, route, requestInit());
+      if (res.ok || res.status === 416) return res;
+      lastRes = res;
+    } catch (err) {
+      lastErr = err;
+    }
   }
+  if (lastRes) return lastRes;
+  throw lastErr instanceof Error ? lastErr : new Error('media fetch failed');
 }
 
 async function downloadOnce(url: string, file: string, maxBytes: number): Promise<number> {
