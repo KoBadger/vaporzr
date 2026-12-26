@@ -626,6 +626,58 @@ describe('Spotify feed supervisor', () => {
     expect(internal.bridgeSpotifyStartMs).toBe(350);
   });
 
+  it('crossfade handoff: ensures a live mix stream before the bridge starts feeding', async () => {
+    const { controller, queue, voice } = build({ playerLive: false });
+    const order: string[] = [];
+    (voice.startStream as ReturnType<typeof vi.fn>).mockImplementation(() => {
+      order.push('startStream');
+    });
+    (voice.feedPcm as ReturnType<typeof vi.fn>).mockImplementation(() => {
+      order.push('feedPcm');
+      return true;
+    });
+    const internal = controller as unknown as {
+      pendingBridge: { uri: string; pcm: Buffer; startMs: number; ratio: number } | null;
+      stopAmbient(): void;
+      applyAudioFx(): void;
+      startSpotifyFeed(): void;
+      resolveSpotifyDevice(): Promise<{ id: string; name: string; viaLibrespot: boolean } | null>;
+      playOnDevice(id: string, uri: string, pos: number): Promise<boolean>;
+      scheduleEnd(durationMs: number, positionMs: number): void;
+      schedulePreload(durationMs: number, positionMs: number): void;
+      startSpotifyProgress(): void;
+    };
+    const track = queue.getCurrentTrack()!;
+    internal.pendingBridge = { uri: track.uri, pcm: Buffer.alloc(200 * 3840), startMs: 0, ratio: 1 };
+    vi.spyOn(internal, 'stopAmbient').mockImplementation(() => {});
+    vi.spyOn(internal, 'applyAudioFx').mockImplementation(() => {});
+    let rebuilt = false;
+    vi.spyOn(internal, 'startSpotifyFeed').mockImplementation(() => {
+      order.push('startSpotifyFeed');
+      if (!rebuilt) {
+        rebuilt = true;
+        voice.startStream();
+      }
+    });
+    vi.spyOn(internal, 'resolveSpotifyDevice').mockResolvedValue({
+      id: 'go-librespot',
+      name: 'Vaporzr',
+      viaLibrespot: true,
+    });
+    vi.spyOn(internal, 'playOnDevice').mockResolvedValue(true);
+    vi.spyOn(internal, 'scheduleEnd').mockImplementation(() => {});
+    vi.spyOn(internal, 'schedulePreload').mockImplementation(() => {});
+    vi.spyOn(internal, 'startSpotifyProgress').mockImplementation(() => {});
+
+    await controller.play();
+    vi.advanceTimersByTime(40);
+
+    // The stream must be rebuilt BEFORE the bridge's first 20 ms slice, or
+    // those slices hit a null stream and are dropped (heard as a handoff skip).
+    expect(order.indexOf('startStream')).toBeGreaterThanOrEqual(0);
+    expect(order.indexOf('startStream')).toBeLessThan(order.indexOf('feedPcm'));
+  });
+
   it('crossfade handoff: starts go-librespot at the blend offset instead of a late seek', async () => {
     const { controller, queue, librespot } = build({});
     const backend = librespot as unknown as SpotifyBackend & {
