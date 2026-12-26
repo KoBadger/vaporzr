@@ -1050,9 +1050,12 @@ export class PlaybackController {
     const pickUrl = (): string | undefined =>
       this.streamCache.get(next.uri)?.streamUrl ?? (next.source === 'local' ? next.filePath : undefined);
     let url = pickUrl();
-    // streamCache may still be resolving from the prefetch kicked above â€” give
-    // it up to 45 s (well inside a track's remaining time; give up on skips).
-    for (let i = 0; !url && i < 45 && fresh(); i++) {
+    // streamCache may still be resolving from the prefetch kicked above. Proxied
+    // resolves routinely take 10-30 s and can fail through a whole anti-bot
+    // rotation before landing (the 45 s cap used to give up seconds before the
+    // URL arrived, leaving quick cuts bridgeless). Poll for up to 10 min — the
+    // loop is unref'd and aborts the moment the plan goes stale.
+    for (let i = 0; !url && i < 600 && fresh(); i++) {
       await new Promise<void>((r) => {
         const t = setTimeout(r, 1000);
         t.unref?.();
@@ -1123,6 +1126,40 @@ export class PlaybackController {
           startMs: 0,
           ratio: pr.ratio,
         };
+      }
+      if (!this.pendingBridge && bridgeMs > 0) {
+        // No ready head: share the in-flight pre-render decode, or decode live
+        // from the cached URL (same bounded race the blend path uses). Without
+        // a bridge the quick cut fades into librespot's load silence — and the
+        // player goes Idle at the start (2026-12-26 "Fresh" handoff).
+        const raceDecode = async (decode: Promise<Buffer | null>): Promise<Buffer | null> => {
+          const timeout = new Promise<null>((r) => {
+            const t = setTimeout(() => r(null), 2500);
+            t.unref?.();
+          });
+          return Promise.race([decode, timeout]);
+        };
+        const task = this.preRenderTask;
+        let head: Buffer | null = null;
+        let ratio = tempoMatchRatio(outMeta.tempo, inMeta.tempo);
+        if (task && task.uri === next.uri && task.xfadeMs === xfadeMs && task.decode) {
+          head = await raceDecode(task.decode);
+          ratio = task.ratio;
+        }
+        if (!head) {
+          const url = await this.resolveBlendUrl(outgoingUri, next);
+          if (url && this.nextIsStill(outgoingUri, next)) {
+            head = await raceDecode(this.voice.decodeHeadPcm(url, bridgeMs, ratio));
+          }
+        }
+        if (head && head.length >= PlaybackController.BRIDGE_SLICE_BYTES && this.nextIsStill(outgoingUri, next)) {
+          this.pendingBridge = {
+            uri: next.uri,
+            pcm: head.subarray(0, Math.min(head.length, Math.round(bridgeMs * 192))),
+            startMs: 0,
+            ratio,
+          };
+        }
       }
       const quickMs = Math.min(xfadeMs, 900);
       if (this.trackContentUri === outgoingUri && durMs > 0) {
