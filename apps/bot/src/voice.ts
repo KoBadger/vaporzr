@@ -584,7 +584,7 @@ export class VoiceManager implements AudioTransport {
   /** Frames written at once when the player first runs dry (buffer vs timer jitter). */
   private static readonly KEEPALIVE_BURST_FRAMES = 5;
   /** Hard stop: longer than this is a real outage, not a hand-off gap. */
-  private static readonly KEEPALIVE_MAX_MS = 3_000;
+  private static readonly KEEPALIVE_MAX_MS = 10_000;
   private keepAliveTimer: NodeJS.Timeout | null = null;
   /** When the current cushioned gap started (0 = not cushioning). */
   private keepAliveSince = 0;
@@ -1217,6 +1217,11 @@ export class VoiceManager implements AudioTransport {
     this.applyVolumeToResource();
   }
 
+  /** Unmixed milliseconds of queued overlay (crossfade head / SFX) still in the buffer. */
+  getSfxOverlayRemainingMs(): number {
+    return this.sfxBuffer && this.sfxBuffer.length > 0 ? Math.ceil(this.sfxBuffer.length / 192) : 0;
+  }
+
   /** Arm/disarm the "audio expected" watchdog, set by the playback feed. */
   setExpectingPcm(expected: boolean): void {
     this.expectingPcm = expected;
@@ -1225,6 +1230,14 @@ export class VoiceManager implements AudioTransport {
       // A freshly armed feed has produced nothing yet — the short stall window
       // applies until the first chunk lands.
       this.everGotPcm = false;
+      // Start the starvation cushion clock even when no PCM has arrived yet:
+      // otherwise a feed rebuilt into silence had no keepalive at all.
+      if (!this.paused && this.hasLiveStream() && !this.keepAliveTimer) {
+        this.keepAliveTimer = setTimeout(() => this.keepAliveTick(), VoiceManager.KEEPALIVE_ARM_MS);
+        this.keepAliveTimer.unref?.();
+      }
+    } else {
+      this.clearKeepAlive();
     }
     this.stallWarnings = 0;
   }
@@ -3232,5 +3245,9 @@ export class VoiceManager implements AudioTransport {
     this.paused = false;
     this.clearIdleTimer();
     this.player?.unpause();
+    if (this.expectingPcm && !this.keepAliveTimer && this.hasLiveStream()) {
+      this.keepAliveTimer = setTimeout(() => this.keepAliveTick(), VoiceManager.KEEPALIVE_ARM_MS);
+      this.keepAliveTimer.unref?.();
+    }
   }
 }

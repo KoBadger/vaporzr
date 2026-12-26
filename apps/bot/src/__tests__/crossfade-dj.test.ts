@@ -91,10 +91,12 @@ describe('DJ crossfade enhancements (key clash, pre-render, local tempo)', () =>
       pendingBridge: { uri: string; startMs: number } | null;
       preRenderTask: unknown;
       streamCache: Map<string, { streamUrl: string }>;
+      streamCacheAt: Map<string, number>;
     };
     internal.preRenderTask = null;
     // Give the next track a decodable stream so ONLY the key clash prevents a blend.
     internal.streamCache.set(next.uri, { streamUrl: 'https://example.com/clash-head.m4a' });
+    internal.streamCacheAt.set(next.uri, Date.now());
     await internal.startCrossfade(cur.uri, next, 3000);
 
     expect(voice.queueSfxPcm).not.toHaveBeenCalled();
@@ -125,12 +127,14 @@ describe('DJ crossfade enhancements (key clash, pre-render, local tempo)', () =>
       startCrossfade(outUri: string | null, n: TrackInfo, ms: number): Promise<void>;
       pendingXfadeSeekMs: number;
       streamCache: Map<string, { streamUrl: string }>;
+      streamCacheAt: Map<string, number>;
       prerenderHead(o: string, n: TrackInfo, ms: number, gen: number): Promise<void>;
       nextIsStill(o: string | null, n: TrackInfo): boolean;
     };
     // Stub nextIsStill via real queue state (cur is current and next follows it).
     vi.spyOn(internal, 'nextIsStill').mockReturnValue(true);
     internal.streamCache.set(next.uri, { streamUrl: 'https://example.com/head.m4a' });
+    internal.streamCacheAt.set(next.uri, Date.now());
 
     await internal.prerenderHead(cur.uri, next, 3000, internal.preRenderGen);
     expect(internal.preRenderedHead).not.toBeNull();
