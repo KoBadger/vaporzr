@@ -2254,6 +2254,20 @@ export class PlaybackController {
     } else {
       this.resetContentClock();
     }
+    // The bridge starts feeding BEFORE resolveSpotifyDevice() and
+    // startSpotifyFeed() finish. If the player/stream went Idle at the outgoing
+    // track's end, the later startSpotifyFeed() rebuilds the mix stream ~60 ms
+    // into the bridge and drops its head — "audio player went Idle while PCM
+    // was expected" + "PCM feed arrived with no active stream" followed by an
+    // orphan rebuild (2026-12-26 handoffs). Make the raw feed live FIRST so the
+    // bridge never writes into a stream that is about to be torn down.
+    if (
+      this.pendingBridge?.uri === current.uri &&
+      (current.source ?? 'spotify') === 'spotify' &&
+      (!this.voice.isRawFeedActive() || !(this.voice.isPlayerLive?.() ?? true))
+    ) {
+      this.startSpotifyFeed();
+    }
     // If the crossfade decoded a bridge for this track, start it NOW: the gap
     // it covers begins here (the outgoing tail is at its end), not after the
     // Spotify device round-trips. It is a no-op for every other source.
