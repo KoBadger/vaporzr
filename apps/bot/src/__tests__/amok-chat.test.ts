@@ -21,18 +21,6 @@ let saved: Record<string, string | undefined>;
 
 beforeEach(() => {
   saved = {};
-  for (const key of ENV_KEYS) {
-    saved[key] = process.env[key];
-    delete process.env[key];
-  }
-  delete process.env.OPENROUTER_API_KEY;
-  delete process.env.OPENAI_API_KEY;
-  delete process.env.CLOUDFLARE_API_TOKEN;
-  delete process.env.CLOUDFLARE_ACCOUNT_ID;
-});
-
-afterEach(() => {
-  vi.unstubAllGlobals();
   for (const key of [
     ...ENV_KEYS,
     'OPENROUTER_API_KEY',
@@ -40,12 +28,16 @@ afterEach(() => {
     'CLOUDFLARE_API_TOKEN',
     'CLOUDFLARE_ACCOUNT_ID',
   ] as const) {
-    if (key in saved) {
-      if (saved[key] === undefined) delete process.env[key];
-      else process.env[key] = saved[key];
-    } else {
-      delete process.env[key as string];
-    }
+    saved[key] = process.env[key];
+    delete process.env[key];
+  }
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  for (const key of Object.keys(saved) as Array<keyof typeof saved>) {
+    if (saved[key] === undefined) delete process.env[key];
+    else process.env[key] = saved[key];
   }
 });
 
@@ -129,5 +121,40 @@ describe('askAmokRich on the OpenRouter chain', () => {
 
     expect(AMOK_OFFLINE_LINES).toContain(result.text);
     expect(result.queueQueries).toEqual([]);
+  });
+});
+
+describe('Cloudflare refusal retry and HAL register', () => {
+  it('sends the HAL register examples with the system prompt', async () => {
+    process.env.AMOK_PROVIDER = 'cloudflare';
+    process.env.CLOUDFLARE_ACCOUNT_ID = 'acct-test';
+    process.env.CLOUDFLARE_API_TOKEN = 'cf-test';
+    const calls: Array<{ body: { messages: Array<{ role: string; content: string }> } }> = [];
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      calls.push({ body: JSON.parse(String(init.body)) });
+      return new Response(JSON.stringify({ result: { response: 'I am here.' } }), { status: 200 });
+    });
+    await askAmokRich('are you there', { scopeId: 'g1', userId: 'u1' });
+    expect(calls[0]!.body.messages[0]!.content).toContain('Examples of register');
+  });
+
+  it('retries a refusal on the alternate Cloudflare model', async () => {
+    process.env.AMOK_PROVIDER = 'cloudflare';
+    process.env.CLOUDFLARE_ACCOUNT_ID = 'acct-test';
+    process.env.CLOUDFLARE_API_TOKEN = 'cf-test';
+    const urls: string[] = [];
+    vi.stubGlobal('fetch', async (url: string) => {
+      urls.push(String(url));
+      const first = urls.length === 1;
+      const content = first ? "I'm sorry, but I can't help with that." : 'That playlist is a war crime against tempo.';
+      return new Response(JSON.stringify({ result: { response: content } }), { status: 200 });
+    });
+
+    const result = await askAmokRich('roast @dave', { scopeId: 'g1', userId: 'u1' });
+
+    expect(result.text).toBe('That playlist is a war crime against tempo.');
+    expect(urls).toHaveLength(2);
+    expect(urls[0]).toContain('llama-3.3-70b-instruct-fp8-fast');
+    expect(urls[1]).toContain('mistral-small-3.1-24b-instruct');
   });
 });
