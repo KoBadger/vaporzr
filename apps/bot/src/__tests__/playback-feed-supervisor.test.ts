@@ -824,14 +824,14 @@ describe('Spotify feed supervisor', () => {
     };
     const at = (pcm: Buffer, ms: number, lenMs: number): Buffer => pcm.subarray(ms * 48 * 4, (ms + lenMs) * 48 * 4);
     // 24 s of "the song", indexed by content ms. Bridge head = content
-    // 8000..18000 (startMs 8000, ratio 1); with the 6000 ms content pre-roll
-    // the device is asked to start at 14000, but its first queued frames are
+    // 8000..18000 (startMs 8000, ratio 1); with the 5000 ms content pre-roll
+    // the device is asked to start at 13000, but its first queued frames are
     // the previous track's 400 ms tail still flushing through the pipeline —
     // so the first matching content is offset by 400 ms and the true
     // correction is -400 ms.
     const song = signal(24_000 * 48, 12345);
     const tail = signal(400 * 48, 999);
-    const deviceStream = Buffer.concat([tail, at(song, 14_000, 8000)]);
+    const deviceStream = Buffer.concat([tail, at(song, 13_000, 8000)]);
 
     internal.pendingBridge = { uri: track.uri, pcm: Buffer.from(at(song, 8000, 10_000)), startMs: 8000, ratio: 1 };
     internal.startBridgeFor(track);

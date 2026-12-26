@@ -335,19 +335,19 @@ export class PlaybackController {
    */
   private static readonly BRIDGE_LEAD_MS = 200;
   /** How much incoming head to keep for covering the Spotify start. */
-  private static readonly BRIDGE_MAX_MS = 9_000;
+  private static readonly BRIDGE_MAX_MS = 12_000;
   /** Default native content covered by the bridge before Spotify takes over. */
-  private static readonly BRIDGE_PREROLL_MS = 6_000;
+  private static readonly BRIDGE_PREROLL_MS = 5_000;
   /** Fade applied when Spotify's own PCM takes over. */
   private static readonly BRIDGE_FADE_MS = 300;
   /** Spotify PCM to have buffered before starting the bridgeâ†’Spotify fade. */
   private static readonly BRIDGE_FADE_TRIGGER_BYTES = 100 * 192;
   /** Defensive cap on bridgeSpotifyQueue (~2 s): hand over immediately past it. */
-  private static readonly BRIDGE_SONG_BUFFER_MAX_BYTES = 8 * 192_000;
+  private static readonly BRIDGE_SONG_BUFFER_MAX_BYTES = 12 * 192_000;
   /** ± window searched when measuring the device queue's true content offset. */
-  private static readonly BRIDGE_ALIGN_SEARCH_MS = 1_600;
+  private static readonly BRIDGE_ALIGN_SEARCH_MS = 2_000;
   /** Device PCM window correlated against the bridge head (5 ms envelope bins). */
-  private static readonly BRIDGE_ALIGN_WINDOW_MS = 1_600;
+  private static readonly BRIDGE_ALIGN_WINDOW_MS = 2_400;
   /** Queued Spotify PCM required before measuring (minimum envelope window). */
   private static readonly BRIDGE_ALIGN_MIN_BYTES = 480 * 192;
   /** Strong single-segment correlation that stands on its own. */
@@ -1760,9 +1760,12 @@ export class PlaybackController {
    */
   private measureBridgeAlignment(force = false): void {
     if (this.bridgeAlignMeasured || !this.bridgeFullPcm || !this.bridgeArmed) return;
-    if (this.bridgeSpotifyBytes < PlaybackController.BRIDGE_ALIGN_MIN_BYTES) return;
-    // Retry only once more data has arrived (up to the full 1.6 s window);
-    // once the queue depth is stable, keep the first verdict until forced.
+    const minBytes = force
+      ? PlaybackController.BRIDGE_ALIGN_MIN_BYTES
+      : PlaybackController.BRIDGE_ALIGN_WINDOW_MS * 192;
+    if (this.bridgeSpotifyBytes < minBytes) return;
+    // Retry only once more data has arrived (up to the full window); once the
+    // queue depth is stable, keep the verdict until the deadline forces one.
     if (!force && this.bridgeSpotifyBytes < this.bridgeAlignLastTryBytes + 320 * 192) return;
     this.bridgeAlignLastTryBytes = this.bridgeSpotifyBytes;
     const full = this.bridgeFullPcm;
@@ -1822,9 +1825,13 @@ export class PlaybackController {
     // is the full 800 ms window; segment B is its second half — when the queue
     // head is mostly previous-track tail, B (past the tail) can still lock, and
     // agreement between the two is strong evidence on its own.
-    const searchSegment = (segStartBin: number, binCount: number): { delta: number; corr: number } => {
+    const searchSegment = (
+      segStartBin: number,
+      binCount: number,
+    ): { delta: number; corr: number; zeroCorr: number } => {
       let bestDelta = 0;
       let bestCorr = -2;
+      let zeroCorr = -2;
       for (let delta = -searchMs; delta <= searchMs; delta += BIN_MS) {
         let n = 0;
         let sD = 0;
@@ -1856,8 +1863,9 @@ export class PlaybackController {
         const nearTie = corr >= bestCorr - 0.03 && Math.abs(delta) < Math.abs(bestDelta);
         if (corr > bestCorr) bestCorr = corr;
         if (clearWin || nearTie) bestDelta = delta;
+        if (delta === 0) zeroCorr = corr;
       }
-      return { delta: bestDelta, corr: bestCorr };
+      return { delta: bestDelta, corr: bestCorr, zeroCorr };
     };
     const bins = devEnv.length;
     const half = Math.floor(bins / 2);
@@ -1867,17 +1875,23 @@ export class PlaybackController {
     const strong = PlaybackController.BRIDGE_ALIGN_STRONG_CORR;
     const weak = PlaybackController.BRIDGE_ALIGN_AGREE_CORR;
     let chosen: { delta: number; corr: number } | null = null;
+    // A non-zero correction must clearly beat the requested-start prior
+    // (delta 0). On repetitive tracks every beat offset correlates somewhat;
+    // a peak that only edges out delta 0 by noise is a beat alias, not proof
+    // the device started somewhere else.
+    const beatsZero = (s: { corr: number; zeroCorr: number }): boolean =>
+      s.zeroCorr < -1 || s.corr >= s.zeroCorr + 0.08;
     if (agree && Math.min(segA.corr, segB.corr) >= weak) {
       chosen = segA.corr >= segB.corr ? segA : segB;
-    } else if (segA.corr >= strong && segA.corr >= segB.corr + 0.15) {
+    } else if (segA.corr >= strong && segA.corr >= segB.corr + 0.15 && beatsZero(segA)) {
       chosen = segA;
-    } else if (segB.corr >= strong && segB.corr >= segA.corr + 0.15) {
+    } else if (segB.corr >= strong && segB.corr >= segA.corr + 0.15 && beatsZero(segB)) {
       chosen = segB;
-    } else if (segA.corr >= 0.45 && segA.corr >= segB.corr) {
+    } else if (segA.corr >= 0.45 && segA.corr >= segB.corr + 0.05 && beatsZero(segA)) {
       // Full-window correlation is strong enough on its own; the half-window
       // segment can lock onto a beat-alias peak and disagree.
       chosen = segA;
-    } else if (segB.corr >= 0.45 && segB.corr > segA.corr) {
+    } else if (segB.corr >= 0.45 && segB.corr > segA.corr + 0.05 && beatsZero(segB)) {
       chosen = segB;
     }
     const fmt = (c: number): string => (c > -1 ? c.toFixed(2) : 'n/a');
@@ -1923,10 +1937,11 @@ export class PlaybackController {
       } else if (force) {
         // Last chance before the bridge runs out: commit the requested device
         // start position so the handover uses the normal fade/drain path
-        // instead of cutting the bridge and flushing a backlog.
+        // instead of cutting the bridge and flushing a backlog. Prefer delta 0
+        // when the evidence is weak/periodic instead of applying an alias.
         this.bridgeAlignMeasured = true;
         console.log(
-          `[playback] crossfade bridge: alignment still inconclusive at bridge end (segments ${fmt(segA.corr)} @ ${segA.delta}ms, ${fmt(segB.corr)} @ ${segB.delta}ms) ` +
+          `[playback] crossfade bridge: alignment still inconclusive at bridge end (segments ${fmt(segA.corr)} @ ${segA.delta}ms, ${fmt(segB.corr)} @ ${segB.delta}ms, zero ${fmt(segA.zeroCorr)}) ` +
             `— using requested device start position`,
         );
       } else if (!this.bridgeAlignInconclusiveLogged) {
