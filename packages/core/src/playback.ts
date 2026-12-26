@@ -108,6 +108,29 @@ function clampPcm(v: number): number {
   return Math.max(-32768, Math.min(32767, Math.round(v)));
 }
 
+/**
+ * RMS energy envelope of 48 kHz stereo Int16 PCM in fixed-size frame bins
+ * (240 frames = 5 ms by default). Used to correlate the device queue against
+ * the bridge head: energy envelopes survive different encodes/mastering that
+ * defeat sample-level matching, while still locking tempo-matched content.
+ */
+function pcmEnvelope(pcm: Buffer, startFrame: number, frames: number, binFrames = 240): Float64Array {
+  const bins = Math.max(0, Math.floor(frames / binFrames));
+  const out = new Float64Array(bins);
+  for (let b = 0; b < bins; b++) {
+    const base = (startFrame + b * binFrames) * 4;
+    let sum = 0;
+    for (let f = 0; f < binFrames; f++) {
+      const i = base + f * 4;
+      const l = pcm.readInt16LE(i);
+      const r = pcm.readInt16LE(i + 2);
+      sum += (l * l + r * r) / 2;
+    }
+    out[b] = Math.sqrt(sum / binFrames);
+  }
+  return out;
+}
+
 /** How long before a track ends we re-resolve the next one. The early warm in
  *  schedulePreload normally has it done already; this is the backstop for a
  *  track queued mid-play, so it must outlast a slow proxied resolve. */
@@ -284,6 +307,21 @@ export class PlaybackController {
    * constant depth and the content clock exact.
    */
   private bridgeDraining = false;
+  /**
+   * The full decoded bridge head (the same buffer `bridgePcm` subarrays into),
+   * kept so the device queue can be MEASURed against it at the switch. The
+   * queue head's assumed content position (device start + preRoll) is only a
+   * request: the FIFO/resampler pipeline still holds up to ~1 s of the previous
+   * track's tail, the decoder has priming, and the YouTube match may not start
+   * exactly where the Spotify track does. Any of those shifts the first queued
+   * frame by hundreds of ms — heard as the incoming song stopping abruptly and
+   * repeating (2026-12-26). Correlation finds the true offset instead.
+   */
+  private bridgeFullPcm: Buffer | null = null;
+  /** True once `measureBridgeAlignment` has run for this bridge (pass or fall back). */
+  private bridgeAlignMeasured = false;
+  /** Measured queue-head correction in ms (actual minus assumed); 0 when inconclusive. */
+  private bridgeAlignOffsetMs = 0;
   /** 20 ms of 48 kHz stereo s16. */
   private static readonly BRIDGE_SLICE_BYTES = 3_840;
   /**
@@ -302,6 +340,14 @@ export class PlaybackController {
   private static readonly BRIDGE_FADE_TRIGGER_BYTES = 100 * 192;
   /** Defensive cap on bridgeSpotifyQueue (~2 s): hand over immediately past it. */
   private static readonly BRIDGE_SONG_BUFFER_MAX_BYTES = 2 * 192_000;
+  /** ± window searched when measuring the device queue's true content offset. */
+  private static readonly BRIDGE_ALIGN_SEARCH_MS = 1_600;
+  /** Device PCM window correlated against the bridge head (5 ms envelope bins). */
+  private static readonly BRIDGE_ALIGN_WINDOW_MS = 800;
+  /** Queued Spotify PCM required before measuring (800 ms of envelope). */
+  private static readonly BRIDGE_ALIGN_MIN_BYTES = 800 * 192;
+  /** Minimum envelope correlation to trust a measured offset over the assumption. */
+  private static readonly BRIDGE_ALIGN_MIN_CORR = 0.6;
   /** Consecutive track-start failures, to avoid silently draining the queue. */
   private playFailures = 0;
   /** Tracks skipped in a row because they could not start (backend down). */
@@ -1482,6 +1528,9 @@ export class PlaybackController {
     if (pb.pcm.length < PlaybackController.BRIDGE_SLICE_BYTES) return;
     this.stopBridge();
     this.bridgePcm = pb.pcm;
+    this.bridgeFullPcm = pb.pcm;
+    this.bridgeAlignMeasured = false;
+    this.bridgeAlignOffsetMs = 0;
     this.bridgeUri = current.uri;
     this.bridgeStartMs = pb.startMs;
     this.bridgeRatio = pb.ratio;
@@ -1637,6 +1686,118 @@ export class PlaybackController {
   }
 
   /**
+   * Measure where the queued Spotify PCM actually sits against the bridge head,
+   * instead of trusting the requested device start position. The first frames
+   * to reach the queue pass through the FIFO reader (500 ms burst budget) and
+   * the resampler, both of which still hold previous-track audio at the switch;
+   * the decoder adds priming; the YouTube match may not start where the Spotify
+   * track does. Any of those shifts the queue head by hundreds of ms while every
+   * counter here insists it is aligned — heard as the incoming song stopping
+   * abruptly and repeating at the hand-over. Envelope correlation between the
+   * queue head and the bridge head (same song, tempo-matched) finds the true
+   * offset; the existing trim/gate logic then aligns on measured truth. Runs
+   * once per bridge, when enough Spotify PCM is queued; falls back to the
+   * assumed position when the match is inconclusive (different edit/master).
+   */
+  private measureBridgeAlignment(): void {
+    if (this.bridgeAlignMeasured || !this.bridgeFullPcm || !this.bridgeArmed) return;
+    if (this.bridgeSpotifyBytes < PlaybackController.BRIDGE_ALIGN_MIN_BYTES) return;
+    const full = this.bridgeFullPcm;
+    const ratio = this.bridgeRatio;
+    const startMs = this.bridgeStartMs;
+    const assumedBase = this.bridgeSpotifyBaseMs;
+    const BIN_MS = 5;
+    const BIN_FRAMES = 240;
+    // Snapshot the first ~800 ms of the queue without consuming it.
+    const devWant = Math.min(this.bridgeSpotifyBytes, PlaybackController.BRIDGE_ALIGN_WINDOW_MS * 192);
+    const dev = Buffer.allocUnsafe(devWant);
+    let written = 0;
+    for (const chunk of this.bridgeSpotifyQueue) {
+      if (written >= devWant) break;
+      const take = Math.min(chunk.length, devWant - written);
+      chunk.copy(dev, written, 0, take);
+      written += take;
+    }
+    const devEnv = pcmEnvelope(dev, 0, Math.floor(devWant / 4), BIN_FRAMES);
+    if (devEnv.length < 160) return; // need the full 800 ms window; retry next tick
+    // Bridge envelope in stretched time over the content range the search needs.
+    const searchMs = PlaybackController.BRIDGE_ALIGN_SEARCH_MS;
+    const loNative = assumedBase - searchMs;
+    const hiNative = assumedBase + searchMs + PlaybackController.BRIDGE_ALIGN_WINDOW_MS;
+    const sLoMs = Math.max(0, (loNative - startMs) / ratio);
+    const sHiMs = Math.min(full.length / 192, (hiNative - startMs) / ratio);
+    const sLoFrame = Math.floor(sLoMs * 48);
+    const sFrames = Math.min(full.length / 4 - sLoFrame, Math.floor((sHiMs - sLoMs) * 48));
+    if (sFrames < BIN_FRAMES * 80) {
+      this.bridgeAlignMeasured = true;
+      console.warn('[playback] crossfade bridge: alignment measurement skipped — bridge head too short');
+      return;
+    }
+    const bridgeEnv = pcmEnvelope(full, sLoFrame, sFrames, BIN_FRAMES);
+    const bridgeBinAt = (nativeMs: number): number => {
+      const stretchedMs = (nativeMs - startMs) / ratio;
+      return Math.floor((stretchedMs - sLoMs) / BIN_MS);
+    };
+    // Search one device segment [segStartBin, segStartBin+binCount) against the
+    // bridge envelope for every candidate actual queue-head position. Segment A
+    // is the full 800 ms window; segment B is its second half — when the queue
+    // head is mostly previous-track tail, A cannot correlate but B (past the
+    // tail) can, and both imply the same actual base.
+    const searchSegment = (segStartBin: number, binCount: number): { delta: number; corr: number } => {
+      let bestDelta = 0;
+      let bestCorr = -2;
+      for (let delta = -searchMs; delta <= searchMs; delta += BIN_MS) {
+        let n = 0;
+        let sD = 0;
+        let sB = 0;
+        let sDD = 0;
+        let sBB = 0;
+        let sDB = 0;
+        for (let j = 0; j < binCount; j++) {
+          const devBin = segStartBin + j;
+          const b = bridgeBinAt(assumedBase + delta + devBin * BIN_MS);
+          if (b < 0 || b >= bridgeEnv.length) continue;
+          const d = devEnv[devBin];
+          const v = bridgeEnv[b];
+          n++;
+          sD += d;
+          sB += v;
+          sDD += d * d;
+          sBB += v * v;
+          sDB += d * v;
+        }
+        if (n < 80) continue;
+        const denom = Math.sqrt(Math.max(0, sDD - (sD * sD) / n) * Math.max(0, sBB - (sB * sB) / n));
+        if (denom <= 0) continue;
+        const corr = (sDB - (sD * sB) / n) / denom;
+        if (corr > bestCorr) {
+          bestCorr = corr;
+          bestDelta = delta;
+        }
+      }
+      return { delta: bestDelta, corr: bestCorr };
+    };
+    const segA = searchSegment(0, 160);
+    const segB = segA.corr >= PlaybackController.BRIDGE_ALIGN_MIN_CORR ? segA : searchSegment(80, 80);
+    const chosen = segA.corr >= segB.corr ? segA : segB;
+    this.bridgeAlignMeasured = true;
+    if (chosen.corr >= PlaybackController.BRIDGE_ALIGN_MIN_CORR) {
+      this.bridgeAlignOffsetMs = chosen.delta;
+      this.bridgeSpotifyBaseMs += chosen.delta;
+      this.bridgeSpotifyInputEndMs += chosen.delta;
+      console.log(
+        `[playback] crossfade bridge: measured alignment ${chosen.delta >= 0 ? '+' : ''}${chosen.delta}ms ` +
+          `(corr ${chosen.corr.toFixed(2)}) — queue head corrected to device content`,
+      );
+    } else {
+      console.log(
+        `[playback] crossfade bridge: alignment measurement inconclusive (best corr ${chosen.corr > -1 ? chosen.corr.toFixed(2) : 'n/a'} at ${chosen.delta}ms) ` +
+          `— using requested device start position`,
+      );
+    }
+  }
+
+  /**
    * The bridgeâ†’Spotify fade finished with the queue head sitting exactly on the
    * bridge frontier. Switch from "bridge plays, Spotify queues" to "queue drains
    * at realtime into the mix stream". The backlog (~preRoll) stays inside
@@ -1647,6 +1808,7 @@ export class PlaybackController {
    */
   private beginSpotifyDrain(): void {
     this.bridgePcm = null;
+    this.bridgeFullPcm = null;
     this.bridgeDraining = true;
     console.log(
       `[playback] crossfade bridge: handed over to Spotify â€” draining ` +
@@ -1700,6 +1862,9 @@ export class PlaybackController {
       if (this.bridgeFedMs >= dueMs) return;
       const frontier = this.bridgeFrontierMs();
       if (this.bridgeArmed) {
+        // Measure the queue head's true content offset before trusting any
+        // alignment arithmetic below (once per bridge, self-gating).
+        this.measureBridgeAlignment();
         // Drop Spotify content the bridge has already covered, and remember
         // where the queued PCM's head sits relative to the bridge frontier.
         if (this.bridgeSpotifyBaseMs < frontier) {
@@ -1717,6 +1882,7 @@ export class PlaybackController {
         const aligned = Math.abs(this.bridgeSpotifyBaseMs - frontier) <= 1.5;
         if (
           this.bridgeFadeLeft === 0 &&
+          this.bridgeAlignMeasured &&
           aligned &&
           this.bridgeSpotifyBytes >= PlaybackController.BRIDGE_FADE_TRIGGER_BYTES
         ) {
@@ -1793,6 +1959,9 @@ export class PlaybackController {
     if (this.bridgeTimer) clearInterval(this.bridgeTimer);
     this.bridgeTimer = null;
     this.bridgePcm = null;
+    this.bridgeFullPcm = null;
+    this.bridgeAlignMeasured = false;
+    this.bridgeAlignOffsetMs = 0;
     this.bridgeDraining = false;
     this.bridgeUri = null;
     this.bridgeFadeLeft = 0;

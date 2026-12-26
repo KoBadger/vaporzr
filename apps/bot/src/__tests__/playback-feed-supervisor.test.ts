@@ -790,6 +790,66 @@ describe('Spotify feed supervisor', () => {
     expect(internal.bridgeSpotifyBytes).toBeGreaterThan(0);
   });
 
+  it('crossfade bridge: measures the device offset instead of trusting the requested start', () => {
+    const { controller, queue, ff } = build({});
+    const internal = controller as unknown as {
+      pendingBridge: { uri: string; pcm: Buffer; startMs: number; ratio: number } | null;
+      startBridgeFor(track: TrackInfo): void;
+      attachSpotifyPcm(child: unknown): void;
+      armBridge(): void;
+      bridgePcm: unknown;
+      bridgeAlignMeasured: boolean;
+      bridgeAlignOffsetMs: number;
+      bridgeDraining: boolean;
+    };
+    const track = queue.getCurrentTrack()!;
+
+    // Deterministic content signal with a strong per-5ms envelope so the
+    // correlation in measureBridgeAlignment has structure to lock onto.
+    const signal = (frames: number, seed: number): Buffer => {
+      const buf = Buffer.alloc(frames * 4);
+      let s = seed >>> 0;
+      let g = 0.4;
+      for (let f = 0; f < frames; f++) {
+        if (f % 240 === 0) {
+          s = (s * 1664525 + 1013904223) >>> 0;
+          g = 0.25 + ((s >>> 9) % 1000) / 1300;
+        }
+        s = (s * 1664525 + 1013904223) >>> 0;
+        const v = Math.round((((s >>> 9) % 24000) - 12000) * g);
+        buf.writeInt16LE(v, f * 4);
+        buf.writeInt16LE(v, f * 4 + 2);
+      }
+      return buf;
+    };
+    const at = (pcm: Buffer, ms: number, lenMs: number): Buffer => pcm.subarray(ms * 48 * 4, (ms + lenMs) * 48 * 4);
+    // 20 s of "the song", indexed by content ms. Bridge head = content
+    // 8000..14000 (startMs 8000, ratio 1); the device was asked to start at
+    // 8000+1600=9600, but its first queued frames are the previous track's
+    // 400 ms tail still flushing through the pipeline — so the queue head is
+    // really content 9200 and the true correction is -400 ms.
+    const song = signal(20_000 * 48, 12345);
+    const tail = signal(400 * 48, 999);
+    const deviceStream = Buffer.concat([tail, at(song, 9600, 4000)]);
+
+    internal.pendingBridge = { uri: track.uri, pcm: Buffer.from(at(song, 8000, 6000)), startMs: 8000, ratio: 1 };
+    internal.startBridgeFor(track);
+    internal.attachSpotifyPcm(ff);
+    internal.armBridge();
+
+    let sent = 0;
+    for (let i = 0; i < 40 && internal.bridgePcm !== null; i++) {
+      const chunk = deviceStream.subarray(sent, sent + 19_200);
+      sent += chunk.length;
+      (ff.stdout as EventEmitter).emit('data', Buffer.from(chunk));
+      vi.advanceTimersByTime(100);
+    }
+
+    expect(internal.bridgeAlignMeasured).toBe(true);
+    expect(Math.abs(internal.bridgeAlignOffsetMs - -400)).toBeLessThanOrEqual(15);
+    expect(internal.bridgeDraining).toBe(true);
+  });
+
   it('content cue: the outgoing handoff fires at the exact content end frame', () => {
     const { controller, voice, fade } = build({});
     const internal = controller as unknown as {
