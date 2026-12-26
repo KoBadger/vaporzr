@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { interleavePlaylists } from '../playlistInterleave.js';
+import { interleavePlaylists, mixCompatibilityCost } from '../playlistInterleave.js';
 
 const tr = (uri: string) => ({ uri });
 const list = (prefix: string, n: number) => Array.from({ length: n }, (_, i) => tr(`${prefix}${i}`));
@@ -57,5 +57,27 @@ describe('interleavePlaylists', () => {
       expect(n).toBeGreaterThanOrEqual(49);
       expect(n).toBeLessThanOrEqual(51);
     }
+  });
+
+  it('keeps the source spread while matching key/tempo/energy between neighbours', () => {
+    const feat = (uri: string, tempo: number, energy: number, key = 0, mode = 1) => ({
+      uri,
+      features: { tempo, energy, key, mode },
+    });
+    // Each source starts with a 128 BPM track, then a distant 60 BPM track,
+    // then a near-128 BPM one. Alternation preserves each source's order (two
+    // huge jumps); compatibility picks the fitting track from that source's
+    // turn instead, while the A/B source slots stay alternating.
+    const a = [feat('a0', 128, 0.5), feat('a1', 60, 0.1), feat('a2', 127, 0.5)];
+    const b = [feat('b0', 128, 0.5), feat('b1', 62, 0.1), feat('b2', 127, 0.5)];
+    const plain = interleavePlaylists([a, b]);
+    const compat = interleavePlaylists([a, b], { orderByCompatibility: true });
+    const total = (xs: typeof plain) => xs.slice(1).reduce((sum, cur, i) => sum + mixCompatibilityCost(xs[i], cur), 0);
+    expect(uris(compat).sort()).toEqual(uris(plain).sort());
+    expect(uris(compat).filter((u) => u.startsWith('a'))).toHaveLength(3);
+    expect(uris(compat).filter((u) => u.startsWith('b'))).toHaveLength(3);
+    // Source alternation unchanged: even slots are A tracks, odd slots B.
+    uris(compat).forEach((u, i) => expect(u.startsWith(i % 2 === 0 ? 'a' : 'b')).toBe(true));
+    expect(total(compat)).toBeLessThan(total(plain));
   });
 });

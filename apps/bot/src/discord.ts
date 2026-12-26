@@ -13109,7 +13109,10 @@ export class DiscordBot {
       if (typeof loaded === 'string') return loaded;
       loadedList.push({ name: loaded.name, tracks: loaded.tracks });
     }
-    const tracks = interleavePlaylists(loadedList.map((l) => l.tracks));
+    const tracks = interleavePlaylists(
+      loadedList.map((l) => l.tracks),
+      { orderByCompatibility: true },
+    );
     if (tracks.length === 0) return '⚠️ Nothing to queue from those playlists.';
     const combinedName = `Mixed: ${loadedList.map((l) => l.name).join(' + ')}`;
     const saved = this.playlists.save(
@@ -13165,7 +13168,7 @@ export class DiscordBot {
     const more = tracks.length > 3 ? ` +${tracks.length - 3} more` : '';
     const sources = loadedList.map((l) => `**${truncate(l.name, 40)}** (${l.tracks.length})`).join(' + ');
     return (
-      `Interleaved mix queued to play next — ${tracks.length} tracks from ${sources} (${head}${more}).` +
+      `Interleaved mix queued to play next — ${tracks.length} tracks from ${sources} (${head}${more}), woven evenly with key/tempo matching.` +
       `${saved.ok ? ` Saved as “${truncate(combinedName, 60)}”.` : ''}` +
       `${failed ? `\n⚠️ ${failed}` : ''}\n🎚️ ${xfadeSec.toFixed(1)}s blends on${crossfadeChanged ? ' (enabled for the mix)' : ''} — ` +
       '`V@crossfade <2–15>` to change length. Run it again with more playlists to keep extending the mix.'
@@ -13314,7 +13317,12 @@ export class DiscordBot {
     const upcoming = snap.tracks
       .slice(Math.max(0, snap.currentIndex + 1))
       .map(({ current: _current, index: _index, ...t }) => t as TrackInfo);
-    const existingUpcoming = upcoming.map((t) => ({ ...t, source: t.source as ResolvedTrack['source'] }));
+    const featuresByUri = new Map((state?.tracks ?? []).map((t) => [t.uri, t.features]));
+    const existingUpcoming = upcoming.map((t) => ({
+      ...t,
+      features: (t as { features?: unknown }).features ?? featuresByUri.get(t.uri) ?? null,
+      source: t.source as ResolvedTrack['source'],
+    }));
     const newQueuedLists = loadedList.map((l) =>
       l.tracks.slice(0, 100).map((t) => ({
         ...t,
@@ -13328,6 +13336,7 @@ export class DiscordBot {
     const interleaveOpts = {
       maxPerList: Math.max(100, existingUpcoming.length),
       maxTotal: Math.max(500, existingUpcoming.length + newCap),
+      orderByCompatibility: true,
     };
     const mergedQueued = existingUpcoming.length
       ? (interleavePlaylists([existingUpcoming, ...newQueuedLists], interleaveOpts) as typeof existingUpcoming)
@@ -13397,7 +13406,7 @@ export class DiscordBot {
       `[mix] extended interleaved mix (${combinedName}) with ${newNames.join(' + ')} for ${addedBy} — ${replaced} upcoming tracks`,
     );
     return (
-      `➕ Added ${newNames.map((n) => `**${truncate(n, 40)}**`).join(' + ')} (${addedCount} songs) to the mix — ${replaced} tracks queued ahead, evenly woven.` +
+      `➕ Added ${newNames.map((n) => `**${truncate(n, 40)}**`).join(' + ')} (${addedCount} songs) to the mix — ${replaced} tracks queued ahead, evenly woven with key/tempo matching.` +
       `${saved.ok ? ` Saved as “${truncate(combinedName, 60)}”.` : ''}` +
       `${failed ? `\n⚠️ ${failed}` : ''}\n🎚️ ${xfadeSec.toFixed(1)}s blends on${crossfadeChanged ? ' (enabled for the mix)' : ''}.`
     );

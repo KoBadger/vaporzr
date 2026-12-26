@@ -14,11 +14,66 @@
  * Every list still contributes (when the total budget allows one slot each).
  */
 
+import { camelot, harmonicDistance } from './mix.js';
+
+interface CompatFeatures {
+  energy?: number;
+  tempo?: number;
+  key?: number;
+  mode?: number;
+}
+
+interface CompatTrack {
+  features?: CompatFeatures | null;
+}
+
+/**
+ * Musical fit cost between two tracks: Camelot key proximity first, then tempo
+ * (half/double BPM counts as a match), then energy. Unknown features stay
+ * neutral instead of blocking a pick.
+ */
+export function mixCompatibilityCost(a: CompatTrack, b: CompatTrack): number {
+  const fa = a?.features;
+  const fb = b?.features;
+  if (!fa || !fb) return 0.35;
+  let score = 0;
+  let weight = 0;
+  const ka = typeof fa.key === 'number' ? camelot(fa.key, fa.mode) : null;
+  const kb = typeof fb.key === 'number' ? camelot(fb.key, fb.mode) : null;
+  if (ka && kb) {
+    // Camelot distance: 0 same/relative key, 1 neighbour, up to 6 opposite.
+    score += Math.min(1, harmonicDistance(ka, kb) / 3) * 0.55;
+    weight += 0.55;
+  }
+  if (typeof fa.tempo === 'number' && typeof fb.tempo === 'number' && fa.tempo > 0 && fb.tempo > 0) {
+    const diff = Math.min(
+      Math.abs(fa.tempo - fb.tempo),
+      Math.abs(fa.tempo - fb.tempo * 2),
+      Math.abs(fb.tempo - fa.tempo * 2),
+    );
+    score += Math.min(1, diff / 40) * 0.3;
+    weight += 0.3;
+  }
+  if (typeof fa.energy === 'number' && typeof fb.energy === 'number') {
+    score += Math.min(1, Math.abs(fa.energy - fb.energy)) * 0.15;
+    weight += 0.15;
+  }
+  return weight > 0 ? score / weight : 0.35;
+}
+
 export interface InterleaveOptions {
   /** Max tracks taken from any single playlist (default 100). */
   maxPerList?: number;
   /** Max tracks in the combined result (default 500). */
   maxTotal?: number;
+  /**
+   * Pick the best-fitting remaining track from each source's turn (key/tempo/
+   * energy) instead of keeping every source's original order. Source slots and
+   * proportions are unchanged — only which track fills each slot is chosen.
+   */
+  orderByCompatibility?: boolean;
+  /** Custom transition scorer (lower is better); defaults to key/tempo/energy. */
+  compatibility?: (previous: unknown, candidate: unknown) => number;
 }
 
 export function interleavePlaylists<T extends { uri: string }>(
@@ -76,11 +131,13 @@ export function interleavePlaylists<T extends { uri: string }>(
   }
   if (allocated.length === 1) return [...allocated[0]];
 
-  // Smooth weighted round-robin over the allocated lists.
+  // Smooth weighted round-robin over the allocated lists. First decide WHICH
+  // source gets each slot (this is what guarantees the proportional spread),
+  // then optionally choose which remaining track from that source fills it.
   const weights = allocated.map((l) => l.length);
   const pointers = allocated.map(() => 0);
   const current = allocated.map(() => 0);
-  const result: T[] = [];
+  const slotSources: number[] = [];
   let remaining = allocated.reduce((a, l) => a + l.length, 0);
   while (remaining > 0) {
     let totalW = 0;
@@ -95,8 +152,39 @@ export function interleavePlaylists<T extends { uri: string }>(
     }
     if (best < 0) break;
     current[best] -= totalW;
-    result.push(allocated[best][pointers[best]++]);
+    slotSources.push(best);
+    pointers[best]++;
     remaining--;
+  }
+
+  if (!opts.orderByCompatibility && !opts.compatibility) {
+    const next = allocated.map(() => 0);
+    return slotSources.map((src) => allocated[src][next[src]++]);
+  }
+
+  const combine =
+    opts.compatibility ??
+    ((prev: unknown, cand: unknown) => mixCompatibilityCost(prev as CompatTrack, cand as CompatTrack));
+  const queues = allocated.map((l) => [...l]);
+  const result: T[] = [];
+  let prev: T | null = null;
+  for (const src of slotSources) {
+    const pool = queues[src];
+    if (pool.length === 0) continue;
+    let pick = 0;
+    if (prev) {
+      let bestCost = Infinity;
+      for (let i = 0; i < pool.length; i++) {
+        const cost = combine(prev, pool[i]);
+        if (cost < bestCost - 1e-9) {
+          bestCost = cost;
+          pick = i;
+        }
+      }
+    }
+    const [chosen] = pool.splice(pick, 1);
+    result.push(chosen);
+    prev = chosen;
   }
   return result;
 }
