@@ -83,6 +83,7 @@ import {
   type MixOrder,
   type MixTrack,
 } from '@vaporzr/core/mix';
+import { interleavePlaylists } from '@vaporzr/core/playlistInterleave';
 import { orderByVibe, orderBySonic, SHUFFLE_MODE_LABEL, type ShuffleMode } from '@vaporzr/core/smartShuffle';
 import { cosineEnabled, cosineSimilarScores, cosineSimilarCandidates, cosineRoomFit } from '@vaporzr/core/cosine';
 import { THEMES, themeById } from './themes.js';
@@ -849,7 +850,7 @@ const COMMANDS = [
     .addStringOption((o) =>
       o
         .setName('playlist')
-        .setDescription('Saved playlist or playlist link to mix (V@pl lists saved ones)')
+        .setDescription('Saved playlist/link to mix; join playlists with + to interleave (V@pl lists saved ones)')
         .setRequired(false)
         .setAutocomplete(true),
     )
@@ -4514,6 +4515,18 @@ export class DiscordBot {
             }));
           }
           await interaction.deferReply();
+          const plusNames = playlist
+            .split(/\s+\+\s+/)
+            .map((x) => x.trim())
+            .filter(Boolean);
+          if (plusNames.length >= 2) {
+            await interaction.editReply(
+              await this.queueInterleavedMix(s, interaction.guildId, plusNames, interaction.user.username, () =>
+                this.ensureJoinedForPlayback(interaction, s),
+              ),
+            );
+            break;
+          }
           const loaded = await this.mixLoad(interaction.guildId, playlist);
           if (typeof loaded === 'string') {
             await interaction.editReply(loaded);
@@ -6296,10 +6309,23 @@ export class DiscordBot {
           if (!message.guildId) return void (await message.reply('Must be used in a server.'));
           if (!raw) {
             return void (await message.reply(
-              'Usage: `V@mix <playlist name or link> [flow|harmonic|energy|full|<n>]` for a set, or `V@mix <a> | <b> [seconds]` to blend two tracks.',
+              'Usage: `V@mix <playlist name or link> [flow|harmonic|energy|full|<n>]` for a set, `V@mix <a> + <b> [+ <c>...]` to interleave playlists, or `V@mix <a> | <b> [seconds]` to blend two tracks.',
             ));
           }
           const guildId = message.guildId;
+          const plusNames = raw
+            .split(/\s+\+\s+/)
+            .map((x) => x.trim())
+            .filter(Boolean);
+          if (plusNames.length >= 2) {
+            await this.withAck(message, '🎛️ Building your interleaved mix…', async () => {
+              const reply = await this.queueInterleavedMix(s, guildId, plusNames, message.author.username, () =>
+                this.ensureJoinedForMessage(message, s),
+              );
+              await message.reply(reply);
+            });
+            break;
+          }
           // Split off a trailing mode word/number while keeping spaces in the
           // playlist name (a name that ends in "flow" or "2" still wins as-is).
           const parsed = this.splitMixArgs(guildId, raw);
@@ -12731,6 +12757,78 @@ export class DiscordBot {
     );
   }
 
+  /** Interleave 2+ playlists (proportional spread, capped) and queue the combined sequence next. */
+  private async queueInterleavedMix(
+    s: Session,
+    guildId: string,
+    names: string[],
+    addedBy: string,
+    join: () => Promise<boolean>,
+  ): Promise<string> {
+    const loadedList: { name: string; tracks: MixTrack[] }[] = [];
+    for (const name of names) {
+      const loaded = await this.mixLoad(guildId, name);
+      if (typeof loaded === 'string') return loaded;
+      loadedList.push({ name: loaded.name, tracks: loaded.tracks });
+    }
+    const tracks = interleavePlaylists(loadedList.map((l) => l.tracks));
+    if (tracks.length === 0) return '⚠️ Nothing to queue from those playlists.';
+    const combinedName = `Mixed: ${loadedList.map((l) => l.name).join(' + ')}`;
+    const saved = this.playlists.save(
+      guildId,
+      combinedName,
+      tracks.map((t) => ({
+        uri: t.uri,
+        name: t.name,
+        artists: t.artists,
+        album: t.album,
+        durationMs: t.durationMs,
+        source: t.source,
+        image: t.image,
+      })),
+    );
+    const queued = tracks.map((t) => ({ ...t, source: t.source as ResolvedTrack['source'] }));
+    const failed = await this.playTracks(s, queued, addedBy, join, 'stack');
+    const clusters = clusterTracks(tracks);
+    this.activeMixSources.set(s.guildId, { tracks, clusters, at: Date.now() });
+    const options = [
+      ...clusters.map((c) => ({ value: `c:${c.index}`, label: `${c.emoji} ${c.label}` })),
+      ...MIX_MODE_INFO.map((m) => ({ value: `m:${m.id}`, label: `${m.emoji} ${m.label}` })),
+    ].slice(0, 12);
+    s.queue.setState({
+      activeMix: {
+        sourceName: combinedName.slice(0, 80),
+        label: 'Interleaved mix',
+        value: 'interleave',
+        startedAt: Date.now(),
+        options,
+      },
+    });
+    let crossfadeChanged = false;
+    if (getCrossfadeMs(s.guildId) <= 0) {
+      const ms = config.crossfadeMs > 0 ? config.crossfadeMs : 6000;
+      const applied = setCrossfadeMs(s.guildId, ms);
+      s.playback.setCrossfade(applied);
+      s.voice.setFadeOut(applied / 1000);
+      crossfadeChanged = true;
+    }
+    s.playback.refreshCrossfadePlan();
+    const xfadeSec = getCrossfadeMs(s.guildId) / 1000;
+    console.log(`[mix] queued interleaved mix (${combinedName}) next for ${addedBy} — ${tracks.length} tracks`);
+    const head = tracks
+      .slice(0, 3)
+      .map((t) => `**${truncate(t.name, 50)}**`)
+      .join(', ');
+    const more = tracks.length > 3 ? ` +${tracks.length - 3} more` : '';
+    const sources = loadedList.map((l) => `**${truncate(l.name, 40)}** (${l.tracks.length})`).join(' + ');
+    return (
+      `Interleaved mix queued to play next — ${tracks.length} tracks from ${sources} (${head}${more}).` +
+      `${saved.ok ? ` Saved as “${truncate(combinedName, 60)}”.` : ''}` +
+      `${failed ? `\n⚠️ ${failed}` : ''}\n🎚️ ${xfadeSec.toFixed(1)}s blends on${crossfadeChanged ? ' (enabled for the mix)' : ''} — ` +
+      '`V@crossfade <2–15>` to change length. Run it again with more playlists to keep extending the mix.'
+    );
+  }
+
   /**
    * Now Playing "jump" chips: bring another vibe group / mix mode up next from
    * the active mix without duplicating tracks that are already queued.
@@ -15463,6 +15561,7 @@ const HELP_CATEGORIES: Array<{ id: string; emoji: string; name: string; blurb: s
       '`<base>/rehearsal` — decks with no voice channel; the mix plays in your tab',
       '`/mix <a> <b>` `V@mix` — crossfade two tracks',
       '`V@mix <playlist name or link> [flow|harmonic|energy|full]` - vibe groups, harmonic order or a full blended set',
+      '`V@mix <playlist> + <playlist> [+ ...]` - interleave playlists proportionally into one combined mix',
       '`/mashup <a> <b>` `V@mashup` — tempo/key-matched blend',
       '`V@mashup list` · `remove` · `edit` · `clear` — mashup queue',
       '`/mashupgame` `V@mg` — vote on stem blends · `/mashups` `V@mh` — winners',

@@ -349,7 +349,7 @@ export class PlaybackController {
   /** Strong single-segment correlation that stands on its own. */
   private static readonly BRIDGE_ALIGN_STRONG_CORR = 0.65;
   /** Weaker correlation accepted only when both segments agree on the offset. */
-  private static readonly BRIDGE_ALIGN_AGREE_CORR = 0.45;
+  private static readonly BRIDGE_ALIGN_AGREE_CORR = 0.25;
   /** Consecutive track-start failures, to avoid silently draining the queue. */
   private playFailures = 0;
   /** Tracks skipped in a row because they could not start (backend down). */
@@ -1465,8 +1465,15 @@ export class PlaybackController {
             const si = (oStart + k - frame) * 4;
             const oi = k * 4;
             if (si < 0 || si + 3 >= mixed.length) continue;
-            mixed.writeInt16LE(clampPcm(seg.readInt16LE(si) + cue.overlay.readInt16LE(oi)), si);
-            mixed.writeInt16LE(clampPcm(seg.readInt16LE(si + 2) + cue.overlay.readInt16LE(oi + 2)), si + 2);
+            // Complementary equal-power: the outgoing side fades out (cos) over
+            // the overlay window while the incoming overlay (already equal-power
+            // faded in when built) rises. Summing both at full level bumped
+            // loudness mid-blend and cut the outgoing tail abruptly at the cue
+            // end — heard as a light skip toward the end of the crossfade.
+            const t = ovFrames > 1 ? Math.min(1, Math.max(0, k / (ovFrames - 1))) : 1;
+            const og = Math.cos((t * Math.PI) / 2);
+            mixed.writeInt16LE(clampPcm(seg.readInt16LE(si) * og + cue.overlay.readInt16LE(oi)), si);
+            mixed.writeInt16LE(clampPcm(seg.readInt16LE(si + 2) * og + cue.overlay.readInt16LE(oi + 2)), si + 2);
           }
           seg = mixed;
         }
@@ -1777,8 +1784,18 @@ export class PlaybackController {
     // different loudness normalization shifts around; log energy keeps the
     // beat structure comparable across encodes (measured live: raw-RMS
     // correlations sat at 0.43-0.66 on real transitions).
+    const devRaw = Float64Array.from(devEnv);
+    const bridgeRaw = Float64Array.from(bridgeEnv);
     for (let i = 0; i < devEnv.length; i++) devEnv[i] = Math.log1p(devEnv[i]);
     for (let i = 0; i < bridgeEnv.length; i++) bridgeEnv[i] = Math.log1p(bridgeEnv[i]);
+    // Onset envelopes: positive log-energy differences (attacks) lock across
+    // encodes where sustained levels do not. Production correlations on log
+    // RMS sat at 0.14-0.66, with agreeing segments (Balcony -495ms) rejected
+    // only on score; onset flux emphasizes exactly the transients that agree.
+    for (let i = devEnv.length - 1; i >= 1; i--) devEnv[i] = Math.max(0, devEnv[i] - devEnv[i - 1]);
+    if (devEnv.length) devEnv[0] = 0;
+    for (let i = bridgeEnv.length - 1; i >= 1; i--) bridgeEnv[i] = Math.max(0, bridgeEnv[i] - bridgeEnv[i - 1]);
+    if (bridgeEnv.length) bridgeEnv[0] = 0;
     const bridgeBinAt = (nativeMs: number): number => {
       const stretchedMs = (nativeMs - startMs) / ratio;
       return Math.floor((stretchedMs - sLoMs) / BIN_MS);
@@ -1849,10 +1866,40 @@ export class PlaybackController {
           `(corr ${fmt(chosen.corr)}, segments ${fmt(segA.corr)}/${fmt(segB.corr)}) — queue head corrected to device content`,
       );
     } else {
-      console.log(
-        `[playback] crossfade bridge: alignment measurement inconclusive (segments ${fmt(segA.corr)} @ ${segA.delta}ms, ${fmt(segB.corr)} @ ${segB.delta}ms) ` +
-          `— using requested device start position`,
-      );
+      // Silence-prefix fallback: when both signals start quiet (decoder priming,
+      // intro silence), aligning the first-audible bins is unambiguous even when
+      // envelope correlation is inconclusive.
+      const firstActive = (env: Float64Array, thr: number): number => {
+        for (let i = 0; i < env.length; i++) if (env[i] > thr) return i;
+        return -1;
+      };
+      const maxOf = (env: Float64Array): number => {
+        let m = 0;
+        for (let i = 0; i < env.length; i++) if (env[i] > m) m = env[i];
+        return m;
+      };
+      const d0 = firstActive(devRaw, maxOf(devRaw) * 0.08);
+      const b0 = firstActive(bridgeRaw, maxOf(bridgeRaw) * 0.08);
+      let silenceDelta: number | null = null;
+      if (d0 >= 20 && b0 >= 20) {
+        const bridgeFirstNative = startMs + (sLoMs + b0 * BIN_MS) * ratio;
+        const delta = Math.round(bridgeFirstNative - (assumedBase + d0 * BIN_MS));
+        if (Math.abs(delta) <= searchMs) silenceDelta = delta;
+      }
+      if (silenceDelta !== null) {
+        this.bridgeAlignOffsetMs = silenceDelta;
+        this.bridgeSpotifyBaseMs += silenceDelta;
+        this.bridgeSpotifyInputEndMs += silenceDelta;
+        console.log(
+          `[playback] crossfade bridge: silence-prefix alignment ${silenceDelta >= 0 ? '+' : ''}${silenceDelta}ms ` +
+            `(device quiet ${d0 * BIN_MS}ms, bridge quiet ${b0 * BIN_MS}ms; segments ${fmt(segA.corr)}/${fmt(segB.corr)}) — queue head corrected to device content`,
+        );
+      } else {
+        console.log(
+          `[playback] crossfade bridge: alignment measurement inconclusive (segments ${fmt(segA.corr)} @ ${segA.delta}ms, ${fmt(segB.corr)} @ ${segB.delta}ms) ` +
+            `— using requested device start position`,
+        );
+      }
     }
   }
 
