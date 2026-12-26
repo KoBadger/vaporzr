@@ -102,7 +102,9 @@ describe('crossfade handoff re-check', () => {
     // A real blend owns the tail, so the outgoing fade-out is suppressed.
     expect(calls.suppressed).toEqual([240_000]);
 
-    await vi.advanceTimersByTimeAsync(WAIT_MS);
+    // The mocked head is 10 ms, so the blend waits xfadeMs - 10 ms more after
+    // the timer fires (an adaptive blend must still END with the track).
+    await vi.advanceTimersByTimeAsync(WAIT_MS + 2500);
 
     expect(calls.blends).toHaveLength(1);
     expect(calls.fades).toEqual([]);
@@ -200,7 +202,8 @@ describe('crossfade handoff re-check', () => {
     // Move a track that is not next: the handoff a -> b is still valid.
     queue.reorderUpcoming(['b', 'd', 'c']);
 
-    await vi.advanceTimersByTimeAsync(WAIT_MS);
+    // Same 10 ms head: advance past the adaptive start delay too.
+    await vi.advanceTimersByTimeAsync(WAIT_MS + 2500);
 
     expect(calls.blends).toHaveLength(1);
     expect(calls.fades).toEqual([]);

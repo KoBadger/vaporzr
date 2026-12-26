@@ -2453,8 +2453,12 @@ export class VoiceManager implements AudioTransport {
   /** Cached undici ProxyAgents, keyed by proxy URL. */
   private proxyAgents = new Map<string, unknown>();
   /** Cached egress IP per route+family (key `${proxy}|${family}`, '' = direct),
-   *  so a googlevideo URL can be matched to the route that actually minted it. */
-  private routeIps = new Map<string, Promise<string>>();
+   *  so a googlevideo URL can be matched to the route that actually minted it.
+   *  Probes carry a short TTL: rotating exits (WARP) change egress IP, and a
+   *  probe older than the URL's minting matched nothing (every head fetch 403'd
+   *  until the caller gave up). */
+  private routeIps = new Map<string, { at: number; promise: Promise<string> }>();
+  private static readonly ROUTE_IP_TTL_MS = 5 * 60_000;
 
   /** fetch() through one specific proxy, reusing a cached ProxyAgent per route. */
   private async fetchViaProxy(url: string, proxy: string, init: RequestInit): Promise<Response> {
@@ -2475,23 +2479,22 @@ export class VoiceManager implements AudioTransport {
    *  `ip=` that a v4-only probe would never match. */
   private routeIp(proxy: string, family: 4 | 6): Promise<string> {
     const key = `${proxy}|${family}`;
-    let pending = this.routeIps.get(key);
-    if (!pending) {
-      pending = (async () => {
-        try {
-          const probeUrl = family === 6 ? 'https://api64.ipify.org' : 'https://api.ipify.org';
-          const res = proxy
-            ? await this.fetchViaProxy(probeUrl, proxy, {
-                signal: AbortSignal.timeout(6000),
-              })
-            : await fetch(probeUrl, { signal: AbortSignal.timeout(6000) });
-          return res.ok ? (await res.text()).trim() : '';
-        } catch {
-          return '';
-        }
-      })();
-      this.routeIps.set(key, pending);
-    }
+    const cached = this.routeIps.get(key);
+    if (cached && Date.now() - cached.at < VoiceManager.ROUTE_IP_TTL_MS) return cached.promise;
+    const pending = (async () => {
+      try {
+        const probeUrl = family === 6 ? 'https://api64.ipify.org' : 'https://api.ipify.org';
+        const res = proxy
+          ? await this.fetchViaProxy(probeUrl, proxy, {
+              signal: AbortSignal.timeout(6000),
+            })
+          : await fetch(probeUrl, { signal: AbortSignal.timeout(6000) });
+        return res.ok ? (await res.text()).trim() : '';
+      } catch {
+        return '';
+      }
+    })();
+    this.routeIps.set(key, { at: Date.now(), promise: pending });
     return pending;
   }
 
@@ -2528,27 +2531,64 @@ export class VoiceManager implements AudioTransport {
           break;
         }
       }
+      if (route === null) {
+        // No cached probe matched: a rotating exit can mint URLs with an IP
+        // newer than the cached probe. Drop the cache and re-probe once before
+        // giving up on an exact match.
+        this.routeIps.clear();
+        for (const candidate of [...hops, '']) {
+          const ip = await this.routeIp(candidate, family);
+          if (ip && ip === mintedIp) {
+            route = candidate;
+            break;
+          }
+        }
+      }
     }
     // No route matched (the URL names no IP, or the minting hop is gone):
     // prefer the first configured hop, else go direct. A 403 here is
     // survivable — the caller refreshes the URL, which re-resolves through
     // whatever route works now.
     if (route === null) route = hops[0] ?? '';
-    if (!route) return fetch(url, opts);
 
-    try {
-      return await this.fetchViaProxy(url, route, opts);
-    } catch (err) {
-      const detail = err instanceof Error ? err.message : err;
-      // Only a URL minted for THIS host can be served directly; anything else is
-      // bound to another exit, so failing fast beats a guaranteed 403 and lets
-      // the refresh path re-resolve instead.
-      if (mintedIp && mintedIp === (await this.routeIp('', family))) {
-        console.warn(`[voice] proxied media fetch failed (${detail}) — retrying direct`);
-        return fetch(url, opts);
+    let res: Response;
+    if (!route) {
+      res = await fetch(url, opts);
+    } else {
+      try {
+        res = await this.fetchViaProxy(url, route, opts);
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : err;
+        // Only a URL minted for THIS host can be served directly; anything else is
+        // bound to another exit, so failing fast beats a guaranteed 403 and lets
+        // the refresh path re-resolve instead.
+        if (mintedIp && mintedIp === (await this.routeIp('', family))) {
+          console.warn(`[voice] proxied media fetch failed (${detail}) — retrying direct`);
+          res = await fetch(url, opts);
+        } else {
+          throw new Error(`proxied media fetch failed (${detail})`);
+        }
       }
-      throw new Error(`proxied media fetch failed (${detail})`);
     }
+    // A 403 means the chosen exit did not mint this URL. One bounded pass over
+    // the other routes (then direct) beats skipping the blend: the head fetch
+    // is what covers librespot's start latency at the next handoff.
+    if (res.status === 403 && mintedIp) {
+      const alternates = [...hops.filter((h) => h !== route), ''];
+      for (const candidate of alternates) {
+        try {
+          const alt = candidate ? await this.fetchViaProxy(url, candidate, opts) : await fetch(url, opts);
+          if (alt.status !== 403) {
+            console.warn(`[voice] media fetch 403 via ${route || 'direct'} — served via ${candidate || 'direct'}`);
+            return alt;
+          }
+        } catch {
+          /* try the next candidate */
+        }
+      }
+      console.warn(`[voice] media fetch 403 on every route for ${url.slice(0, 60)}…`);
+    }
+    return res;
   }
 
   private async fetchHeadIntoStdin(url: string, proc: ChildProcess, maxSourceBytes: number): Promise<void> {
