@@ -344,10 +344,12 @@ export class PlaybackController {
   private static readonly BRIDGE_ALIGN_SEARCH_MS = 1_600;
   /** Device PCM window correlated against the bridge head (5 ms envelope bins). */
   private static readonly BRIDGE_ALIGN_WINDOW_MS = 800;
-  /** Queued Spotify PCM required before measuring (800 ms of envelope). */
+  /** Queued Spotify PCM required before measuring (the full envelope window). */
   private static readonly BRIDGE_ALIGN_MIN_BYTES = 800 * 192;
-  /** Minimum envelope correlation to trust a measured offset over the assumption. */
-  private static readonly BRIDGE_ALIGN_MIN_CORR = 0.6;
+  /** Strong single-segment correlation that stands on its own. */
+  private static readonly BRIDGE_ALIGN_STRONG_CORR = 0.65;
+  /** Weaker correlation accepted only when both segments agree on the offset. */
+  private static readonly BRIDGE_ALIGN_AGREE_CORR = 0.45;
   /** Consecutive track-start failures, to avoid silently draining the queue. */
   private playFailures = 0;
   /** Tracks skipped in a row because they could not start (backend down). */
@@ -1734,6 +1736,12 @@ export class PlaybackController {
       return;
     }
     const bridgeEnv = pcmEnvelope(full, sLoFrame, sFrames, BIN_FRAMES);
+    // Log-domain envelopes: raw RMS is dominated by the loudest hits, which
+    // different loudness normalization shifts around; log energy keeps the
+    // beat structure comparable across encodes (measured live: raw-RMS
+    // correlations sat at 0.43-0.66 on real transitions).
+    for (let i = 0; i < devEnv.length; i++) devEnv[i] = Math.log1p(devEnv[i]);
+    for (let i = 0; i < bridgeEnv.length; i++) bridgeEnv[i] = Math.log1p(bridgeEnv[i]);
     const bridgeBinAt = (nativeMs: number): number => {
       const stretchedMs = (nativeMs - startMs) / ratio;
       return Math.floor((stretchedMs - sLoMs) / BIN_MS);
@@ -1741,8 +1749,8 @@ export class PlaybackController {
     // Search one device segment [segStartBin, segStartBin+binCount) against the
     // bridge envelope for every candidate actual queue-head position. Segment A
     // is the full 800 ms window; segment B is its second half — when the queue
-    // head is mostly previous-track tail, A cannot correlate but B (past the
-    // tail) can, and both imply the same actual base.
+    // head is mostly previous-track tail, B (past the tail) can still lock, and
+    // agreement between the two is strong evidence on its own.
     const searchSegment = (segStartBin: number, binCount: number): { delta: number; corr: number } => {
       let bestDelta = 0;
       let bestCorr = -2;
@@ -1770,28 +1778,42 @@ export class PlaybackController {
         const denom = Math.sqrt(Math.max(0, sDD - (sD * sD) / n) * Math.max(0, sBB - (sB * sB) / n));
         if (denom <= 0) continue;
         const corr = (sDB - (sD * sB) / n) / denom;
-        if (corr > bestCorr) {
-          bestCorr = corr;
-          bestDelta = delta;
-        }
+        // Near-ties resolve toward the assumed position (delta 0): periodic
+        // music produces alias peaks a beat away with nearly equal scores, and
+        // the requested start is the prior when the evidence cannot separate them.
+        const clearWin = corr > bestCorr + 0.03;
+        const nearTie = corr >= bestCorr - 0.03 && Math.abs(delta) < Math.abs(bestDelta);
+        if (corr > bestCorr) bestCorr = corr;
+        if (clearWin || nearTie) bestDelta = delta;
       }
       return { delta: bestDelta, corr: bestCorr };
     };
     const segA = searchSegment(0, 160);
-    const segB = segA.corr >= PlaybackController.BRIDGE_ALIGN_MIN_CORR ? segA : searchSegment(80, 80);
-    const chosen = segA.corr >= segB.corr ? segA : segB;
+    const segB = searchSegment(80, 80);
+    const agree = Math.abs(segA.delta - segB.delta) <= 20;
+    const strong = PlaybackController.BRIDGE_ALIGN_STRONG_CORR;
+    const weak = PlaybackController.BRIDGE_ALIGN_AGREE_CORR;
+    let chosen: { delta: number; corr: number } | null = null;
+    if (agree && Math.min(segA.corr, segB.corr) >= weak) {
+      chosen = segA.corr >= segB.corr ? segA : segB;
+    } else if (segA.corr >= strong && segA.corr >= segB.corr + 0.15) {
+      chosen = segA;
+    } else if (segB.corr >= strong && segB.corr >= segA.corr + 0.15) {
+      chosen = segB;
+    }
     this.bridgeAlignMeasured = true;
-    if (chosen.corr >= PlaybackController.BRIDGE_ALIGN_MIN_CORR) {
+    const fmt = (c: number): string => (c > -1 ? c.toFixed(2) : 'n/a');
+    if (chosen) {
       this.bridgeAlignOffsetMs = chosen.delta;
       this.bridgeSpotifyBaseMs += chosen.delta;
       this.bridgeSpotifyInputEndMs += chosen.delta;
       console.log(
         `[playback] crossfade bridge: measured alignment ${chosen.delta >= 0 ? '+' : ''}${chosen.delta}ms ` +
-          `(corr ${chosen.corr.toFixed(2)}) — queue head corrected to device content`,
+          `(corr ${fmt(chosen.corr)}, segments ${fmt(segA.corr)}/${fmt(segB.corr)}) — queue head corrected to device content`,
       );
     } else {
       console.log(
-        `[playback] crossfade bridge: alignment measurement inconclusive (best corr ${chosen.corr > -1 ? chosen.corr.toFixed(2) : 'n/a'} at ${chosen.delta}ms) ` +
+        `[playback] crossfade bridge: alignment measurement inconclusive (segments ${fmt(segA.corr)} @ ${segA.delta}ms, ${fmt(segB.corr)} @ ${segB.delta}ms) ` +
           `— using requested device start position`,
       );
     }
