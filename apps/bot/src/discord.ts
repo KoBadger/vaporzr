@@ -132,6 +132,9 @@ import { jamJoinLinks, type Bridge } from './bridge.js';
 import { DeckController, stemsKeyFor } from './decks.js';
 import { writeJsonAtomicSync } from '@vaporzr/core/jsonFile';
 import { SongRequestQueue, type SongRequestItem } from '@vaporzr/core/songRequestQueue';
+import { summarizeMixFit } from '@vaporzr/core/mixFit';
+import { rankMixAddSuggestions, recordMixHistory, type MixHistoryEntry } from '@vaporzr/core/mixPairings';
+import { MIX_PLAYLIST_LIMIT, shavePlaylist, shavedPlaylistName } from '@vaporzr/core/playlistShave';
 import { KaraokeNight, karaokeQueueText, stemBackendAvailable } from './karaoke.js';
 import { setMasterKey } from './masterKey.js';
 import { playbackSourceStatus, setPreferYoutube } from './playbackSettings.js';
@@ -1048,6 +1051,11 @@ function isMessageGone(err: unknown): boolean {
 }
 
 /** A queue add the user may still correct ("swap this pick"). */
+interface MixConfirmation {
+  embed: EmbedBuilder;
+  components: ActionRowBuilder<ButtonBuilder>[];
+}
+
 interface SwapRef {
   guildId: string;
   userId: string;
@@ -1109,6 +1117,9 @@ export class DiscordBot {
   private interleavedMixes = new Map<string, { name: string; names: string[]; tracks: MixTrack[] }>();
   /** token -> pending `V@mix add` playlist picker. */
   private pendingMixAdd = new Map<string, { guildId: string; userId: string; createdAt: number }>();
+  /** guildId -> recent combined-mix history for pairing suggestions. */
+  private mixHistory = new Map<string, MixHistoryEntry[]>();
+  private mixHistoryLoaded = false;
   /** token -> pending /skipto picker. */
   private pendingSkipTo = new Map<string, { guildId: string; createdAt: number }>();
   /**
@@ -2964,6 +2975,8 @@ export class DiscordBot {
         }
       } else if (interaction.customId.startsWith('qa:')) {
         await this.handleQueueAdjust(interaction);
+      } else if (interaction.customId.startsWith('mixaddbtn:')) {
+        await this.handleMixAddButton(interaction);
       } else if (interaction.customId.startsWith('roulette:')) {
         await this.handleRouletteButton(interaction);
       } else if (interaction.customId.startsWith('similar:')) {
@@ -4580,8 +4593,10 @@ export class DiscordBot {
               break;
             }
             await interaction.editReply(
-              await this.extendInterleavedMix(s, interaction.guildId, addNames, interaction.user.username, () =>
-                this.ensureJoinedForPlayback(interaction, s),
+              this.mixReplyPayload(
+                await this.extendInterleavedMix(s, interaction.guildId, addNames, interaction.user.username, () =>
+                  this.ensureJoinedForPlayback(interaction, s),
+                ),
               ),
             );
             break;
@@ -4592,8 +4607,10 @@ export class DiscordBot {
             .filter(Boolean);
           if (plusNames.length >= 2) {
             await interaction.editReply(
-              await this.queueInterleavedMix(s, interaction.guildId, plusNames, interaction.user.username, () =>
-                this.ensureJoinedForPlayback(interaction, s),
+              this.mixReplyPayload(
+                await this.queueInterleavedMix(s, interaction.guildId, plusNames, interaction.user.username, () =>
+                  this.ensureJoinedForPlayback(interaction, s),
+                ),
               ),
             );
             break;
@@ -6624,7 +6641,7 @@ export class DiscordBot {
               const reply = await this.extendInterleavedMix(s, guildId, addNames, message.author.username, () =>
                 this.ensureJoinedForMessage(message, s),
               );
-              await message.reply(reply);
+              await message.reply(this.mixReplyPayload(reply));
             });
             break;
           }
@@ -6637,7 +6654,7 @@ export class DiscordBot {
               const reply = await this.queueInterleavedMix(s, guildId, plusNames, message.author.username, () =>
                 this.ensureJoinedForMessage(message, s),
               );
-              await message.reply(reply);
+              await message.reply(this.mixReplyPayload(reply));
             });
             break;
           }
@@ -12900,17 +12917,69 @@ export class DiscordBot {
     return { tracks: mixed, withFeatures: mixed.filter((t) => t.features).length };
   }
 
+  /**
+   * Automatic 100-song shaved copy for oversized playlists. The copy is saved
+   * (or refreshed when the source changed) so future mixes load quickly from
+   * the shaved version instead of resolving every track's features again.
+   */
+  private autoShaveAndSave(
+    guildId: string,
+    sourceName: string,
+    tracks: SavedTrack[],
+  ): { tracks: SavedTrack[]; shavedFrom?: number; shavedName?: string } {
+    if (tracks.length <= MIX_PLAYLIST_LIMIT) return { tracks };
+    const shaved = shavePlaylist(tracks, MIX_PLAYLIST_LIMIT);
+    let target = shavedPlaylistName(sourceName);
+    if (target.trim().toLowerCase() === sourceName.trim().toLowerCase()) {
+      const base = sourceName.trim().replace(/\s*\[100\]$/i, '');
+      target = `${base.slice(0, 44).trimEnd()} [100] mix`;
+    }
+    const existing = this.playlists.get(guildId, target);
+    const same =
+      !!existing &&
+      existing.tracks.length === shaved.length &&
+      existing.tracks.every((t, i) => t.uri === shaved[i].uri);
+    let savedName: string | undefined;
+    if (same) {
+      savedName = existing!.name;
+    } else {
+      const res = this.playlists.save(guildId, target, shaved);
+      if (res.ok) savedName = this.playlists.get(guildId, target)?.name ?? target;
+    }
+    console.log(
+      `[mix] shaved "${sourceName}" ${tracks.length} → ${shaved.length} songs` +
+        `${savedName ? ` (auto-saved as "${savedName}")` : ''}`,
+    );
+    return { tracks: shaved, shavedFrom: tracks.length, shavedName: savedName };
+  }
+
   private async mixLoad(
     guildId: string,
     name: string,
-  ): Promise<{ name: string; tracks: MixTrack[]; withFeatures: number } | string> {
+  ): Promise<
+    | {
+        name: string;
+        tracks: MixTrack[];
+        withFeatures: number;
+        shavedFrom?: number;
+        shavedName?: string;
+      }
+    | string
+  > {
     const pl = this.playlists.get(guildId, name);
     if (pl) {
-      const { tracks, withFeatures } = await this.mixWithFeatures(pl.tracks);
+      const shaved = this.autoShaveAndSave(guildId, pl.name, pl.tracks);
+      const { tracks, withFeatures } = await this.mixWithFeatures(shaved.tracks);
       console.log(
         `[mix] loaded saved playlist "${pl.name}" — ${tracks.length} tracks (${withFeatures} with vibe data)`,
       );
-      return { name: pl.name, tracks, withFeatures };
+      return {
+        name: pl.name,
+        tracks,
+        withFeatures,
+        shavedFrom: shaved.shavedFrom,
+        shavedName: shaved.shavedName,
+      };
     }
     // Any playlist link works too — no need to save it first.
     if (isUrlPlayInput(name)) {
@@ -12925,7 +12994,7 @@ export class DiscordBot {
           ? 'That link is a single track — use `V@p <link>` to play it, or `V@mix <a> | <b>` to blend two tracks.'
           : 'That link had no tracks to mix.';
       }
-      const saved: SavedTrack[] = resolved.map((t) => ({
+      const savedTracks: SavedTrack[] = resolved.map((t) => ({
         uri: t.uri,
         name: t.name,
         artists: t.artists,
@@ -12934,10 +13003,17 @@ export class DiscordBot {
         source: t.source ?? 'spotify',
         image: t.image,
       }));
-      const { tracks, withFeatures } = await this.mixWithFeatures(saved);
       const label = truncate(name.replace(/^https?:\/\//, ''), 58);
+      const shaved = this.autoShaveAndSave(guildId, label, savedTracks);
+      const { tracks, withFeatures } = await this.mixWithFeatures(shaved.tracks);
       console.log(`[mix] loaded link "${label}" — ${tracks.length} tracks (${withFeatures} with vibe data)`);
-      return { name: label, tracks, withFeatures };
+      return {
+        name: label,
+        tracks,
+        withFeatures,
+        shavedFrom: shaved.shavedFrom,
+        shavedName: shaved.shavedName,
+      };
     }
     const names = this.playlists.list(guildId);
     const hint = names.length
@@ -12951,18 +13027,30 @@ export class DiscordBot {
 
   /** Embed + select menu for a loaded mix, shared by text and slash. */
   private mixMenu(
-    loaded: { name: string; tracks: MixTrack[]; withFeatures: number },
+    loaded: {
+      name: string;
+      tracks: MixTrack[];
+      withFeatures: number;
+      shavedFrom?: number;
+      shavedName?: string;
+    },
     token: string,
     clusters: MixCluster[],
   ): { embeds: EmbedBuilder[]; components: ActionRowBuilder<StringSelectMenuBuilder>[] } {
+    const shavedNote =
+      loaded.shavedName && loaded.shavedFrom
+        ? `Shaved ${loaded.shavedFrom} → ${loaded.tracks.length} songs for speed; auto-saved as **${truncate(loaded.shavedName, 50)}**.\n`
+        : '';
     const embed = new EmbedBuilder()
       .setTitle(`🎛️ Mix · ${loaded.name}`)
       .setColor(this.themeColor())
       .setDescription(
         'Pick a vibe group or an ordering mode. Picks play **right after the current song** (ahead of any long queue) and every transition is blended, so you can stack a few in order.\n' +
           `${loaded.withFeatures}/${loaded.tracks.length} tracks had vibe data (played before, or Spotify) — the rest are spread evenly.\n` +
+          shavedNote +
           'The menu stays live for 10 minutes.',
-      );
+      )
+      .addFields({ name: '🎚️ Key/tempo fit', value: truncate(summarizeMixFit(loaded.tracks).text, 1024) });
     for (const c of clusters) {
       embed.addFields({ name: `${c.emoji} ${c.label}`, value: truncate(describeCluster(c), 1024), inline: true });
     }
@@ -13102,12 +13190,17 @@ export class DiscordBot {
     names: string[],
     addedBy: string,
     join: () => Promise<boolean>,
-  ): Promise<string> {
-    const loadedList: { name: string; tracks: MixTrack[] }[] = [];
+  ): Promise<string | MixConfirmation> {
+    const loadedList: { name: string; tracks: MixTrack[]; shavedFrom?: number; shavedName?: string }[] = [];
     for (const name of names) {
       const loaded = await this.mixLoad(guildId, name);
       if (typeof loaded === 'string') return loaded;
-      loadedList.push({ name: loaded.name, tracks: loaded.tracks });
+      loadedList.push({
+        name: loaded.name,
+        tracks: loaded.tracks,
+        shavedFrom: loaded.shavedFrom,
+        shavedName: loaded.shavedName,
+      });
     }
     const tracks = interleavePlaylists(
       loadedList.map((l) => l.tracks),
@@ -13133,6 +13226,10 @@ export class DiscordBot {
       names: loadedList.map((l) => l.name),
       tracks,
     });
+    this.rememberMixPairing(
+      guildId,
+      loadedList.map((l) => l.name),
+    );
     const queued = tracks.map((t) => ({ ...t, source: t.source as ResolvedTrack['source'] }));
     const failed = await this.playTracks(s, queued, addedBy, join, 'stack');
     const clusters = clusterTracks(tracks);
@@ -13167,12 +13264,19 @@ export class DiscordBot {
       .join(', ');
     const more = tracks.length > 3 ? ` +${tracks.length - 3} more` : '';
     const sources = loadedList.map((l) => `**${truncate(l.name, 40)}** (${l.tracks.length})`).join(' + ');
-    return (
+    const shavedNotes = loadedList
+      .filter((l) => l.shavedName && l.shavedFrom)
+      .map(
+        (l) =>
+          `**${truncate(l.name, 30)}** ${l.shavedFrom}→${l.tracks.length} songs, auto-saved as **${truncate(l.shavedName!, 35)}**`,
+      );
+    const text =
       `Interleaved mix queued to play next — ${tracks.length} tracks from ${sources} (${head}${more}), woven evenly with key/tempo matching.` +
       `${saved.ok ? ` Saved as “${truncate(combinedName, 60)}”.` : ''}` +
+      `${shavedNotes.length ? `\n📦 Shaved huge playlist${shavedNotes.length === 1 ? '' : 's'}: ${shavedNotes.join('; ')}.` : ''}` +
       `${failed ? `\n⚠️ ${failed}` : ''}\n🎚️ ${xfadeSec.toFixed(1)}s blends on${crossfadeChanged ? ' (enabled for the mix)' : ''} — ` +
-      '`V@crossfade <2–15>` to change length. Run it again with more playlists to keep extending the mix.'
-    );
+      '`V@crossfade <2–15>` to change length. Tap **Add playlist** or use `V@mix add` to keep extending.';
+    return this.mixConfirmation(guildId, text, tracks);
   }
 
   /**
@@ -13207,6 +13311,176 @@ export class DiscordBot {
     return !!am && (/interleav/i.test(am.label ?? '') || /interleav/i.test(am.value ?? ''));
   }
 
+  private mixHistoryFile(): string {
+    return path.join(config.dataDir, 'mix-history.json');
+  }
+
+  private loadMixHistory(guildId: string): MixHistoryEntry[] {
+    if (!this.mixHistoryLoaded) {
+      this.mixHistoryLoaded = true;
+      try {
+        const raw = JSON.parse(readFileSync(this.mixHistoryFile(), 'utf8')) as Record<string, MixHistoryEntry[]>;
+        if (raw && typeof raw === 'object') {
+          for (const [gid, list] of Object.entries(raw)) {
+            if (Array.isArray(list))
+              this.mixHistory.set(
+                gid,
+                list.filter((e) => e && Array.isArray(e.names)),
+              );
+          }
+        }
+      } catch {
+        /* no mix history yet */
+      }
+    }
+    return this.mixHistory.get(guildId) ?? [];
+  }
+
+  private rememberMixPairing(guildId: string, names: string[]): void {
+    this.loadMixHistory(guildId);
+    const next = recordMixHistory(this.mixHistory.get(guildId) ?? [], names);
+    this.mixHistory.set(guildId, next);
+    try {
+      mkdirSync(config.dataDir, { recursive: true });
+      writeJsonAtomicSync(this.mixHistoryFile(), Object.fromEntries(this.mixHistory));
+    } catch (err) {
+      console.warn(`[mix] could not persist mix history: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  private activeMixNames(guildId: string, sourceName?: string | null): string[] {
+    const state = this.interleavedMixes.get(guildId);
+    if (state?.names?.length) return state.names;
+    const raw = (sourceName ?? '').replace(/^mixed:\s*/i, '').trim();
+    if (!raw) return [];
+    return raw
+      .split(/\s+\+\s+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
+  private mixConfirmation(guildId: string, text: string, tracks: MixTrack[]): MixConfirmation {
+    const fit = summarizeMixFit(tracks);
+    const embed = new EmbedBuilder()
+      .setTitle('🎛️ Combined mix ready')
+      .setDescription(truncate(text, 4000))
+      .addFields({ name: '🎚️ Key/tempo fit', value: truncate(fit.text, 1024) })
+      .setColor(this.themeColor());
+    const components = [
+      new ActionRowBuilder<ButtonBuilder>().addComponents(
+        new ButtonBuilder()
+          .setCustomId(`mixaddbtn:${guildId}`)
+          .setLabel('Add playlist')
+          .setEmoji('➕')
+          .setStyle(ButtonStyle.Primary),
+      ),
+    ];
+    return { embed, components };
+  }
+
+  private mixReplyPayload(
+    result: string | MixConfirmation,
+  ): string | { embeds: EmbedBuilder[]; components: ActionRowBuilder<ButtonBuilder>[] } {
+    return typeof result === 'string' ? result : { embeds: [result.embed], components: result.components };
+  }
+
+  private async handleMixAddButton(interaction: ButtonInteraction): Promise<void> {
+    if (!this.canUse('mix', interaction)) {
+      await interaction
+        .reply({ content: "⛔ You don't have permission to do that.", flags: MessageFlags.Ephemeral })
+        .catch(() => {});
+      return;
+    }
+    const guildId = interaction.customId.slice('mixaddbtn:'.length) || interaction.guildId || '';
+    if (interaction.guildId && guildId !== interaction.guildId) {
+      await interaction
+        .reply({ content: '⌛ That mix button is from another server.', flags: MessageFlags.Ephemeral })
+        .catch(() => {});
+      return;
+    }
+    const built = this.buildMixAddPicker(guildId, interaction.user.id);
+    if (!built.ok) {
+      await interaction.reply({ content: built.content, flags: MessageFlags.Ephemeral }).catch(() => {});
+      return;
+    }
+    await interaction.reply({ ...built.payload, flags: MessageFlags.Ephemeral }).catch(() => {});
+  }
+
+  private buildMixAddPicker(
+    guildId: string,
+    userId: string,
+  ):
+    | { ok: true; payload: { embeds: EmbedBuilder[]; components: ActionRowBuilder<StringSelectMenuBuilder>[] } }
+    | { ok: false; content: string } {
+    if (!this.hasActiveCombinedMix(guildId)) {
+      return {
+        ok: false,
+        content:
+          'No combined mix is active yet — start one with `V@mix <playlist A> + <playlist B>`, then `V@mix add` picks more playlists to weave in.',
+      };
+    }
+    const saved = this.playlists.list(guildId);
+    if (saved.length === 0) {
+      return {
+        ok: false,
+        content: 'No saved playlists yet — save the queue first with `V@save <name>`, or use `V@mix add <link>`.',
+      };
+    }
+    const am = this.sessionFor(guildId).queue.getState().activeMix;
+    const activeNames = this.activeMixNames(guildId, am?.sourceName);
+    const ranked = rankMixAddSuggestions(
+      this.loadMixHistory(guildId),
+      saved.map((p) => p.name),
+      activeNames,
+    );
+    const savedByName = new Map(saved.map((p) => [p.name, p]));
+    const ordered = ranked
+      .map((r) => ({ playlist: savedByName.get(r.name)!, suggestion: r }))
+      .filter((x) => x.playlist);
+    const token = randomBytes(6).toString('hex');
+    this.pendingMixAdd.set(token, { guildId, userId, createdAt: Date.now() });
+    const t = setTimeout(() => this.pendingMixAdd.delete(token), 5 * 60_000);
+    t.unref?.();
+    const shown = ordered.slice(0, 25);
+    const menu = new StringSelectMenuBuilder()
+      .setCustomId(`vzmixadd:${token}`)
+      .setPlaceholder('Pick playlist(s) to add to the mix…')
+      .setMinValues(1)
+      .setMaxValues(Math.min(10, shown.length))
+      .addOptions(
+        shown.map(({ playlist: p, suggestion }) => {
+          const base = `${p.tracks.length} track${p.tracks.length === 1 ? '' : 's'}`;
+          const desc =
+            suggestion.count > 0 && suggestion.pairedWith
+              ? `✨ Often paired with ${truncate(suggestion.pairedWith, 24)} (${suggestion.count}×) · ${base}`
+              : base;
+          return new StringSelectMenuOptionBuilder()
+            .setLabel(truncate(p.name || 'Untitled', 100))
+            .setDescription(truncate(desc, 100))
+            .setValue(p.name);
+        }),
+      );
+    const suggested = shown
+      .filter(({ suggestion }) => suggestion.count > 0 && suggestion.pairedWith)
+      .slice(0, 3)
+      .map(({ playlist }) => `**${truncate(playlist.name, 30)}**`);
+    const desc =
+      'Pick one or more saved playlists. Their songs are woven evenly through what is still upcoming — the current track keeps playing.' +
+      (suggested.length ? `\n✨ Suggested from recent mixes: ${suggested.join(', ')}` : '');
+    return {
+      ok: true,
+      payload: {
+        embeds: [
+          new EmbedBuilder()
+            .setTitle('➕ Add playlists to the mix')
+            .setDescription(truncate(desc, 4000))
+            .setColor(this.themeColor()),
+        ],
+        components: [new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(menu)],
+      },
+    };
+  }
+
   /** Dropdown of saved playlists for `V@mix add` with no names. */
   private async showMixAddPicker(
     target: Message | ChatInputCommandInteraction,
@@ -13214,51 +13488,14 @@ export class DiscordBot {
     userId: string,
   ): Promise<void> {
     const isMsg = 'author' in target;
-    const reply = async (content: string): Promise<void> => {
-      if (isMsg) await (target as Message).reply(content);
-      else await (target as ChatInputCommandInteraction).editReply(content);
-    };
-    if (!this.hasActiveCombinedMix(guildId)) {
-      await reply(
-        'No combined mix is active yet — start one with `V@mix <playlist A> + <playlist B>`, then `V@mix add` picks more playlists to weave in.',
-      );
+    const built = this.buildMixAddPicker(guildId, userId);
+    if (!built.ok) {
+      if (isMsg) await (target as Message).reply(built.content);
+      else await (target as ChatInputCommandInteraction).editReply(built.content);
       return;
     }
-    const saved = this.playlists.list(guildId).slice(0, 25);
-    if (saved.length === 0) {
-      await reply('No saved playlists yet — save the queue first with `V@save <name>`, or use `V@mix add <link>`.');
-      return;
-    }
-    const token = randomBytes(6).toString('hex');
-    this.pendingMixAdd.set(token, { guildId, userId, createdAt: Date.now() });
-    const t = setTimeout(() => this.pendingMixAdd.delete(token), 5 * 60_000);
-    t.unref?.();
-    const menu = new StringSelectMenuBuilder()
-      .setCustomId(`vzmixadd:${token}`)
-      .setPlaceholder('Pick playlist(s) to add to the mix…')
-      .setMinValues(1)
-      .setMaxValues(Math.min(10, saved.length))
-      .addOptions(
-        saved.map((p) =>
-          new StringSelectMenuOptionBuilder()
-            .setLabel(truncate(p.name || 'Untitled', 100))
-            .setDescription(truncate(`${p.tracks.length} track${p.tracks.length === 1 ? '' : 's'}`, 100))
-            .setValue(p.name),
-        ),
-      );
-    const payload = {
-      embeds: [
-        new EmbedBuilder()
-          .setTitle('➕ Add playlists to the mix')
-          .setDescription(
-            'Pick one or more saved playlists. Their songs are woven evenly through what is still upcoming — the current track keeps playing.',
-          )
-          .setColor(this.themeColor()),
-      ],
-      components: [new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(menu)],
-    };
-    if (isMsg) await (target as Message).reply(payload);
-    else await (target as ChatInputCommandInteraction).editReply(payload);
+    if (isMsg) await (target as Message).reply(built.payload);
+    else await (target as ChatInputCommandInteraction).editReply(built.payload);
   }
 
   private async handleMixAddPick(interaction: StringSelectMenuInteraction): Promise<void> {
@@ -13286,7 +13523,10 @@ export class DiscordBot {
       interaction.user.username,
       () => this.ensureJoinedForPlayback(interaction, s),
     );
-    await interaction.editReply({ content: reply, embeds: [], components: [] }).catch(() => {});
+    const payload = this.mixReplyPayload(reply);
+    await interaction
+      .editReply(typeof payload === 'string' ? { content: payload, embeds: [], components: [] } : payload)
+      .catch(() => {});
   }
 
   /**
@@ -13301,12 +13541,17 @@ export class DiscordBot {
     names: string[],
     addedBy: string,
     join: () => Promise<boolean>,
-  ): Promise<string> {
-    const loadedList: { name: string; tracks: MixTrack[] }[] = [];
+  ): Promise<string | MixConfirmation> {
+    const loadedList: { name: string; tracks: MixTrack[]; shavedFrom?: number; shavedName?: string }[] = [];
     for (const name of names) {
       const loaded = await this.mixLoad(guildId, name);
       if (typeof loaded === 'string') return loaded;
-      loadedList.push({ name: loaded.name, tracks: loaded.tracks });
+      loadedList.push({
+        name: loaded.name,
+        tracks: loaded.tracks,
+        shavedFrom: loaded.shavedFrom,
+        shavedName: loaded.shavedName,
+      });
     }
     if (!this.hasActiveCombinedMix(guildId)) {
       return 'No combined mix is active — start one with `V@mix <playlist A> + <playlist B>`.';
@@ -13371,10 +13616,12 @@ export class DiscordBot {
         image: t.image,
       })),
     );
+    const activeNames = this.activeMixNames(guildId, am?.sourceName);
+    this.rememberMixPairing(guildId, [...activeNames, ...newNames]);
     const clusters = clusterTracks(fullCombined);
     this.interleavedMixes.set(guildId, {
       name: combinedName,
-      names: [...previousNames, ...newNames],
+      names: previousNames.length ? [...previousNames, ...newNames] : [...activeNames, ...newNames],
       tracks: fullCombined,
     });
     this.activeMixSources.set(s.guildId, { tracks: fullCombined, clusters, at: Date.now() });
@@ -13402,14 +13649,21 @@ export class DiscordBot {
     s.playback.refreshCrossfadePlan();
     const xfadeSec = getCrossfadeMs(guildId) / 1000;
     const addedCount = loadedList.reduce((n, l) => n + l.tracks.length, 0);
+    const shavedNotes = loadedList
+      .filter((l) => l.shavedName && l.shavedFrom)
+      .map(
+        (l) =>
+          `**${truncate(l.name, 30)}** ${l.shavedFrom}→${l.tracks.length} songs, auto-saved as **${truncate(l.shavedName!, 35)}**`,
+      );
     console.log(
       `[mix] extended interleaved mix (${combinedName}) with ${newNames.join(' + ')} for ${addedBy} — ${replaced} upcoming tracks`,
     );
-    return (
+    const text =
       `➕ Added ${newNames.map((n) => `**${truncate(n, 40)}**`).join(' + ')} (${addedCount} songs) to the mix — ${replaced} tracks queued ahead, evenly woven with key/tempo matching.` +
       `${saved.ok ? ` Saved as “${truncate(combinedName, 60)}”.` : ''}` +
-      `${failed ? `\n⚠️ ${failed}` : ''}\n🎚️ ${xfadeSec.toFixed(1)}s blends on${crossfadeChanged ? ' (enabled for the mix)' : ''}.`
-    );
+      `${shavedNotes.length ? `\n📦 Shaved huge playlist${shavedNotes.length === 1 ? '' : 's'}: ${shavedNotes.join('; ')}.` : ''}` +
+      `${failed ? `\n⚠️ ${failed}` : ''}\n🎚️ ${xfadeSec.toFixed(1)}s blends on${crossfadeChanged ? ' (enabled for the mix)' : ''}.`;
+    return this.mixConfirmation(guildId, text, fullCombined);
   }
 
   private jumpMixSession(s: Session, value: string): string {
