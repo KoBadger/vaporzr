@@ -20,6 +20,8 @@ export interface SavedPlaylist {
   updatedAt: number;
   /** Optional crossfade preset applied when this vibe is loaded. */
   crossfadeMs?: number;
+  /** Original playlist link(s) this saved playlist came from, for clickable listings. */
+  sourceUrls?: string[];
 }
 
 const MAX_PER_GUILD = 25;
@@ -100,7 +102,12 @@ export class PlaylistStore {
     return key ? this.load(guildId)[key] : null;
   }
 
-  save(guildId: string, name: string, tracks: SavedTrack[]): { ok: boolean; error?: string; tracks?: number } {
+  save(
+    guildId: string,
+    name: string,
+    tracks: SavedTrack[],
+    opts?: { sourceUrls?: string[] },
+  ): { ok: boolean; error?: string; tracks?: number } {
     const key = normalizeName(name);
     if (!key) return { ok: false, error: 'Provide a name, e.g. `V@save late-night`.' };
     if (tracks.length === 0) return { ok: false, error: 'Nothing to save — the queue is empty.' };
@@ -112,6 +119,9 @@ export class PlaylistStore {
     }
     const trimmed = tracks.slice(0, MAX_TRACKS);
     const previous = existingKey ? data[existingKey] : undefined;
+    const sourceUrls = [
+      ...new Set((opts?.sourceUrls ?? []).map((u) => u.trim()).filter((u) => /^https?:\/\//i.test(u))),
+    ].slice(0, 6);
     // A pre-fix entry keyed by a full URL moves to its display-name key on
     // re-save (no duplicate row in V@pl).
     if (existingKey && existingKey !== key) delete data[existingKey];
@@ -120,6 +130,7 @@ export class PlaylistStore {
       tracks: trimmed,
       updatedAt: Date.now(),
       crossfadeMs: previous?.crossfadeMs,
+      ...(sourceUrls.length ? { sourceUrls } : previous?.sourceUrls?.length ? { sourceUrls: previous.sourceUrls } : {}),
     };
     this.persist(guildId);
     return { ok: true, tracks: trimmed.length };

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { interleavePlaylists, mixCompatibilityCost } from '../playlistInterleave.js';
 
 const tr = (uri: string) => ({ uri });
@@ -57,6 +57,20 @@ describe('interleavePlaylists', () => {
       expect(n).toBeGreaterThanOrEqual(49);
       expect(n).toBeLessThanOrEqual(51);
     }
+  });
+
+  it('varies the opening order across mixes when variation is enabled', () => {
+    const a = list('a', 12);
+    const b = list('b', 12);
+    const spy = vi.spyOn(Math, 'random').mockReturnValue(0.1);
+    const first = uris(interleavePlaylists([a, b], { variation: true, orderByCompatibility: true }));
+    spy.mockReturnValue(0.9);
+    const second = uris(interleavePlaylists([a, b], { variation: true, orderByCompatibility: true }));
+    spy.mockRestore();
+    expect(first[0]).not.toBe(second[0]);
+    expect(first.slice().sort()).toEqual(second.slice().sort());
+    // Still an even half/half spread.
+    expect(first.filter((u) => u.startsWith('a'))).toHaveLength(12);
   });
 
   it('keeps the source spread while matching key/tempo/energy between neighbours', () => {

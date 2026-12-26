@@ -353,7 +353,7 @@ export class PlaybackController {
   /** Strong single-segment correlation that stands on its own. */
   private static readonly BRIDGE_ALIGN_STRONG_CORR = 0.65;
   /** Weaker correlation accepted only when both segments agree on the offset. */
-  private static readonly BRIDGE_ALIGN_AGREE_CORR = 0.25;
+  private static readonly BRIDGE_ALIGN_AGREE_CORR = 0.15;
   /** Consecutive track-start failures, to avoid silently draining the queue. */
   private playFailures = 0;
   /** Tracks skipped in a row because they could not start (backend down). */
@@ -1881,7 +1881,7 @@ export class PlaybackController {
     // the device started somewhere else.
     const beatsZero = (s: { corr: number; zeroCorr: number }): boolean =>
       s.zeroCorr < -1 || s.corr >= s.zeroCorr + 0.08;
-    if (agree && Math.min(segA.corr, segB.corr) >= weak) {
+    if (agree && Math.min(segA.corr, segB.corr) >= (force ? 0.08 : weak)) {
       chosen = segA.corr >= segB.corr ? segA : segB;
     } else if (segA.corr >= strong && segA.corr >= segB.corr + 0.15 && beatsZero(segA)) {
       chosen = segA;
