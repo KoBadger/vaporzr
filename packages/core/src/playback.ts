@@ -662,8 +662,30 @@ export class PlaybackController {
    * feed stalls, so the fallback that usually follows has its stream URL ready
    * instead of spending another ~7s resolving against YouTube's anti-bot wall.
    */
+  /** A cached video entry only when it is still inside the signed-URL TTL. */
+  private freshCachedVideo(uri: string): ResolvedVideo | undefined {
+    const video = this.streamCache.get(uri);
+    if (!video) return undefined;
+    return streamCacheEntryIsFresh(this.streamCacheAt.get(uri)) ? video : undefined;
+  }
+
+  /** A cached stream URL only when it is still inside the signed-URL TTL. */
+  private freshStreamUrl(uri: string): string | undefined {
+    return this.freshCachedVideo(uri)?.streamUrl;
+  }
+
+  private async resolveYoutubeMatch(track: TrackInfo): Promise<ResolvedVideo | null> {
+    const query = `${track.name} ${(track.artists ?? []).join(' ')}`.trim();
+    if (!query) return null;
+    return searchAndResolveYoutube(query, {
+      name: track.name,
+      artists: track.artists,
+      durationMs: track.durationMs,
+    });
+  }
+
   private prefetchYoutubeMatch(current: TrackInfo): void {
-    if (this.streamCache.has(current.uri)) return;
+    if (this.freshStreamUrl(current.uri)) return;
     const query = `${current.name} ${(current.artists ?? []).join(' ')}`.trim();
     if (!query) return;
     void searchAndResolveYoutube(query, {
@@ -942,7 +964,7 @@ export class PlaybackController {
     // preload only resolves it shortly before it plays, so waiting until the
     // blend to look it up meant it was never there. Resolving early is free:
     // the resolver dedupes by query, so play() reuses this exact result.
-    if (!this.streamCache.has(next.uri) && next.source !== 'local') {
+    if (!this.freshStreamUrl(next.uri) && next.source !== 'local') {
       // prefetchStream deliberately skips Spotify tracks while librespot is
       // running (the device plays them natively) â€” but a Spotifyâ†’Spotify
       // blend needs a decodable head, and only the YouTube match provides
@@ -1003,7 +1025,7 @@ export class PlaybackController {
    *  prefetch is still in flight. Null when it never materialises. */
   private async resolveBlendUrl(outgoingUri: string | null, next: TrackInfo): Promise<string | null> {
     const pick = (): string | undefined =>
-      this.streamCache.get(next.uri)?.streamUrl ?? (next.source === 'local' ? next.filePath : undefined);
+      this.freshStreamUrl(next.uri) ?? (next.source === 'local' ? next.filePath : undefined);
     let url = pick();
     for (let i = 0; i < 8 && !url; i++) {
       await new Promise((r) => setTimeout(r, 250));
@@ -1052,7 +1074,7 @@ export class PlaybackController {
     const fresh = (): boolean => gen === this.preRenderGen && this.nextIsStill(outgoingUri, next);
     if (!fresh()) return;
     const pickUrl = (): string | undefined =>
-      this.streamCache.get(next.uri)?.streamUrl ?? (next.source === 'local' ? next.filePath : undefined);
+      this.freshStreamUrl(next.uri) ?? (next.source === 'local' ? next.filePath : undefined);
     let url = pickUrl();
     // streamCache may still be resolving from the prefetch kicked above. Proxied
     // resolves routinely take 10-30 s and can fail through a whole anti-bot
@@ -1079,7 +1101,20 @@ export class PlaybackController {
       task.outTempo = outMeta.tempo;
       task.decode = decode;
     }
-    const pcm = await decode;
+    let pcm = await decode;
+    // A fresh-looking cached URL can still be rejected (403) if its exit IP
+    // rotated. Invalidate it, resolve a new match once, and retry the head —
+    // pre-render runs minutes ahead, so this is the safe place to absorb it.
+    if (!pcm && fresh() && next.source !== 'local') {
+      this.streamCache.delete(next.uri);
+      this.streamCacheAt.delete(next.uri);
+      const video = await this.resolveYoutubeMatch(next).catch(() => null);
+      if (video?.streamUrl && fresh()) {
+        this.cacheSet(next.uri, video);
+        if (task) task.decode = this.voice.decodeHeadPcm(video.streamUrl, xfadeMs + bridgeMs, ratio);
+        pcm = await (task?.decode ?? this.voice.decodeHeadPcm(video.streamUrl, xfadeMs + bridgeMs, ratio));
+      }
+    }
     if (!pcm || !fresh()) return;
     this.preRenderedHead = { uri: next.uri, xfadeMs, bridgeMs, ratio, outTempo: outMeta.tempo, pcm };
     console.log(
@@ -1210,7 +1245,7 @@ export class PlaybackController {
       outTempo = task.outTempo;
     } else {
       // Spotifyâ†’Spotify without a pre-rendered/blend stream has no second source.
-      const known = next.source === 'local' ? next.filePath : this.streamCache.get(next.uri)?.streamUrl;
+      const known = next.source === 'local' ? next.filePath : this.freshStreamUrl(next.uri);
       if (!known && next.source === 'spotify') {
         console.log(`[playback] crossfade: sequential fade for "${next.name}" (librespot has one stream)`);
         this.sequentialFade(next, xfadeMs, outgoingUri);
@@ -1871,7 +1906,10 @@ export class PlaybackController {
     const half = Math.floor(bins / 2);
     const segA = searchSegment(0, bins);
     const segB = searchSegment(half, bins - half);
-    const agree = Math.abs(segA.delta - segB.delta) <= 20;
+    // 5 ms bins: agreeing estimates can differ by tens of ms from correlation
+    // noise (production: -575 vs -540 ms, 35 ms apart, was rejected as
+    // "disagreeing" and forced an unfitted handover).
+    const agree = Math.abs(segA.delta - segB.delta) <= 60;
     const strong = PlaybackController.BRIDGE_ALIGN_STRONG_CORR;
     const weak = PlaybackController.BRIDGE_ALIGN_AGREE_CORR;
     let chosen: { delta: number; corr: number } | null = null;
@@ -2938,7 +2976,7 @@ export class PlaybackController {
     this.stopSpotifyProgress();
     this.pauseSpotifyAny();
     try {
-      const cached = this.streamCache.get(current.uri);
+      const cached = this.freshCachedVideo(current.uri);
       let video = cached;
       if (!video && current.streamUrl) {
         video = {
@@ -3009,7 +3047,7 @@ export class PlaybackController {
     // The Spotify content clock (if armed) belongs to the abandoned device
     // path; the ffmpeg stream overlays ride on VoiceManager from here.
     this.resetContentClock();
-    let video: ResolvedVideo | null | undefined = this.streamCache.get(current.uri);
+    let video: ResolvedVideo | null | undefined = this.freshCachedVideo(current.uri);
     if (!video) {
       const query = `${current.name} ${(current.artists ?? []).join(' ')}`.trim();
       video = await searchAndResolveYoutube(query, {
@@ -3196,7 +3234,7 @@ export class PlaybackController {
   }
 
   private async playSoundcloud(current: TrackInfo, generation: number): Promise<void> {
-    let video = this.streamCache.get(current.uri);
+    let video = this.freshCachedVideo(current.uri);
     if (!video && current.streamUrl) {
       video = {
         videoId: current.uri.replace('soundcloud:', ''),
@@ -3244,7 +3282,7 @@ export class PlaybackController {
 
   /** Apple Music tracks carry metadata only â€” play the YouTube match. */
   private async playApple(current: TrackInfo, generation: number): Promise<void> {
-    let video = this.streamCache.get(current.uri);
+    let video = this.freshCachedVideo(current.uri);
     if (!video) {
       const match = await resolveApplePlayback(current);
       if (!match) {
@@ -4342,7 +4380,7 @@ export class PlaybackController {
     const last = Math.min(snapshot.tracks.length - 1, index + 3);
     for (let i = index + 1; i <= last; i++) {
       const t = snapshot.tracks[i];
-      if (t && !this.streamCache.has(t.uri)) this.prefetchStream(t);
+      if (t && !this.freshCachedVideo(t.uri)) this.prefetchStream(t);
     }
   }
 

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { interleavePlaylists, mixCompatibilityCost } from '../playlistInterleave.js';
+import { interleavePlaylists, mixCompatibilityCost, reorganizeMixTracks } from '../playlistInterleave.js';
 
 const tr = (uri: string) => ({ uri });
 const list = (prefix: string, n: number) => Array.from({ length: n }, (_, i) => tr(`${prefix}${i}`));
@@ -71,6 +71,23 @@ describe('interleavePlaylists', () => {
     expect(first.slice().sort()).toEqual(second.slice().sort());
     // Still an even half/half spread.
     expect(first.filter((u) => u.startsWith('a'))).toHaveLength(12);
+  });
+
+  it('reshuffles a mix into a new compatible order without adding or dropping tracks', () => {
+    const tracks = [
+      { uri: 'a', features: { tempo: 128, energy: 0.8, key: 0, mode: 1 } },
+      { uri: 'b', features: { tempo: 60, energy: 0.1, key: 4, mode: 1 } },
+      { uri: 'c', features: { tempo: 127, energy: 0.75, key: 7, mode: 1 } },
+      { uri: 'd', features: { tempo: 61, energy: 0.2, key: 4, mode: 1 } },
+    ];
+    const spy = vi.spyOn(Math, 'random').mockReturnValue(0.75);
+    const out = reorganizeMixTracks(tracks);
+    spy.mockRestore();
+    expect(out.map((t) => t.uri).sort()).toEqual(['a', 'b', 'c', 'd']);
+    expect(out.map((t) => t.uri)).not.toEqual(['a', 'b', 'c', 'd']);
+    // Neighbours are more compatible than a deliberately bad original order.
+    const cost = (xs: typeof tracks) => xs.slice(1).reduce((n, cur, i) => n + mixCompatibilityCost(xs[i], cur), 0);
+    expect(cost(out)).toBeLessThan(cost(tracks));
   });
 
   it('keeps the source spread while matching key/tempo/energy between neighbours', () => {

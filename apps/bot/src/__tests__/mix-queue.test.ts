@@ -45,27 +45,32 @@ describe('queueMix blending and cluster ordering', () => {
     const voice = { setFadeOut: vi.fn() };
     const queue = { setState: vi.fn() };
     const s = { guildId, playback, voice, queue };
+    const proto = DiscordBot.prototype as unknown as Record<string, unknown>;
     const self = {
-      mixPick: (DiscordBot.prototype as unknown as Record<string, unknown>).mixPick,
+      mixPick: proto.mixPick,
+      mixConfirmation: proto.mixConfirmation,
+      themeColor: () => 0,
       playTracks: vi.fn(async () => null),
       activeMixSources: new Map(),
     };
     const pending = { guildId, tracks: [mixTrack('a', 0.3)], clusters: [] };
-    const fn = (DiscordBot.prototype as unknown as Record<string, unknown>).queueMix as (
+    const fn = proto.queueMix as (
       this: unknown,
       ...args: unknown[]
-    ) => Promise<string>;
-    const reply = await fn.call(self, s, pending, value, 'tester', async () => true);
-    return { reply, playback, voice, self };
+    ) => Promise<string | { embed: { toJSON(): { description?: string } } }>;
+    const raw = await fn.call(self, s, pending, value, 'tester', async () => true);
+    const reply = typeof raw === 'string' ? raw : (raw.embed.toJSON().description ?? '');
+    return { reply, raw, playback, voice, self };
   };
 
   it('turns crossfade on when the guild has it off so a mix actually blends', async () => {
-    const { reply, playback, voice } = await invoke('mix-test-guild-off', 'm:full', 0);
+    const { reply, raw, playback, voice } = await invoke('mix-test-guild-off', 'm:full', 0);
     expect(playback.setCrossfade).toHaveBeenCalledWith(expect.any(Number));
     const applied = playback.setCrossfade.mock.calls[0][0] as number;
     expect(applied).toBeGreaterThan(0);
     expect(voice.setFadeOut).toHaveBeenCalledWith(applied / 1000);
     expect(reply).toContain('enabled for the mix');
+    expect(raw).toBeTruthy();
     expect(getCrossfadeMs('mix-test-guild-off')).toBe(applied);
   });
 
