@@ -232,6 +232,19 @@ export function beatPadMs(args: { outgoingPositionMs: number; bpm: number; incom
   return Math.round(pad);
 }
 
+function rampInFrames(pcm: Buffer, rampFrames: number, curve: 'equal-power' | 'linear'): Buffer {
+  const frames = Math.floor(pcm.length / 4);
+  const ramp = Math.min(frames, Math.max(0, rampFrames));
+  const out = Buffer.from(pcm);
+  const gain = curve === 'linear' ? linearIn : equalPowerIn;
+  for (let i = 0; i < ramp; i++) {
+    const g = gain(ramp > 1 ? i / (ramp - 1) : 1);
+    out.writeInt16LE(clamp16(pcm.readInt16LE(i * 4) * g), i * 4);
+    out.writeInt16LE(clamp16(pcm.readInt16LE(i * 4 + 2) * g), i * 4 + 2);
+  }
+  return out;
+}
+
 /**
  * Apply a rising gain ramp to the first `ms` of 48 kHz stereo Int16 PCM, leaving
  * the rest untouched. Returns a new Buffer (input is not mutated).
@@ -239,14 +252,67 @@ export function beatPadMs(args: { outgoingPositionMs: number; bpm: number; incom
 export function fadeInPcm(pcm: Buffer, ms: number, curve: 'equal-power' | 'linear' = 'equal-power'): Buffer {
   const frames = Math.floor(pcm.length / 4);
   const rampFrames = Math.min(frames, Math.max(0, Math.floor((ms / 1000) * 48000)));
-  const out = Buffer.from(pcm);
-  const gain = curve === 'linear' ? linearIn : equalPowerIn;
-  for (let i = 0; i < rampFrames; i++) {
-    const g = gain(rampFrames > 1 ? i / (rampFrames - 1) : 1);
-    out.writeInt16LE(clamp16(pcm.readInt16LE(i * 4) * g), i * 4);
-    out.writeInt16LE(clamp16(pcm.readInt16LE(i * 4 + 2) * g), i * 4 + 2);
+  return rampInFrames(pcm, rampFrames, curve);
+}
+
+/**
+ * Build the overlay PCM for a crossfade of `blendMs` (of tempo-stretched head)
+ * with a beat-alignment shift `padMs`, such that the overlay's LAST sample
+ * lands at the outgoing track's end:
+ *  - pad > 0: `pad` ms of silence, then the head from 0 over `blendMs - pad`
+ *    ms (faded in over that shortened window). Total length = blendMs.
+ *  - pad < 0: the first `|pad|` ms of the (already stretched) head are
+ *    trimmed, and the remainder is faded in from zero. Length = blendMs + pad.
+ *  - pad = 0: the whole head, faded in over blendMs.
+ *
+ * The previous code always faded the full `blendMs` of head even after a
+ * positive pad, so the overlay extended `pad` ms past the outgoing end and the
+ * handoff offset (handoffOffsetMs) rewound that much already-heard audio.
+ */
+export function buildCrossfadeOverlay(
+  blend: Buffer,
+  blendMs: number,
+  padMs: number,
+): { pcm: Buffer; blendMs: number; padMs: number; overlayMs: number; bridgeOffsetBytes: number } {
+  const headMs = Math.floor(blend.length / 192);
+  const safeBlendMs = Math.max(0, Math.min(Math.round(blendMs), headMs));
+  const blendBytes = safeBlendMs * 192;
+  const src = blend.subarray(0, blendBytes);
+  if (blendBytes <= 0) {
+    return { pcm: Buffer.alloc(0), blendMs: 0, padMs: 0, overlayMs: 0, bridgeOffsetBytes: 0 };
   }
-  return out;
+  const pad = Math.max(-safeBlendMs, Math.min(safeBlendMs, Math.round(padMs)));
+  const padBytes = pad * 192;
+  if (pad > 0) {
+    const fadeBytes = blendBytes - padBytes;
+    const fadeMs = fadeBytes / 192;
+    const faded = fadeInPcm(src.subarray(0, fadeBytes), fadeMs);
+    return {
+      pcm: Buffer.concat([Buffer.alloc(padBytes), faded]),
+      blendMs: safeBlendMs,
+      padMs: pad,
+      overlayMs: (padBytes + faded.length) / 192,
+      bridgeOffsetBytes: fadeBytes,
+    };
+  }
+  if (pad < 0) {
+    const trimmed = src.subarray(Math.min(src.length, -padBytes));
+    const faded = fadeInPcm(trimmed, trimmed.length / 192);
+    return {
+      pcm: faded,
+      blendMs: safeBlendMs,
+      padMs: pad,
+      overlayMs: faded.length / 192,
+      bridgeOffsetBytes: blendBytes,
+    };
+  }
+  return {
+    pcm: fadeInPcm(src, safeBlendMs),
+    blendMs: safeBlendMs,
+    padMs: 0,
+    overlayMs: blendBytes / 192,
+    bridgeOffsetBytes: blendBytes,
+  };
 }
 
 /**
