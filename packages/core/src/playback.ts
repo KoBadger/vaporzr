@@ -2724,14 +2724,28 @@ export class PlaybackController {
         console.warn(`[playback] resampler: ${line.slice(0, 200)}`);
       });
       fIn.on('drain', () => this.librespot?.resumeSocket());
-      fOut.on('data', (d) => {
-        // Spotify itself is producing audio again — the handoff bridge (see
+      // Resampler output is s16le: a chunk that is not a whole number of
+      // stereo frames (a truncated final chunk from a killed ffmpeg, a short
+      // pipe read) byte-shifts every later sample in the CONTINUOUS mix
+      // stream into broadband noise. Carry the partial frame like the
+      // librespot FIFO reader does.
+      const outAligner = new PcmFrameAligner();
+      fOut.on('data', (d: Buffer) => {
+        // A resampler that is no longer the current one must never write into
+        // the live mix stream. Its stdout handler stays attached after a swap,
+        // so a stale leftover being killed (SIGTERM flush, hard exit) could
+        // interleave old audio - or a byte-shifted final chunk - into what
+        // listeners hear as the new track starts (2026-12-25 "jumbled audio").
+        if (this.resampler !== ff) return;
+        const out = outAligner.push(d);
+        if (out.length === 0) return;
+        // Spotify itself is producing audio again - the handoff bridge (see
         // startBridgeFor) watches this to know when to hand over.
         this.lastSpotifyPcmAt = Date.now();
         // While the bridge is playing, it is the sole writer into the mix
         // stream and mixes Spotify's audio in sample-by-sample.
-        if (this.routeSpotifyPcm(d)) return;
-        const ok = this.voice.feedPcm(d);
+        if (this.routeSpotifyPcm(out)) return;
+        const ok = this.voice.feedPcm(out);
         if (!ok) {
           // The mix stream is full, not starved: tell the cushion so it does
           // not take this pause for a dry feed and push silence into the

@@ -836,4 +836,42 @@ describe('Spotify feed supervisor', () => {
     expect(internal.pendingBridge).toBeNull();
     expect(internal.pendingXfadeSeekMs).toBe(0);
   });
+
+  it('resampler output: a resampler that is no longer current never reaches the mix stream', () => {
+    const { controller, voice, ff } = build({});
+    const internal = controller as unknown as {
+      attachSpotifyPcm(child: unknown): void;
+      resampler: unknown;
+    };
+    internal.attachSpotifyPcm(ff);
+
+    // A swap (startSpotifyFeed re-attach, killStaleResamplers) leaves the old
+    // child's stdout handler attached. A leftover being killed must not flush
+    // its pipe into the live stream (heard as jumbled audio on 2026-12-25).
+    const stale = fakeResampler();
+    internal.resampler = stale.ff;
+    (ff.stdout as EventEmitter).emit('data', Buffer.alloc(3840, 0x11));
+
+    expect(voice.feedPcm).not.toHaveBeenCalled();
+  });
+
+  it('resampler output: a truncated chunk is carried instead of byte-shifting the stream', () => {
+    const { controller, voice, ff } = build({});
+    const internal = controller as unknown as { attachSpotifyPcm(child: unknown): void };
+    internal.attachSpotifyPcm(ff);
+
+    // A killed ffmpeg can leave a final stdout chunk shorter than one s16le
+    // stereo frame. Fed raw, it shifts every later sample into noise; the
+    // partial 1-3 bytes must wait for the next chunk instead.
+    (ff.stdout as EventEmitter).emit('data', Buffer.alloc(2, 0x01));
+    expect(voice.feedPcm).not.toHaveBeenCalled();
+
+    (ff.stdout as EventEmitter).emit('data', Buffer.alloc(6, 0x02));
+    expect(voice.feedPcm).toHaveBeenCalledTimes(1);
+    const fed = (voice.feedPcm as ReturnType<typeof vi.fn>).mock.calls[0][0] as Buffer;
+    expect(fed.length).toBe(8);
+    expect(fed[0]).toBe(0x01);
+    expect(fed[2]).toBe(0x02);
+    expect(fed[3]).toBe(0x02);
+  });
 });

@@ -18,13 +18,31 @@ export function trackResampler(proc: ChildProcess): void {
   proc.once('exit', () => live.delete(proc));
 }
 
+/** Detach a stdio pipe if the child has one (test fakes may not). */
+function detachPipe(pipe: unknown): void {
+  if (pipe && typeof (pipe as { destroy?: () => void }).destroy === 'function') {
+    try {
+      (pipe as { destroy: () => void }).destroy();
+    } catch {
+      /* already gone */
+    }
+  }
+}
+
 /** Kill every live resampler except `keep`. Returns how many were killed. */
 export function killStaleResamplers(keep: ChildProcess): number {
   let killed = 0;
   for (const proc of live) {
     if (proc === keep) continue;
+    // Detach the pipes BEFORE the kill signal: a dying ffmpeg flushes its
+    // output buffer on SIGTERM, and anything still arriving on stdout would
+    // be handed to whatever handler the old owner installed - heard as old
+    // audio (or a byte-shifted partial frame) over the live mix stream.
+    detachPipe(proc.stdin);
+    detachPipe(proc.stdout);
+    detachPipe(proc.stderr);
     try {
-      proc.kill();
+      proc.kill('SIGKILL');
       killed++;
     } catch {
       /* already gone */

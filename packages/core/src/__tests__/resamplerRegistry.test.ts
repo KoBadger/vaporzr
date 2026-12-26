@@ -2,9 +2,21 @@ import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
 import { killStaleResamplers, liveResamplerCount, trackResampler } from '../resamplerRegistry.js';
 
+function fakePipe() {
+  return Object.assign(new EventEmitter(), { destroy: vi.fn() });
+}
+
 function fakeProc() {
-  const proc = new EventEmitter() as EventEmitter & { kill: ReturnType<typeof vi.fn> };
+  const proc = new EventEmitter() as EventEmitter & {
+    kill: ReturnType<typeof vi.fn>;
+    stdin: ReturnType<typeof fakePipe>;
+    stdout: ReturnType<typeof fakePipe>;
+    stderr: ReturnType<typeof fakePipe>;
+  };
   proc.kill = vi.fn();
+  proc.stdin = fakePipe();
+  proc.stdout = fakePipe();
+  proc.stderr = fakePipe();
   return proc;
 }
 
@@ -25,6 +37,12 @@ describe('resamplerRegistry', () => {
     expect(a.kill).toHaveBeenCalled();
     expect(b.kill).toHaveBeenCalled();
     expect(keep.kill).not.toHaveBeenCalled();
+    // Pipes are detached BEFORE the kill: a dying ffmpeg flushes its output
+    // buffer on SIGTERM, and a leftover flush must never reach the mix stream
+    // (heard as jumbled audio on 2026-12-25).
+    expect(a.stdout.destroy).toHaveBeenCalled();
+    expect(b.stdout.destroy).toHaveBeenCalled();
+    expect(keep.stdout.destroy).not.toHaveBeenCalled();
     a.emit('exit', 0, null);
     b.emit('exit', 0, null);
     keep.emit('exit', 0, null);
