@@ -889,6 +889,46 @@ describe('Spotify feed supervisor', () => {
     expect(Math.abs(fed.readInt16LE(0))).toBeLessThan(8);
   });
 
+  it('content cue: the outgoing side reaches silence by the end of an overlay', () => {
+    const { controller, voice } = build({});
+    const internal = controller as unknown as {
+      trackContentUri: string | null;
+      trackContentFrame: number;
+      contentCue: unknown;
+      feedOutgoingPcm(d: Buffer): boolean;
+      onTrackMaybeEnded(): void;
+    };
+    internal.onTrackMaybeEnded = vi.fn();
+    internal.trackContentUri = 'spotify:track:a';
+    internal.trackContentFrame = 0;
+    const frames = 100;
+    internal.contentCue = {
+      uri: 'spotify:track:a',
+      endFrame: frames,
+      overlayStartFrame: 0,
+      // Incoming side is already shaped by buildCrossfadeOverlay; use zero here
+      // to isolate the outgoing complementary fade.
+      overlay: Buffer.alloc(frames * 4),
+      fadeStartFrame: null,
+      fadeMs: 0,
+      ended: false,
+    };
+    const outgoing = Buffer.alloc(frames * 4);
+    for (let i = 0; i < frames; i++) {
+      outgoing.writeInt16LE(8000, i * 4);
+      outgoing.writeInt16LE(-8000, i * 4 + 2);
+    }
+
+    internal.feedOutgoingPcm(outgoing);
+
+    const fed = (voice.feedPcm as ReturnType<typeof vi.fn>).mock.calls.at(-1)![0] as Buffer;
+    // Outgoing starts at full gain and fades to zero at the final frame so the
+    // handoff doesn't click or abruptly cut the tail.
+    expect(fed.readInt16LE(0)).toBe(8000);
+    expect(Math.abs(fed.readInt16LE((frames - 1) * 4))).toBeLessThanOrEqual(1);
+    expect(Math.abs(fed.readInt16LE((frames - 1) * 4 + 2))).toBeLessThanOrEqual(1);
+  });
+
   it('crossfade bridge: re-bases its clock across a pause instead of bursting on resume', () => {
     const { controller, queue, voice } = build({});
     let paused = false;
