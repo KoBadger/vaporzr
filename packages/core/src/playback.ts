@@ -214,6 +214,11 @@ export class PlaybackController {
   private sequentialFadeTimer: NodeJS.Timeout | null = null;
   /** Delayed non-Spotify overlay start (adaptive blends start later, not early). */
   private overlayDelayTimer: NodeJS.Timeout | null = null;
+  /** Wall/pause-safe handoff after a native crossfade overlay has been delivered. */
+  private overlayHandoffTimer: NodeJS.Timeout | null = null;
+  private overlayHandoffUri: string | null = null;
+  /** Timer waiting for go-librespot to actually switch to the incoming track. */
+  private bridgeArmTimer: NodeJS.Timeout | null = null;
   /** Per-track tempo/key/energy metadata cache (local measured + Spotify API). */
   private readonly audioMetaCache = new Map<string, { meta: TrackAudioMeta; at: number }>();
   /** Head of the next track pre-rendered minutes ahead of the crossfade window. */
@@ -820,6 +825,7 @@ export class PlaybackController {
       this.endTimer = null;
     }
     this.endUri = null;
+    this.clearOverlayHandoff();
   }
 
   private clearPreloadTimer(): void {
@@ -834,6 +840,12 @@ export class PlaybackController {
       clearTimeout(this.overlayDelayTimer);
       this.overlayDelayTimer = null;
     }
+  }
+
+  private clearOverlayHandoff(): void {
+    if (this.overlayHandoffTimer) clearTimeout(this.overlayHandoffTimer);
+    this.overlayHandoffTimer = null;
+    this.overlayHandoffUri = null;
   }
 
   private clearCrossfadeTimer(): void {
@@ -1201,22 +1213,6 @@ export class PlaybackController {
         }
       }
       const quickMs = Math.min(xfadeMs, 900);
-      if (this.trackContentUri === outgoingUri && durMs > 0) {
-        // Fade against real outgoing content; the content end triggers the
-        // handoff at the exact end (no early/late timer).
-        const endFrame = Math.round(durMs * 48);
-        const fadeFrames = Math.min(endFrame, Math.round(quickMs * 48));
-        this.contentCue = {
-          uri: outgoingUri,
-          endFrame,
-          overlayStartFrame: endFrame,
-          overlay: null,
-          fadeStartFrame: endFrame - fadeFrames,
-          fadeMs: quickMs,
-          ended: false,
-        };
-        return;
-      }
       this.sequentialFade(next, quickMs, outgoingUri, xfadeMs);
       return;
     }
@@ -1320,32 +1316,12 @@ export class PlaybackController {
     // the incoming audio drops out mid-blend (heard as a skip).
     let scheduledAt = `${(durMs / 1000).toFixed(1)}s`;
     if (this.trackContentUri === outgoingUri && durMs > 0) {
-      const endFrame = Math.round(durMs * 48);
-      const overlayFrames = Math.floor(overlay.length / 4);
-      let startFrame = endFrame - overlayFrames;
-      let buf = overlay;
-      if (this.trackContentFrame > startFrame) {
-        // The timer fired late (e.g. the queue was paused/replanned): trim the
-        // head so the overlay still ends with the outgoing track.
-        const late = Math.min(overlayFrames, this.trackContentFrame - startFrame);
-        startFrame += late;
-        buf = overlay.subarray(late * 4);
-        // The trimmed overlay enters mid-fade with its baked gain already
-        // rising; a 15 ms ease from zero keeps the entry click-free.
-        buf = fadeInPcm(buf, 15);
-      }
-      if (buf.length > 0) {
-        this.contentCue = {
-          uri: outgoingUri,
-          endFrame,
-          overlayStartFrame: startFrame,
-          overlay: buf,
-          fadeStartFrame: null,
-          fadeMs: 0,
-          ended: false,
-        };
-        scheduledAt = `content ${(startFrame / 48 / 1000).toFixed(3)}sâ†’${(endFrame / 48 / 1000).toFixed(3)}s`;
-      }
+      // Mix through VoiceManager's SFX path rather than only inside outgoing
+      // PCM: pre-roll backlog lets librespot reach EOF before metadata endFrame,
+      // and an outgoing-PCM-only overlay stalled with it until the player Idled.
+      this.voice.queueSfxPcm(overlay);
+      this.armOverlayHandoff(outgoingUri, overlay.length / 192);
+      scheduledAt = `mix-stream overlay ${(overlay.length / 192 / 1000).toFixed(3)}s + bridge`;
     } else if (durMs > 0 && xfadeMs > overlay.length / 192) {
       // Non-native outgoing stream: the wall timer fired at (track end - xfade),
       // but adaptive blends and pads can be shorter. Wait the difference so the
@@ -1403,24 +1379,6 @@ export class PlaybackController {
     const fadeMs = next.source === 'spotify' ? Math.min(xfadeMs, 350) : xfadeMs;
     const outgoing = this.queue.getCurrentTrack();
     const durMs = outgoing?.durationMs ?? 0;
-    // For a native Spotify outgoing track, cue the fade by content so it ends
-    // exactly at the track's end and the handoff lands there (not on a wall
-    // timer that drifts with librespot's load). The queue's position/updatedAt
-    // is only refreshed every couple of seconds; content is exact.
-    if (outgoingUri && this.trackContentUri === outgoingUri && durMs > 0 && next.source === 'spotify') {
-      const endFrame = Math.round(durMs * 48);
-      const fadeFrames = Math.min(endFrame, Math.round(fadeMs * 48));
-      this.contentCue = {
-        uri: outgoingUri,
-        endFrame,
-        overlayStartFrame: endFrame,
-        overlay: null,
-        fadeStartFrame: endFrame - fadeFrames,
-        fadeMs,
-        ended: false,
-      };
-      return;
-    }
     const start = (): void => {
       this.sequentialFadeTimer = null;
       if (!this.queue.getState().playing || this.voice.isPaused?.()) return;
@@ -1431,11 +1389,15 @@ export class PlaybackController {
       start();
       return;
     }
-    // The queue position is stamped when the pending fade was armed, which can
-    // be seconds before this starts; add the elapsed wall time.
+    // Time the fade from the live content position instead of waiting for a
+    // metadata endFrame inside outgoing PCM (device can stop decoding earlier
+    // because of pre-roll backlog). handoffAfterFade hands off immediately
+    // once the fade reaches silence.
     const st = this.queue.getState();
-    const remaining =
-      (outgoing?.durationMs ?? 0) - ((st.positionMs ?? 0) + Math.max(0, Date.now() - (st.updatedAt || Date.now())));
+    const posMs =
+      this.nativeContentMs(outgoingUri) ??
+      (st.positionMs ?? 0) + Math.max(0, Date.now() - (st.updatedAt || Date.now()));
+    const remaining = (outgoing?.durationMs ?? 0) - posMs;
     const delay = remaining > fadeMs && remaining < planWindowMs * 3 ? remaining - fadeMs : 0;
     if (delay > 0) {
       const t = setTimeout(start, delay);
@@ -1553,6 +1515,7 @@ export class PlaybackController {
     this.trackContentFrame = 0;
     this.contentCue = null;
     this.clearOverlayDelay();
+    this.clearOverlayHandoff();
   }
 
   /**
@@ -2137,22 +2100,119 @@ export class PlaybackController {
     }
   }
 
+  /**
+   * Hand off once a native-Spotify crossfade overlay has drained, without
+   * waiting on outgoing PCM reaching metadata endFrame. Pause-safe: while the
+   * user has the track paused it re-checks later without advancing the track.
+   */
+  private armOverlayHandoff(outgoingUri: string, overlayMs: number): void {
+    this.clearEndTimer();
+    if (this.contentCue?.uri === outgoingUri) this.contentCue = null;
+    this.trackContentUri = null;
+    this.overlayHandoffUri = outgoingUri;
+    let deadline = Date.now() + overlayMs + 1_200;
+    const check = (): void => {
+      if (this.overlayHandoffUri !== outgoingUri) return;
+      const st = this.queue.getState();
+      if (!st.playing || st.track?.uri !== outgoingUri) {
+        this.clearOverlayHandoff();
+        return;
+      }
+      if (this.voice.isPaused?.()) {
+        deadline = Date.now() + 1_200;
+        this.overlayHandoffTimer = setTimeout(check, 200);
+        this.overlayHandoffTimer.unref?.();
+        return;
+      }
+      const remainingSfx = this.voice.getSfxOverlayRemainingMs?.() ?? 0;
+      if (remainingSfx <= 150 || Date.now() >= deadline) {
+        this.clearOverlayHandoff();
+        this.contentCue = null;
+        this.trackContentUri = null;
+        this.onTrackMaybeEnded();
+        return;
+      }
+      this.overlayHandoffTimer = setTimeout(check, Math.min(200, Math.max(40, remainingSfx - 120)));
+      this.overlayHandoffTimer.unref?.();
+    };
+    this.overlayHandoffTimer = setTimeout(check, Math.max(40, overlayMs - 150));
+    this.overlayHandoffTimer.unref?.();
+  }
+
   /** The device has been re-issued for the bridged track: later PCM is the incoming one. */
-  private armBridge(): void {
+  private armBridge(spotifyPosMs?: number): void {
     if (!this.bridgePcm) return;
-    // Everything queued before the play command reached the device is the old
-    // track's tail/pre-roll; drop it so the new track's content starts at the
-    // offset go-librespot was given.
+    const base =
+      typeof spotifyPosMs === 'number' && Number.isFinite(spotifyPosMs) && spotifyPosMs >= 0
+        ? Math.round(spotifyPosMs)
+        : this.bridgeSpotifyStartMs;
+    // Everything queued before the device actually switched tracks is old-track
+    // tail/priming; drop it so only incoming-track PCM enters the queue, and
+    // anchor its assumed content position to /status's reported position.
     this.bridgeSpotifyQueue = [];
     this.bridgeSpotifyBytes = 0;
-    this.bridgeSpotifyBaseMs = this.bridgeSpotifyStartMs;
-    this.bridgeSpotifyInputEndMs = this.bridgeSpotifyStartMs;
+    this.bridgeSpotifyBaseMs = base;
+    this.bridgeSpotifyInputEndMs = base;
     this.bridgeArmed = true;
     this.lastSpotifyPcmAt = 0;
   }
 
+  /**
+   * go-librespot's /player/play returns as soon as the load job is submitted —
+   * the OLD track keeps playing into the FIFO for another 1–2 s while it loads.
+   * Arming immediately queued seconds of old-track audio as if it were the
+   * incoming song (low correlation, bogus offsets). Poll /status until the
+   * incoming track is actually active, then flush and arm.
+   */
+  private scheduleBridgeArm(uri: string, generation: number): void {
+    if (!this.bridgePcm) return;
+    const lib = this.librespot as unknown as { getState?: () => Promise<unknown> } | null;
+    const getState = lib?.getState ? lib.getState.bind(lib) : undefined;
+    if (!getState) {
+      this.armBridge();
+      return;
+    }
+    const startedAt = Date.now();
+    const check = async (): Promise<void> => {
+      if (generation !== this.playGeneration || !this.bridgePcm || this.bridgeArmed) return;
+      type StatusShape = { track?: { uri?: string }; paused?: boolean; buffering?: boolean; position?: number };
+      let st: StatusShape | null = null;
+      try {
+        st = (await getState()) as StatusShape | null;
+      } catch {
+        st = null;
+      }
+      if (generation !== this.playGeneration || !this.bridgePcm || this.bridgeArmed) return;
+      if (st && st.track?.uri === uri && !st.paused && !st.buffering) {
+        const posMs = st.position;
+        this.bridgeArmTimer = setTimeout(() => {
+          this.bridgeArmTimer = null;
+          if (generation !== this.playGeneration || !this.bridgePcm) return;
+          this.armBridge(posMs);
+        }, 80);
+        this.bridgeArmTimer.unref?.();
+        return;
+      }
+      if (Date.now() - startedAt >= 6_000) {
+        console.warn(
+          `[playback] crossfade bridge: device never reported incoming track active — arming bridge on requested start`,
+        );
+        this.armBridge();
+        return;
+      }
+      this.bridgeArmTimer = setTimeout(() => {
+        this.bridgeArmTimer = null;
+        void check();
+      }, 80);
+      this.bridgeArmTimer.unref?.();
+    };
+    void check();
+  }
+
   /** Stop the bridge (a skip, a stop, or a completed hand-over). */
   private stopBridge(): void {
+    if (this.bridgeArmTimer) clearTimeout(this.bridgeArmTimer);
+    this.bridgeArmTimer = null;
     if (this.bridgeTimer) clearInterval(this.bridgeTimer);
     this.bridgeTimer = null;
     this.bridgePcm = null;
@@ -2613,6 +2673,7 @@ export class PlaybackController {
     // Any bridge/drain left running belongs to the track being left â€” a stall
     // re-issue re-enters play() without passing through next().
     this.stopBridge();
+    this.clearOverlayHandoff();
     // Arm the outgoing content clock: crossfade overlays and the end handoff
     // anchor to the PCM actually fed into the mix stream (48 kHz frames), not
     // to wall timers that drift with librespot's load latency. Non-Spotify
@@ -2718,7 +2779,7 @@ export class PlaybackController {
         this.spotifyRetryAttempts = 0;
         this.seekStallResume(current.uri, positionedByPlay);
         if (!positionedByPlay) this.seekAfterCrossfade(deviceStartMs);
-        this.armBridge();
+        this.scheduleBridgeArm(current.uri, generation);
       } catch (err) {
         if (err instanceof SpotifyError && err.status === 404 && this.librespot?.ensureDevice) {
           // Device not registered (usually librespot mid-reconnect). Re-register
@@ -2739,7 +2800,7 @@ export class PlaybackController {
             this.spotifyRetryAttempts = 0;
             this.seekStallResume(current.uri, positionedByPlay);
             if (!positionedByPlay) this.seekAfterCrossfade(deviceStartMs);
-            this.armBridge();
+            this.scheduleBridgeArm(current.uri, generation);
           } catch (retryErr) {
             this.stopSpotifyFeed();
             this.voice.stopStream();
@@ -4008,7 +4069,7 @@ export class PlaybackController {
       // A content-anchored crossfade cue owns this track's end: it fires at the
       // exact content frame and advances the queue. The ticker must not race it
       // â€” an early advance here cut the blend off 2 s before it finished.
-      const cueOwnsEnd = this.contentCue?.uri === playing.uri;
+      const cueOwnsEnd = this.contentCue?.uri === playing.uri || this.overlayHandoffUri === playing.uri;
       if (dur > 0 && pos >= dur - 2000 && bytes === this.lastSpotifyBytes && wallNearEnd && !cueOwnsEnd) {
         this.clearEndTimer();
         console.log(
@@ -4302,6 +4363,7 @@ export class PlaybackController {
     this.playGeneration++;
     this.clearPreloadTimer();
     this.clearCrossfadeTimer();
+    this.clearOverlayHandoff();
     // A manual skip invalidates a pending crossfade seek; a natural end keeps it.
     if (!keepXfade) this.pendingXfadeSeekMs = 0;
     if (!keepXfade) this.pendingBridge = null;

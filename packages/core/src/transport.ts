@@ -103,6 +103,8 @@ export interface AudioTransport {
   setVolume(volumePercent: number): void;
   setStreamOffset(ms: number): void;
   queueSfxPcm(data: Buffer): void;
+  /** Unmixed overlay milliseconds still queued in the transport's SFX buffer. */
+  getSfxOverlayRemainingMs?(): number;
   /**
    * Sequential fade-out of the active resource's volume to zero over `ms`.
    * Used when a true overlap crossfade can't run (no decodable blend URL for

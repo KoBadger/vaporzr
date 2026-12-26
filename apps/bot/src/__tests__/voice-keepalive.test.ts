@@ -140,9 +140,9 @@ describe('VoiceManager starvation cushion', () => {
     const { v, writes, state } = setup();
     v.feedPcm(Buffer.alloc(1920));
     state.missedFrames = 1;
-    vi.advanceTimersByTime(60 + 3000 + 200);
+    vi.advanceTimersByTime(60 + 10_000 + 200);
     const atCap = writes.length;
-    expect(atCap).toBeGreaterThan(1); // it did cushion the first ~3 s
+    expect(atCap).toBeGreaterThan(1); // it did cushion the first ~10 s
     vi.advanceTimersByTime(2000);
     expect(writes.length).toBe(atCap); // and then stopped for good
   });

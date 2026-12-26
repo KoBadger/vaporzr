@@ -86,6 +86,8 @@ export interface SpotifyBackend {
   setPositionMs(ms: number): void;
   /** go-librespot only: start a Spotify URI via its local API. */
   playUri?(uri: string, opts?: { positionMs?: number }): Promise<boolean>;
+  /** go-librespot only: current local /status (track uri, paused, buffering, position). */
+  getState?(): Promise<unknown>;
   /** go-librespot only: drop the next `ms` of PCM while reading ahead. */
   fastForwardPcm?(ms: number): void;
   pausePlayback?(): Promise<void>;
