@@ -577,6 +577,21 @@ export class QueueManager {
     return true;
   }
 
+  /** Replace the not-yet-played tail with already-stamped tracks, keeping the
+   *  playing cursor and history intact (used when extending a combined mix). */
+  replaceUpcomingWith(tracks: TrackInfo[]): number {
+    if (tracks.length === 0) return 0;
+    this.resetCursorIfFinished();
+    this.clearPlayedThrough();
+    const start = this.currentIndex >= 0 ? this.currentIndex + 1 : 0;
+    const keep = this.tracks.slice(0, start);
+    this.tracks = [...keep, ...tracks.map((t) => ({ ...t }))];
+    if (this.currentIndex === -1) this.currentIndex = 0;
+    this.totalEnqueued += tracks.length;
+    this.emitQueue();
+    return tracks.length;
+  }
+
   /**
    * Clear everything EXCEPT the track that is playing. "Clear queue" must not
    * stop the music - that is what /leave and the stop action are for.

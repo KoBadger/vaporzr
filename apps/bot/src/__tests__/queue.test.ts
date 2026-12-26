@@ -108,6 +108,24 @@ describe('QueueManager.insertUserBatch', () => {
   });
 });
 
+describe('QueueManager.replaceUpcomingWith', () => {
+  it('keeps the current track and history while replacing the upcoming tail', () => {
+    const q = new QueueManager();
+    q.enqueue(track('spotify:track:a', 'A'), 'user');
+    q.enqueue(track('spotify:track:b', 'B'), 'user');
+    q.enqueue(track('spotify:track:c', 'C'), 'user');
+    q.next(); // playing B
+    const stamp = { addedBy: 'user', addedAt: 1 };
+    const replaced = q.replaceUpcomingWith([
+      { ...track('spotify:track:d', 'D'), ...stamp },
+      { ...track('spotify:track:c', 'C'), ...stamp },
+    ] as never);
+    expect(replaced).toBe(2);
+    expect(q.getSnapshot().tracks.map((t) => t.name)).toEqual(['A', 'B', 'D', 'C']);
+    expect(q.getCurrentTrack()?.name).toBe('B');
+  });
+});
+
 describe('QueueManager.swap', () => {
   it('swaps two positions and keeps the cursor on the same track', () => {
     const q = new QueueManager();

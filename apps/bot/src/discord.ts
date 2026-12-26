@@ -852,7 +852,7 @@ const COMMANDS = [
     .addStringOption((o) =>
       o
         .setName('playlist')
-        .setDescription('Saved playlist/link to mix; join playlists with + to interleave (V@pl lists saved ones)')
+        .setDescription('Playlist/link, A + B to interleave, or "add" to extend the active mix (V@pl lists saved ones)')
         .setRequired(false)
         .setAutocomplete(true),
     )
@@ -1105,6 +1105,10 @@ export class DiscordBot {
   >();
   /** guildId -> last queued mix's source tracks/clusters, for Now Playing jump chips. */
   private activeMixSources = new Map<string, { tracks: MixTrack[]; clusters: MixCluster[]; at: number }>();
+  /** guildId -> active interleaved mix state, so `V@mix add` can extend it. */
+  private interleavedMixes = new Map<string, { name: string; names: string[]; tracks: MixTrack[] }>();
+  /** token -> pending `V@mix add` playlist picker. */
+  private pendingMixAdd = new Map<string, { guildId: string; userId: string; createdAt: number }>();
   /** token -> pending /skipto picker. */
   private pendingSkipTo = new Map<string, { guildId: string; createdAt: number }>();
   /**
@@ -2974,6 +2978,8 @@ export class DiscordBot {
         await this.handleQueueAdjust(interaction);
       } else if (interaction.customId.startsWith('vzmix:')) {
         await this.handleMixPick(interaction);
+      } else if (interaction.customId.startsWith('vzmixadd:')) {
+        await this.handleMixAddPick(interaction);
       } else if (interaction.customId === 'queue_page') {
         const s = this.sessionFor(interaction.guildId);
         const start = parseInt(interaction.values[0] ?? '0', 10);
@@ -4567,6 +4573,19 @@ export class DiscordBot {
             }));
           }
           await interaction.deferReply();
+          const addNames = this.parseMixAdd(interaction.guildId, playlist);
+          if (addNames !== null) {
+            if (addNames.length === 0) {
+              await this.showMixAddPicker(interaction, interaction.guildId, interaction.user.id);
+              break;
+            }
+            await interaction.editReply(
+              await this.extendInterleavedMix(s, interaction.guildId, addNames, interaction.user.username, () =>
+                this.ensureJoinedForPlayback(interaction, s),
+              ),
+            );
+            break;
+          }
           const plusNames = playlist
             .split(/\s+\+\s+/)
             .map((x) => x.trim())
@@ -5708,7 +5727,7 @@ export class DiscordBot {
         else await this.addToQueueMsg(target, tracks);
         return;
       }
-      await this.presentSearch(target, req.query, true);
+      await this.presentSearch(target, req.query);
     };
     const before = s.queue.getSnapshot().tracks.length;
     try {
@@ -6589,10 +6608,26 @@ export class DiscordBot {
           if (!message.guildId) return void (await message.reply('Must be used in a server.'));
           if (!raw) {
             return void (await message.reply(
-              'Usage: `V@mix <playlist name or link> [flow|harmonic|energy|full|<n>]` for a set, `V@mix <a> + <b> [+ <c>...]` to interleave playlists, or `V@mix <a> | <b> [seconds]` to blend two tracks.',
+              'Usage: `V@mix <playlist name or link> [flow|harmonic|energy|full|<n>]` for a set, `V@mix <a> + <b> [+ <c>...]` to interleave playlists, `V@mix add [playlist]` to extend an active mix, or `V@mix <a> | <b> [seconds]` to blend two tracks.',
             ));
           }
           const guildId = message.guildId;
+          const addNames = this.parseMixAdd(guildId, raw);
+          if (addNames !== null) {
+            if (addNames.length === 0) {
+              await this.withAck(message, '🎛️ Loading your playlists…', () =>
+                this.showMixAddPicker(message, guildId, message.author.id),
+              );
+              break;
+            }
+            await this.withAck(message, '🎛️ Extending your mix…', async () => {
+              const reply = await this.extendInterleavedMix(s, guildId, addNames, message.author.username, () =>
+                this.ensureJoinedForMessage(message, s),
+              );
+              await message.reply(reply);
+            });
+            break;
+          }
           const plusNames = raw
             .split(/\s+\+\s+/)
             .map((x) => x.trim())
@@ -10328,11 +10363,7 @@ export class DiscordBot {
     return EW.isAutoActive(s.endlessWave) || s.queue.hasQueuedPlaylist() ? 'insert' : 'queue';
   }
 
-  private async presentSearch(
-    target: Message | ChatInputCommandInteraction,
-    query: string,
-    queued = false,
-  ): Promise<void> {
+  private async presentSearch(target: Message | ChatInputCommandInteraction, query: string): Promise<void> {
     let candidates: ResolvedTrack[] = [];
     const isMsg = 'author' in target;
     // Spotify search first (best metadata); on ANY failure (no account, quota,
@@ -10361,13 +10392,13 @@ export class DiscordBot {
     const s = this.sessionFor(target.guildId);
     const insert = this.userQueueMode(s) === 'insert';
     if (isMsg) {
-      if (insert) await this.insertToQueueMsg(target as Message, [best]);
-      else await this.addToQueueMsg(target as Message, [best]);
+      if (insert) await this.insertToQueueMsg(target as Message, [best], query);
+      else await this.addToQueueMsg(target as Message, [best], query);
     } else {
       if (insert) await this.insertToQueue(target as ChatInputCommandInteraction, [best]);
       else await this.addToQueue(target as ChatInputCommandInteraction, [best]);
     }
-    if (candidates.length === 1 || queued) return;
+    if (candidates.length === 1) return;
 
     const token = randomBytes(6).toString('hex');
     const userId = isMsg ? (target as Message).author.id : (target as ChatInputCommandInteraction).user.id;
@@ -10619,22 +10650,37 @@ export class DiscordBot {
     const sel = opts.selected;
     const selTrack = sel !== undefined ? snap.tracks[sel] : undefined;
     if (sel !== undefined && selTrack) {
-      const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
-        new ButtonBuilder().setCustomId(`qa:up:${sel}`).setLabel('Up').setEmoji('⏫').setStyle(ButtonStyle.Secondary),
-        new ButtonBuilder()
-          .setCustomId(`qa:down:${sel}`)
-          .setLabel('Down')
-          .setEmoji('⏬')
-          .setStyle(ButtonStyle.Secondary),
-        new ButtonBuilder()
-          .setCustomId(`qa:play:${sel}`)
-          .setLabel('Play now')
-          .setEmoji('▶')
-          .setStyle(ButtonStyle.Primary),
-        new ButtonBuilder().setCustomId(`qa:rm:${sel}`).setLabel('Remove').setEmoji('🗑').setStyle(ButtonStyle.Danger),
-        new ButtonBuilder().setCustomId('qa:back').setLabel('Back').setEmoji('↩').setStyle(ButtonStyle.Secondary),
+      // Top/Bottom jump straight to either end of the upcoming list; Up/Down
+      // still nudge one slot. Two rows because Discord allows five buttons max.
+      components.push(
+        new ActionRowBuilder<ButtonBuilder>().addComponents(
+          new ButtonBuilder()
+            .setCustomId(`qa:top:${sel}`)
+            .setLabel('Top')
+            .setEmoji('⏫')
+            .setStyle(ButtonStyle.Secondary),
+          new ButtonBuilder().setCustomId(`qa:up:${sel}`).setLabel('Up').setEmoji('🔼').setStyle(ButtonStyle.Secondary),
+          new ButtonBuilder()
+            .setCustomId(`qa:down:${sel}`)
+            .setLabel('Down')
+            .setEmoji('🔽')
+            .setStyle(ButtonStyle.Secondary),
+          new ButtonBuilder()
+            .setCustomId(`qa:bottom:${sel}`)
+            .setLabel('Bottom')
+            .setEmoji('⏬')
+            .setStyle(ButtonStyle.Secondary),
+        ),
+        new ActionRowBuilder<ButtonBuilder>().addComponents(
+          new ButtonBuilder()
+            .setCustomId(`qa:play:${sel}`)
+            .setLabel('Play now')
+            .setEmoji('▶')
+            .setStyle(ButtonStyle.Primary),
+          new ButtonBuilder().setCustomId(`qa:rm:${sel}`).setLabel('Remove').setEmoji('🗑').setStyle(ButtonStyle.Danger),
+          new ButtonBuilder().setCustomId('qa:back').setLabel('Back').setEmoji('↩').setStyle(ButtonStyle.Secondary),
+        ),
       );
-      components.push(row);
       return {
         embeds: [
           new EmbedBuilder()
@@ -10726,6 +10772,14 @@ export class DiscordBot {
     } else if (action === 'rm') {
       const r = s.removeFromQueue(idx);
       note = r ? `🗑 Removed **${truncate(r.name, 50)}**` : '⚠️ That track is gone.';
+    } else if (action === 'top') {
+      const top = snap.currentIndex + 1;
+      if (idx === top) note = 'Already at the top.';
+      else note = s.queue.move(idx, top) ? '⏫ Moved to the top' : 'Already at the top.';
+    } else if (action === 'bottom') {
+      const bottom = snap.tracks.length - 1;
+      if (idx === bottom) note = 'Already at the bottom.';
+      else note = s.queue.move(idx, bottom) ? '⏬ Moved to the bottom' : 'Already at the bottom.';
     } else if (action === 'up') {
       note = idx - 1 > snap.currentIndex && s.queue.swap(idx, idx - 1) ? '⏫ Moved up' : 'Already at the top.';
     } else if (action === 'down') {
@@ -13071,6 +13125,11 @@ export class DiscordBot {
         image: t.image,
       })),
     );
+    this.interleavedMixes.set(s.guildId, {
+      name: combinedName,
+      names: loadedList.map((l) => l.name),
+      tracks,
+    });
     const queued = tracks.map((t) => ({ ...t, source: t.source as ResolvedTrack['source'] }));
     const failed = await this.playTracks(s, queued, addedBy, join, 'stack');
     const clusters = clusterTracks(tracks);
@@ -13117,6 +13176,233 @@ export class DiscordBot {
    * Now Playing "jump" chips: bring another vibe group / mix mode up next from
    * the active mix without duplicating tracks that are already queued.
    */
+  /**
+   * Parse `V@mix add …` / `V@mix + …` / `/mix playlist:add …`.
+   * Returns null when this is a normal mix request, `[]` for the picker, or the
+   * playlist names/links to weave into the active combined mix.
+   */
+  private parseMixAdd(guildId: string, raw: string): string[] | null {
+    const text = raw.trim();
+    if (!text) return null;
+    // A saved playlist literally named "add" still wins as a normal mix.
+    if (this.playlists.get(guildId, text)) return null;
+    let rest: string | null = null;
+    if (/^add(?:\s|\+|$)/i.test(text)) rest = text.slice(3).trim();
+    else if (text.startsWith('+')) rest = text.slice(1).trim();
+    if (rest === null) return null;
+    rest = rest.replace(/^\+\s*/, '').trim();
+    if (!rest) return [];
+    return rest
+      .split(/\s+\+\s+/)
+      .map((x) => x.trim())
+      .filter(Boolean);
+  }
+
+  private hasActiveCombinedMix(guildId: string): boolean {
+    if (this.interleavedMixes.has(guildId)) return true;
+    const am = this.sessionFor(guildId).queue.getState().activeMix;
+    return !!am && (/interleav/i.test(am.label ?? '') || /interleav/i.test(am.value ?? ''));
+  }
+
+  /** Dropdown of saved playlists for `V@mix add` with no names. */
+  private async showMixAddPicker(
+    target: Message | ChatInputCommandInteraction,
+    guildId: string,
+    userId: string,
+  ): Promise<void> {
+    const isMsg = 'author' in target;
+    const reply = async (content: string): Promise<void> => {
+      if (isMsg) await (target as Message).reply(content);
+      else await (target as ChatInputCommandInteraction).editReply(content);
+    };
+    if (!this.hasActiveCombinedMix(guildId)) {
+      await reply(
+        'No combined mix is active yet — start one with `V@mix <playlist A> + <playlist B>`, then `V@mix add` picks more playlists to weave in.',
+      );
+      return;
+    }
+    const saved = this.playlists.list(guildId).slice(0, 25);
+    if (saved.length === 0) {
+      await reply('No saved playlists yet — save the queue first with `V@save <name>`, or use `V@mix add <link>`.');
+      return;
+    }
+    const token = randomBytes(6).toString('hex');
+    this.pendingMixAdd.set(token, { guildId, userId, createdAt: Date.now() });
+    const t = setTimeout(() => this.pendingMixAdd.delete(token), 5 * 60_000);
+    t.unref?.();
+    const menu = new StringSelectMenuBuilder()
+      .setCustomId(`vzmixadd:${token}`)
+      .setPlaceholder('Pick playlist(s) to add to the mix…')
+      .setMinValues(1)
+      .setMaxValues(Math.min(10, saved.length))
+      .addOptions(
+        saved.map((p) =>
+          new StringSelectMenuOptionBuilder()
+            .setLabel(truncate(p.name || 'Untitled', 100))
+            .setDescription(truncate(`${p.tracks.length} track${p.tracks.length === 1 ? '' : 's'}`, 100))
+            .setValue(p.name),
+        ),
+      );
+    const payload = {
+      embeds: [
+        new EmbedBuilder()
+          .setTitle('➕ Add playlists to the mix')
+          .setDescription(
+            'Pick one or more saved playlists. Their songs are woven evenly through what is still upcoming — the current track keeps playing.',
+          )
+          .setColor(this.themeColor()),
+      ],
+      components: [new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(menu)],
+    };
+    if (isMsg) await (target as Message).reply(payload);
+    else await (target as ChatInputCommandInteraction).editReply(payload);
+  }
+
+  private async handleMixAddPick(interaction: StringSelectMenuInteraction): Promise<void> {
+    const token = interaction.customId.slice('vzmixadd:'.length);
+    const pending = this.pendingMixAdd.get(token);
+    if (!pending) {
+      await interaction
+        .update({ content: '⌛ That playlist picker expired — run `V@mix add` again.', embeds: [], components: [] })
+        .catch(() => {});
+      return;
+    }
+    if (pending.userId && interaction.user.id !== pending.userId) {
+      await interaction
+        .reply({ content: '❌ Only the person who opened this picker can use it.', flags: MessageFlags.Ephemeral })
+        .catch(() => {});
+      return;
+    }
+    this.pendingMixAdd.delete(token);
+    await interaction.deferUpdate().catch(() => {});
+    const s = this.sessionFor(pending.guildId);
+    const reply = await this.extendInterleavedMix(
+      s,
+      pending.guildId,
+      interaction.values,
+      interaction.user.username,
+      () => this.ensureJoinedForPlayback(interaction, s),
+    );
+    await interaction.editReply({ content: reply, embeds: [], components: [] }).catch(() => {});
+  }
+
+  /**
+   * Add one or more playlists to the active combined mix by re-interleaving the
+   * still-upcoming queue with the new playlists' songs (never touching the
+   * playing/history portion), saving the updated combined playlist and enabling
+   * crossfades for the extension.
+   */
+  private async extendInterleavedMix(
+    s: Session,
+    guildId: string,
+    names: string[],
+    addedBy: string,
+    join: () => Promise<boolean>,
+  ): Promise<string> {
+    const loadedList: { name: string; tracks: MixTrack[] }[] = [];
+    for (const name of names) {
+      const loaded = await this.mixLoad(guildId, name);
+      if (typeof loaded === 'string') return loaded;
+      loadedList.push({ name: loaded.name, tracks: loaded.tracks });
+    }
+    if (!this.hasActiveCombinedMix(guildId)) {
+      return 'No combined mix is active — start one with `V@mix <playlist A> + <playlist B>`.';
+    }
+    const state = this.interleavedMixes.get(guildId);
+    const snap = s.queue.getSnapshot();
+    const am = snap.state.activeMix;
+    const upcoming = snap.tracks
+      .slice(Math.max(0, snap.currentIndex + 1))
+      .map(({ current: _current, index: _index, ...t }) => t as TrackInfo);
+    const existingUpcoming = upcoming.map((t) => ({ ...t, source: t.source as ResolvedTrack['source'] }));
+    const newQueuedLists = loadedList.map((l) =>
+      l.tracks.slice(0, 100).map((t) => ({
+        ...t,
+        source: t.source as ResolvedTrack['source'],
+        addedBy,
+        addedAt: Date.now(),
+        fromPlaylist: true,
+      })),
+    );
+    const newCap = newQueuedLists.reduce((n, l) => n + l.length, 0);
+    const interleaveOpts = {
+      maxPerList: Math.max(100, existingUpcoming.length),
+      maxTotal: Math.max(500, existingUpcoming.length + newCap),
+    };
+    const mergedQueued = existingUpcoming.length
+      ? (interleavePlaylists([existingUpcoming, ...newQueuedLists], interleaveOpts) as typeof existingUpcoming)
+      : (interleavePlaylists(newQueuedLists, interleaveOpts) as typeof existingUpcoming);
+    if (mergedQueued.length === 0) return '⚠️ Nothing to add from those playlists.';
+    const fullBase = (state?.tracks ?? existingUpcoming) as unknown as typeof existingUpcoming;
+    const fullCombined = interleavePlaylists([fullBase, ...newQueuedLists], interleaveOpts) as unknown as MixTrack[];
+
+    let failed = '';
+    let replaced = 0;
+    if (existingUpcoming.length > 0) {
+      replaced = s.queue.replaceUpcomingWith(mergedQueued as unknown as TrackInfo[]);
+    } else {
+      failed = (await this.playTracks(s, mergedQueued, addedBy, join, 'stack')) ?? '';
+      replaced = mergedQueued.length;
+    }
+    const previousNames = state?.names ?? [];
+    const newNames = loadedList.map((l) => l.name);
+    const prefix = state?.name ?? (/^mixed:/i.test(am?.sourceName ?? '') ? am!.sourceName : '');
+    const baseName = prefix || 'Mixed:';
+    const combinedName = `${baseName.replace(/\s*$/, '')} + ${newNames.join(' + ')}`;
+    const saved = this.playlists.save(
+      guildId,
+      combinedName,
+      fullCombined.map((t) => ({
+        uri: t.uri,
+        name: t.name,
+        artists: t.artists,
+        album: t.album,
+        durationMs: t.durationMs,
+        source: t.source,
+        image: t.image,
+      })),
+    );
+    const clusters = clusterTracks(fullCombined);
+    this.interleavedMixes.set(guildId, {
+      name: combinedName,
+      names: [...previousNames, ...newNames],
+      tracks: fullCombined,
+    });
+    this.activeMixSources.set(s.guildId, { tracks: fullCombined, clusters, at: Date.now() });
+    const options = [
+      ...clusters.map((c) => ({ value: `c:${c.index}`, label: `${c.emoji} ${c.label}` })),
+      ...MIX_MODE_INFO.map((m) => ({ value: `m:${m.id}`, label: `${m.emoji} ${m.label}` })),
+    ].slice(0, 12);
+    s.queue.setState({
+      activeMix: {
+        sourceName: combinedName.slice(0, 80),
+        label: 'Interleaved mix',
+        value: 'interleave',
+        startedAt: am?.startedAt ?? Date.now(),
+        options,
+      },
+    });
+    let crossfadeChanged = false;
+    if (getCrossfadeMs(guildId) <= 0) {
+      const ms = config.crossfadeMs > 0 ? config.crossfadeMs : 6000;
+      const applied = setCrossfadeMs(guildId, ms);
+      s.playback.setCrossfade(applied);
+      s.voice.setFadeOut(applied / 1000);
+      crossfadeChanged = true;
+    }
+    s.playback.refreshCrossfadePlan();
+    const xfadeSec = getCrossfadeMs(guildId) / 1000;
+    const addedCount = loadedList.reduce((n, l) => n + l.tracks.length, 0);
+    console.log(
+      `[mix] extended interleaved mix (${combinedName}) with ${newNames.join(' + ')} for ${addedBy} — ${replaced} upcoming tracks`,
+    );
+    return (
+      `➕ Added ${newNames.map((n) => `**${truncate(n, 40)}**`).join(' + ')} (${addedCount} songs) to the mix — ${replaced} tracks queued ahead, evenly woven.` +
+      `${saved.ok ? ` Saved as “${truncate(combinedName, 60)}”.` : ''}` +
+      `${failed ? `\n⚠️ ${failed}` : ''}\n🎚️ ${xfadeSec.toFixed(1)}s blends on${crossfadeChanged ? ' (enabled for the mix)' : ''}.`
+    );
+  }
+
   private jumpMixSession(s: Session, value: string): string {
     const am = s.queue.getState().activeMix;
     if (!am) return 'No mix session is active — start one with `V@mix <playlist>`.';
@@ -15846,6 +16132,7 @@ const HELP_CATEGORIES: Array<{ id: string; emoji: string; name: string; blurb: s
       '`/mix <a> <b>` `V@mix` — crossfade two tracks',
       '`V@mix <playlist name or link> [flow|harmonic|energy|full]` - vibe groups, harmonic order or a full blended set',
       '`V@mix <playlist> + <playlist> [+ ...]` - interleave playlists proportionally into one combined mix',
+      '`V@mix add` / `V@mix add <playlist or link>` - pick or add playlists to the active combined mix',
       '`/mashup <a> <b>` `V@mashup` — tempo/key-matched blend',
       '`V@mashup list` · `remove` · `edit` · `clear` — mashup queue',
       '`/mashupgame` `V@mg` — vote on stem blends · `/mashups` `V@mh` — winners',
