@@ -84,7 +84,7 @@ import {
   type MixOrder,
   type MixTrack,
 } from '@vaporzr/core/mix';
-import { interleavePlaylists } from '@vaporzr/core/playlistInterleave';
+import { interleavePlaylists, reorganizeMixTracks } from '@vaporzr/core/playlistInterleave';
 import { orderByVibe, orderBySonic, SHUFFLE_MODE_LABEL, type ShuffleMode } from '@vaporzr/core/smartShuffle';
 import { cosineEnabled, cosineSimilarScores, cosineSimilarCandidates, cosineRoomFit } from '@vaporzr/core/cosine';
 import { THEMES, themeById } from './themes.js';
@@ -2980,6 +2980,8 @@ export class DiscordBot {
         await this.handleQueueAdjust(interaction);
       } else if (interaction.customId.startsWith('mixaddbtn:')) {
         await this.handleMixAddButton(interaction);
+      } else if (interaction.customId.startsWith('mixreshufflebtn:')) {
+        await this.handleMixReshuffleButton(interaction);
       } else if (interaction.customId.startsWith('roulette:')) {
         await this.handleRouletteButton(interaction);
       } else if (interaction.customId.startsWith('similar:')) {
@@ -4644,17 +4646,19 @@ export class DiscordBot {
             const value =
               mode === 'full' ? 'm:full' : mode === 'flow' ? 'm:vibe' : mode === 'harmonic' ? 'm:key' : 'm:energy';
             await interaction.editReply(
-              await this.queueMix(
-                s,
-                {
-                  guildId: interaction.guildId,
-                  tracks: loaded.tracks,
-                  clusters: clusterTracks(loaded.tracks),
-                  sourceName: loaded.name,
-                },
-                value,
-                interaction.user.username,
-                () => this.ensureJoinedForPlayback(interaction, s),
+              this.mixReplyPayload(
+                await this.queueMix(
+                  s,
+                  {
+                    guildId: interaction.guildId,
+                    tracks: loaded.tracks,
+                    clusters: clusterTracks(loaded.tracks),
+                    sourceName: loaded.name,
+                  },
+                  value,
+                  interaction.user.username,
+                  () => this.ensureJoinedForPlayback(interaction, s),
+                ),
               ),
             );
           }
@@ -6680,7 +6684,7 @@ export class DiscordBot {
               message.author.username,
               () => this.ensureJoinedForMessage(message, s),
             );
-            await message.reply(reply);
+            await message.reply(this.mixReplyPayload(reply));
           });
           break;
         }
@@ -13160,7 +13164,7 @@ export class DiscordBot {
     value: string,
     addedBy: string,
     join: () => Promise<boolean>,
-  ): Promise<string> {
+  ): Promise<string | MixConfirmation> {
     const { tracks, label } = this.mixPick(pending, value);
     if (tracks.length === 0) return '⚠️ Nothing to queue for that pick.';
     const queued = tracks.map((t) => ({ ...t, source: t.source as ResolvedTrack['source'] }));
@@ -13205,11 +13209,14 @@ export class DiscordBot {
       .map((t) => `**${truncate(t.name, 50)}**`)
       .join(', ');
     const more = tracks.length > 3 ? ` +${tracks.length - 3} more` : '';
-    return (
+    const text =
       `${label} queued to play next — ${tracks.length} track${tracks.length === 1 ? '' : 's'} (${head}${more}).` +
       `${failed ? `\n⚠️ ${failed}` : ''}\n🎚️ ${xfadeSec.toFixed(1)}s blends on${crossfadeChanged ? ' (enabled for the mix)' : ''} — ` +
-      '`V@crossfade <2–15>` to change length.'
-    );
+      '`V@crossfade <2–15>` to change length. Tap **Reshuffle** if you want a different order.';
+    return this.mixConfirmation(s.guildId, text, tracks, {
+      includeAddPlaylist: false,
+      title: '🎛️ Mix ready',
+    });
   }
 
   /** Interleave 2+ playlists (proportional spread, capped) and queue the combined sequence next. */
@@ -13400,23 +13407,75 @@ export class DiscordBot {
       .filter(Boolean);
   }
 
-  private mixConfirmation(guildId: string, text: string, tracks: MixTrack[]): MixConfirmation {
+  private mixConfirmation(
+    guildId: string,
+    text: string,
+    tracks: MixTrack[],
+    opts: { includeAddPlaylist?: boolean; title?: string } = {},
+  ): MixConfirmation {
     const fit = summarizeMixFit(tracks);
     const embed = new EmbedBuilder()
-      .setTitle('🎛️ Combined mix ready')
+      .setTitle(opts.title ?? '🎛️ Combined mix ready')
       .setDescription(truncate(text, 4000))
       .addFields({ name: '🎚️ Key/tempo fit', value: truncate(fit.text, 1024) })
       .setColor(this.themeColor());
-    const components = [
-      new ActionRowBuilder<ButtonBuilder>().addComponents(
+    const buttons: ButtonBuilder[] = [];
+    if (opts.includeAddPlaylist !== false) {
+      buttons.push(
         new ButtonBuilder()
           .setCustomId(`mixaddbtn:${guildId}`)
           .setLabel('Add playlist')
           .setEmoji('➕')
           .setStyle(ButtonStyle.Primary),
-      ),
-    ];
+      );
+    }
+    buttons.push(
+      new ButtonBuilder()
+        .setCustomId(`mixreshufflebtn:${guildId}`)
+        .setLabel('Reshuffle')
+        .setEmoji('🔄')
+        .setStyle(ButtonStyle.Secondary),
+    );
+    const components = [new ActionRowBuilder<ButtonBuilder>().addComponents(...buttons)];
     return { embed, components };
+  }
+
+  private reshuffleActiveMix(s: Session, guildId: string): string {
+    const snap = s.queue.getSnapshot();
+    const upcoming = snap.tracks
+      .slice(Math.max(0, snap.currentIndex + 1))
+      .map(({ current: _current, index: _index, ...t }) => t as TrackInfo);
+    if (upcoming.length < 2) return 'Nothing queued ahead to reshuffle.';
+    const src = this.activeMixSources.get(guildId);
+    const featByUri = new Map((src?.tracks ?? []).map((t) => [t.uri, t.features]));
+    const enriched = upcoming.map((t) => ({
+      ...t,
+      features: (t as { features?: unknown }).features ?? featByUri.get(t.uri) ?? null,
+    }));
+    const reordered = reorganizeMixTracks(enriched) as unknown as TrackInfo[];
+    s.queue.replaceUpcomingWith(reordered);
+    s.playback.refreshCrossfadePlan();
+    const fit = summarizeMixFit(reordered as unknown as MixTrack[]);
+    return `🔄 Reshuffled ${reordered.length} upcoming tracks (played songs untouched) — ${fit.text}.`;
+  }
+
+  private async handleMixReshuffleButton(interaction: ButtonInteraction): Promise<void> {
+    if (!this.canUse('mix', interaction)) {
+      await interaction
+        .reply({ content: "⛔ You don't have permission to do that.", flags: MessageFlags.Ephemeral })
+        .catch(() => {});
+      return;
+    }
+    const guildId = interaction.customId.slice('mixreshufflebtn:'.length) || interaction.guildId || '';
+    if (interaction.guildId && guildId !== interaction.guildId) {
+      await interaction
+        .reply({ content: '⌛ That mix button is from another server.', flags: MessageFlags.Ephemeral })
+        .catch(() => {});
+      return;
+    }
+    const s = this.sessionFor(guildId);
+    const msg = this.reshuffleActiveMix(s, guildId);
+    await interaction.reply({ content: msg, flags: MessageFlags.Ephemeral }).catch(() => {});
   }
 
   private mixReplyPayload(
@@ -13779,7 +13838,7 @@ export class DiscordBot {
       const msg = await this.queueMix(s, pending, i.values[0] ?? '', i.user.username, () =>
         this.ensureJoinedForPlayback(i, s),
       );
-      await i.editReply(msg).catch(() => {});
+      await i.editReply(this.mixReplyPayload(msg)).catch(() => {});
     } catch (err) {
       await i.editReply(`❌ ${err instanceof Error ? err.message : 'Could not queue that mix.'}`).catch(() => {});
     }

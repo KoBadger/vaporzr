@@ -90,6 +90,41 @@ function shuffled<T>(input: readonly T[]): T[] {
   return out;
 }
 
+/**
+ * Re-order an existing set of upcoming mix tracks into a fresh compatible run
+ * (key/tempo/energy nearest-neighbour from a random start). Never adds or drops
+ * a track — callers pass only the not-yet-played list so played songs cannot
+ * repeat.
+ */
+export function reorganizeMixTracks<T extends { uri: string; features?: CompatFeatures | null }>(
+  tracks: readonly T[],
+): T[] {
+  if (tracks.length < 2) return [...tracks];
+  const pool = shuffled(tracks);
+  const startIndex = Math.floor(Math.random() * pool.length);
+  const [start] = pool.splice(startIndex, 1);
+  const out: T[] = [start];
+  while (pool.length > 0) {
+    const last = out[out.length - 1];
+    let best = 0;
+    let bestCost = Infinity;
+    for (let i = 0; i < pool.length; i++) {
+      const cost = mixCompatibilityCost(last as CompatTrack, pool[i] as CompatTrack);
+      if (cost < bestCost - 1e-9) {
+        bestCost = cost;
+        best = i;
+      }
+    }
+    out.push(pool.splice(best, 1)[0]);
+  }
+  if (out.every((t, i) => t === tracks[i])) {
+    // Guarantee a visibly different lineup on repeat taps.
+    const [first, ...rest] = out;
+    return [...rest, first];
+  }
+  return out;
+}
+
 export function interleavePlaylists<T extends { uri: string }>(
   lists: readonly (readonly T[])[],
   opts: InterleaveOptions = {},
