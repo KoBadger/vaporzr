@@ -2509,29 +2509,31 @@ export class VoiceManager implements AudioTransport {
    * The trial order mirrors the resolver's: direct, then the configured hops.
    */
   private async mediaFetch(url: string, init: RequestInit): Promise<Response> {
-    // Hard ceiling per request: a stalled socket aborts instead of hanging, and
-    // the caller's own signal (ffmpeg exited, track skipped) still wins.
-    const stall = AbortSignal.timeout(MEDIA_REQUEST_TIMEOUT_MS);
     const outer = init.signal as AbortSignal | null | undefined;
-    const signal = outer ? AbortSignal.any([outer, stall]) : stall;
-    const opts = { ...init, signal } as RequestInit & { dispatcher?: unknown };
+    const requestInit = (): RequestInit & { dispatcher?: unknown } => {
+      // Fresh ceiling per attempt: a stalled socket aborts instead of hanging,
+      // and the caller's own signal (ffmpeg exited, track skipped) still wins.
+      const stall = AbortSignal.timeout(MEDIA_REQUEST_TIMEOUT_MS);
+      const signal = outer ? AbortSignal.any([outer, stall]) : stall;
+      return { ...init, signal };
+    };
 
-    if (!/googlevideo\.com\//.test(url)) return safeFetch(url, opts);
+    if (!/googlevideo\.com\//.test(url)) return safeFetch(url, requestInit());
 
     // Address families differ: the `ip=` param can be URL-encoded IPv6.
     const mintedIp = decodeURIComponent(/[?&]ip=([^&]+)/.exec(url)?.[1] ?? '');
     const family: 4 | 6 = mintedIp.includes(':') ? 6 : 4;
     const hops = youtubeProxyHops();
-    let route: string | null = null;
+    let matched: string | null = null;
     if (mintedIp) {
       for (const candidate of [...hops, '']) {
         const ip = await this.routeIp(candidate, family);
         if (ip && ip === mintedIp) {
-          route = candidate;
+          matched = candidate;
           break;
         }
       }
-      if (route === null) {
+      if (matched === null) {
         // No cached probe matched: a rotating exit can mint URLs with an IP
         // newer than the cached probe. Drop the cache and re-probe once before
         // giving up on an exact match.
@@ -2539,56 +2541,52 @@ export class VoiceManager implements AudioTransport {
         for (const candidate of [...hops, '']) {
           const ip = await this.routeIp(candidate, family);
           if (ip && ip === mintedIp) {
-            route = candidate;
+            matched = candidate;
             break;
           }
         }
       }
     }
-    // No route matched (the URL names no IP, or the minting hop is gone):
-    // prefer the first configured hop, else go direct. A 403 here is
-    // survivable — the caller refreshes the URL, which re-resolves through
-    // whatever route works now.
-    if (route === null) route = hops[0] ?? '';
 
-    let res: Response;
-    if (!route) {
-      res = await fetch(url, opts);
-    } else {
+    // Bounded pass over every route: matched route first, then all hops, then
+    // direct. googlevideo answers a wrong-exit fetch with a redirect that
+    // Node's fetch can turn into a generic "fetch failed", and a rotating
+    // residential exit does not always answer the egress probe with the same
+    // IP it minted the URL with. Stopping after the first failed route left
+    // every fallback-minted YouTube track unplayable; trying the others finds
+    // the exit that actually owns the signed URL.
+    const candidates: string[] = [];
+    const addCandidate = (candidate: string): void => {
+      if (!candidates.includes(candidate)) candidates.push(candidate);
+    };
+    if (matched !== null) addCandidate(matched);
+    for (const hop of hops) addCandidate(hop);
+    addCandidate('');
+
+    let lastRes: Response | null = null;
+    let lastErr: unknown = null;
+    for (const route of candidates) {
+      if (outer?.aborted) break;
       try {
-        res = await this.fetchViaProxy(url, route, opts);
-      } catch (err) {
-        const detail = err instanceof Error ? err.message : err;
-        // Only a URL minted for THIS host can be served directly; anything else is
-        // bound to another exit, so failing fast beats a guaranteed 403 and lets
-        // the refresh path re-resolve instead.
-        if (mintedIp && mintedIp === (await this.routeIp('', family))) {
-          console.warn(`[voice] proxied media fetch failed (${detail}) — retrying direct`);
-          res = await fetch(url, opts);
-        } else {
-          throw new Error(`proxied media fetch failed (${detail})`);
-        }
-      }
-    }
-    // A 403 means the chosen exit did not mint this URL. One bounded pass over
-    // the other routes (then direct) beats skipping the blend: the head fetch
-    // is what covers librespot's start latency at the next handoff.
-    if (res.status === 403 && mintedIp) {
-      const alternates = [...hops.filter((h) => h !== route), ''];
-      for (const candidate of alternates) {
-        try {
-          const alt = candidate ? await this.fetchViaProxy(url, candidate, opts) : await fetch(url, opts);
-          if (alt.status !== 403) {
-            console.warn(`[voice] media fetch 403 via ${route || 'direct'} — served via ${candidate || 'direct'}`);
-            return alt;
+        const opts = requestInit();
+        const res = route ? await this.fetchViaProxy(url, route, opts) : await fetch(url, opts);
+        // 200/206 is audio; 416 means the requested range is past EOF.
+        if (res.ok || res.status === 416) {
+          if (matched !== null && route !== matched) {
+            console.warn(
+              `[voice] media fetch: matched route failed — served ${route || 'direct'} instead of ${matched || 'direct'}`,
+            );
           }
-        } catch {
-          /* try the next candidate */
+          return res;
         }
+        lastRes = res;
+      } catch (err) {
+        lastErr = err;
       }
-      console.warn(`[voice] media fetch 403 on every route for ${url.slice(0, 60)}…`);
     }
-    return res;
+    if (lastRes) return lastRes;
+    const detail = lastErr instanceof Error ? lastErr.message : lastErr;
+    throw new Error(`proxied media fetch failed (${detail ?? 'all routes failed'})`);
   }
 
   private async fetchHeadIntoStdin(url: string, proc: ChildProcess, maxSourceBytes: number): Promise<void> {
