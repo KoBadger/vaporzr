@@ -739,7 +739,7 @@ describe('Spotify feed supervisor', () => {
   });
 
   it('content cue: the outgoing handoff fires at the exact content end frame', () => {
-    const { controller, voice } = build({});
+    const { controller, voice, fade } = build({});
     const internal = controller as unknown as {
       trackContentUri: string | null;
       trackContentFrame: number;
@@ -768,6 +768,9 @@ describe('Spotify feed supervisor', () => {
 
     expect(ended).toHaveBeenCalledTimes(1);
     expect(internal.trackContentUri).toBeNull();
+    // Mute the shared resource at the handoff so the next Spotify track eases
+    // in instead of snapping to full level after the load gap.
+    expect(fade.ms).toBe(0);
     const fed = (voice.feedPcm as ReturnType<typeof vi.fn>).mock.calls.at(-1)![0] as Buffer;
     expect(fed.length).toBe(48_000 * 4);
     // The fade shaped the audio: near-zero gain at the very start.

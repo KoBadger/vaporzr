@@ -1394,8 +1394,11 @@ export class PlaybackController {
         this.contentCue = null;
         this.trackContentUri = null;
         // Natural content end (or a scheduled key-clash handoff): the outgoing
-        // track's last sample just entered the stream. Advance now so the next
-        // track's bridge starts covering the stream right after it.
+        // track's last sample just entered the stream. For a sequential fade
+        // (no blend head available), the outgoing PCM is already at silence:
+        // mute the shared resource so startSpotifyFeed eases the NEXT track in
+        // over 400 ms instead of snapping it to full level after the load gap.
+        if (cue.fadeStartFrame !== null && cue.overlay === null) this.voice.fadeOutResource(0);
         this.onTrackMaybeEnded();
         return ok;
       }
