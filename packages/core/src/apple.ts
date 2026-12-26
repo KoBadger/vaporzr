@@ -52,6 +52,134 @@ function toTrack(r: ItunesResult): ResolvedAppleTrack | null {
   };
 }
 
+export interface ApplePlaylistTrackMeta {
+  id?: string;
+  name: string;
+  url?: string;
+  durationMs: number;
+  image?: string;
+  artist?: string;
+}
+
+function parseIsoDurationMs(value: string | undefined): number {
+  if (!value) return 0;
+  const m = /^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?$/i.exec(value.trim());
+  if (!m) return 0;
+  return Math.round((Number(m[1] ?? 0) * 3600 + Number(m[2] ?? 0) * 60 + Number(m[3] ?? 0)) * 1000);
+}
+
+/** Parse tracks out of an Apple Music playlist page's JSON-LD (or meta fallback). */
+export function parseApplePlaylistHtml(html: string): ApplePlaylistTrackMeta[] {
+  const script = /<script[^>]+id=["']?schema:music-playlist["']?[^>]*>([\s\S]*?)<\/script>/i.exec(html);
+  if (script) {
+    try {
+      const data = JSON.parse(script[1]) as {
+        track?: Array<{
+          name?: string;
+          url?: string;
+          duration?: string;
+          byArtist?: { name?: string } | Array<{ name?: string }>;
+          audio?: { thumbnailUrl?: string };
+        }>;
+      };
+      const rows = Array.isArray(data.track) ? data.track : data.track ? [data.track] : [];
+      const out: ApplePlaylistTrackMeta[] = [];
+      for (const row of rows) {
+        if (!row?.name) continue;
+        const id = row.url ? /\/song\/[^/?#]+\/(\d+)/.exec(row.url)?.[1] : undefined;
+        const artist = Array.isArray(row.byArtist)
+          ? row.byArtist
+              .map((a) => a?.name)
+              .filter(Boolean)
+              .join(', ')
+          : row.byArtist?.name;
+        out.push({
+          id,
+          name: row.name,
+          url: row.url,
+          durationMs: parseIsoDurationMs(row.duration),
+          image: row.audio?.thumbnailUrl,
+          artist: artist || undefined,
+        });
+      }
+      if (out.length > 0) return out;
+    } catch {
+      /* fall through to meta tags */
+    }
+  }
+  // Fallback: repeated `<meta property="music:song" content=".../song/slug/id">`.
+  const out: ApplePlaylistTrackMeta[] = [];
+  const re = /<meta[^>]+property=["']music:song["'][^>]+content=["']([^"']+)["'][^>]*>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(html))) {
+    const trackUrl = m[1];
+    const id = /\/song\/[^/?#]+\/(\d+)/.exec(trackUrl)?.[1];
+    const slug = /\/song\/([^/?#]+)\//.exec(trackUrl)?.[1] ?? '';
+    let name = slug;
+    try {
+      name = decodeURIComponent(slug)
+        .replace(/[-_+]+/g, ' ')
+        .trim();
+    } catch {
+      /* keep slug */
+    }
+    if (name) out.push({ id, name, url: trackUrl, durationMs: 0 });
+  }
+  return out;
+}
+
+async function resolveApplePlaylistUrl(url: string): Promise<ResolvedAppleTrack[]> {
+  let html: string;
+  try {
+    const res = await fetch(url, {
+      headers: { 'User-Agent': 'Mozilla/5.0 (compatible; Vaporzr/1.0)' },
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (!res.ok) throw new AppleMusicError(`Apple playlist page failed: HTTP ${res.status}`);
+    html = await res.text();
+  } catch (err) {
+    if (err instanceof AppleMusicError) throw err;
+    throw new AppleMusicError(`Apple playlist page failed: ${err instanceof Error ? err.message : err}`);
+  }
+  const metas = parseApplePlaylistHtml(html);
+  if (metas.length === 0) throw new AppleMusicError('That Apple Music playlist had no tracks listed.');
+  // One batched iTunes lookup gives real artists/artwork for the parsed track IDs.
+  const byId = new Map<string, ResolvedAppleTrack>();
+  const ids = [...new Set(metas.map((m) => m.id).filter((id): id is string => !!id))].slice(0, 200);
+  if (ids.length > 0) {
+    try {
+      const res = await fetch(`https://itunes.apple.com/lookup?id=${ids.join(',')}&entity=song&limit=200`, {
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (res.ok) {
+        const json = (await res.json()) as { results?: ItunesResult[] };
+        for (const r of json.results ?? []) {
+          const t = toTrack(r);
+          if (t && r.trackId !== undefined) byId.set(String(r.trackId), t);
+        }
+      }
+    } catch {
+      /* fall back to page metadata */
+    }
+  }
+  return metas.map((m) => {
+    const hit = m.id ? byId.get(m.id) : undefined;
+    if (hit) return hit;
+    const image = itunesArtwork(m.image);
+    return {
+      uri: `apple:track:${m.id ?? encodeURIComponent(m.name)}`,
+      name: m.name,
+      artists: [m.artist ?? 'Apple Music'],
+      album: 'Apple Music',
+      durationMs: m.durationMs,
+      image,
+      source: 'apple',
+      channel: m.artist ?? 'Apple Music',
+      thumbnail: image,
+    };
+  });
+}
+
 /** Resolve an Apple Music song/album/playlist URL into queuable tracks. */
 export async function resolveAppleMusicUrl(input: string): Promise<ResolvedAppleTrack[]> {
   const url = input.trim().startsWith('http') ? input.trim() : `https://${input.trim()}`;
@@ -59,7 +187,11 @@ export async function resolveAppleMusicUrl(input: string): Promise<ResolvedApple
   // music.apple.com/{storefront}/{album|song|playlist}/{slug?}/{id}?i=<songId>
   const idMatch = /[?&]i=(\d+)/.exec(url);
   const segs = path.split('/').filter(Boolean);
-  const kind = segs[1] ?? '';
+  const kind = /\/(playlist|album|song)\//.exec(`/${path}`)?.[1] ?? segs[1] ?? '';
+  const playlistId = /\/playlist\/[^/?#]+\/(pl\.[A-Za-z0-9._-]+)/i.exec(path)?.[1];
+  if (kind === 'playlist' || playlistId || path.toLowerCase().includes('/playlist/')) {
+    return await resolveApplePlaylistUrl(url);
+  }
   const id = idMatch?.[1] ?? segs.find((s) => /^\d+$/.test(s));
   if (!id) throw new AppleMusicError('Could not find an Apple Music ID in that link.');
 

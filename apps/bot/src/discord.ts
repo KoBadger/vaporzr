@@ -1114,7 +1114,10 @@ export class DiscordBot {
   /** guildId -> last queued mix's source tracks/clusters, for Now Playing jump chips. */
   private activeMixSources = new Map<string, { tracks: MixTrack[]; clusters: MixCluster[]; at: number }>();
   /** guildId -> active interleaved mix state, so `V@mix add` can extend it. */
-  private interleavedMixes = new Map<string, { name: string; names: string[]; tracks: MixTrack[] }>();
+  private interleavedMixes = new Map<
+    string,
+    { name: string; names: string[]; tracks: MixTrack[]; sourceUrls?: string[] }
+  >();
   /** token -> pending `V@mix add` playlist picker. */
   private pendingMixAdd = new Map<string, { guildId: string; userId: string; createdAt: number }>();
   /** guildId -> recent combined-mix history for pairing suggestions. */
@@ -4306,7 +4309,7 @@ export class DiscordBot {
             this.ensureJoinedForPlayback(interaction, ps),
           );
           await interaction.reply({
-            content: `▶️ Loading **${pl.name}** — ${tracks.length} track${tracks.length === 1 ? '' : 's'}${
+            content: `▶️ Loading ${savedPlaylistLink(pl)} — ${tracks.length} track${tracks.length === 1 ? '' : 's'}${
               failed ? `\n⚠️ ${failed}` : ''
             }`,
             flags: MessageFlags.Ephemeral,
@@ -4322,7 +4325,9 @@ export class DiscordBot {
           const list = this.playlists.list(interaction.guildId);
           await interaction.reply({
             content: list.length
-              ? `💾 Saved playlists:\n${list.map((p) => `• **${p.name}** — ${p.tracks.length} track${p.tracks.length === 1 ? '' : 's'}`).join('\n')}`
+              ? `💾 Saved playlists:\n${list
+                  .map((p) => `• ${savedPlaylistLink(p)} — ${p.tracks.length} track${p.tracks.length === 1 ? '' : 's'}`)
+                  .join('\n')}`
               : 'No saved playlists yet — use `/playlist save <name>`.',
             flags: MessageFlags.Ephemeral,
           });
@@ -7209,7 +7214,7 @@ export class DiscordBot {
             this.ensureJoinedForMessage(message, s),
           );
           await message.reply(
-            `▶️ Loading **${pl.name}** — ${tracks.length} track${tracks.length === 1 ? '' : 's'}${failed ? `\n⚠️ ${failed}` : ''}`,
+            `▶️ Loading ${savedPlaylistLink(pl)} — ${tracks.length} track${tracks.length === 1 ? '' : 's'}${failed ? `\n⚠️ ${failed}` : ''}`,
           );
           break;
         }
@@ -7221,7 +7226,7 @@ export class DiscordBot {
           const list = this.playlists.list(message.guildId);
           await message.reply(
             list.length
-              ? `💾 Saved playlists:\n${list.map((p) => `• **${p.name}** — ${p.tracks.length}`).join('\n')}\n\n` +
+              ? `💾 Saved playlists:\n${list.map((p) => `• ${savedPlaylistLink(p)} — ${p.tracks.length}`).join('\n')}\n\n` +
                   '`V@load <name>` queues one, `V@mix <name>` turns one into a vibe-ordered set.'
               : 'No saved playlists yet — use `V@save <name>`.',
           );
@@ -12926,9 +12931,11 @@ export class DiscordBot {
     guildId: string,
     sourceName: string,
     tracks: SavedTrack[],
+    sourceUrls?: string[],
   ): { tracks: SavedTrack[]; shavedFrom?: number; shavedName?: string } {
     if (tracks.length <= MIX_PLAYLIST_LIMIT) return { tracks };
     const shaved = shavePlaylist(tracks, MIX_PLAYLIST_LIMIT);
+    const urls = (sourceUrls ?? []).filter((u) => !!u && /^https?:\/\//i.test(u));
     let target = shavedPlaylistName(sourceName);
     if (target.trim().toLowerCase() === sourceName.trim().toLowerCase()) {
       const base = sourceName.trim().replace(/\s*\[100\]$/i, '');
@@ -12938,12 +12945,13 @@ export class DiscordBot {
     const same =
       !!existing &&
       existing.tracks.length === shaved.length &&
-      existing.tracks.every((t, i) => t.uri === shaved[i].uri);
+      existing.tracks.every((t, i) => t.uri === shaved[i].uri) &&
+      JSON.stringify(existing.sourceUrls ?? []) === JSON.stringify(urls);
     let savedName: string | undefined;
     if (same) {
       savedName = existing!.name;
     } else {
-      const res = this.playlists.save(guildId, target, shaved);
+      const res = this.playlists.save(guildId, target, shaved, { sourceUrls: urls });
       if (res.ok) savedName = this.playlists.get(guildId, target)?.name ?? target;
     }
     console.log(
@@ -12963,12 +12971,13 @@ export class DiscordBot {
         withFeatures: number;
         shavedFrom?: number;
         shavedName?: string;
+        sourceUrls?: string[];
       }
     | string
   > {
     const pl = this.playlists.get(guildId, name);
     if (pl) {
-      const shaved = this.autoShaveAndSave(guildId, pl.name, pl.tracks);
+      const shaved = this.autoShaveAndSave(guildId, pl.name, pl.tracks, pl.sourceUrls);
       const { tracks, withFeatures } = await this.mixWithFeatures(shaved.tracks);
       console.log(
         `[mix] loaded saved playlist "${pl.name}" — ${tracks.length} tracks (${withFeatures} with vibe data)`,
@@ -12979,13 +12988,22 @@ export class DiscordBot {
         withFeatures,
         shavedFrom: shaved.shavedFrom,
         shavedName: shaved.shavedName,
+        sourceUrls: pl.sourceUrls,
       };
     }
     // Any playlist link works too — no need to save it first.
     if (isUrlPlayInput(name)) {
       let resolved: ResolvedTrack[] = [];
       try {
-        resolved = await resolvePlayInput(name);
+        // YouTube watch links often carry &list=...; in a mix context treat
+        // that as the playlist, not just the one video.
+        const ytList = /(?:youtube\.com|youtu\.be)/i.test(name)
+          ? /[?&]list=([A-Za-z0-9_-]+)/.exec(name)?.[1]
+          : undefined;
+        resolved =
+          ytList && !isYoutubePlaylistUrl(name)
+            ? await resolveYoutubePlaylist(`https://www.youtube.com/playlist?list=${ytList}`)
+            : await resolvePlayInput(name);
       } catch (err) {
         return `Couldn't load that link: ${err instanceof Error ? err.message : String(err)}`;
       }
@@ -13003,8 +13021,10 @@ export class DiscordBot {
         source: t.source ?? 'spotify',
         image: t.image,
       }));
-      const label = truncate(name.replace(/^https?:\/\//, ''), 58);
-      const shaved = this.autoShaveAndSave(guildId, label, savedTracks);
+      const label = mixLinkDisplayName(name);
+      const sourceUrl = clickableSourceUrl(name);
+      const sourceUrls = sourceUrl ? [sourceUrl] : [];
+      const shaved = this.autoShaveAndSave(guildId, label, savedTracks, sourceUrls);
       const { tracks, withFeatures } = await this.mixWithFeatures(shaved.tracks);
       console.log(`[mix] loaded link "${label}" — ${tracks.length} tracks (${withFeatures} with vibe data)`);
       return {
@@ -13013,15 +13033,16 @@ export class DiscordBot {
         withFeatures,
         shavedFrom: shaved.shavedFrom,
         shavedName: shaved.shavedName,
+        sourceUrls,
       };
     }
     const names = this.playlists.list(guildId);
     const hint = names.length
-      ? `\nSaved playlists:\n${names.map((p) => `• **${truncate(p.name, 60)}** — ${p.tracks.length}`).join('\n')}`
+      ? `\nSaved playlists:\n${names.map((p) => `• ${savedPlaylistLink(p)} — ${p.tracks.length}`).join('\n')}`
       : '\nNo saved playlists yet — `V@save <name>` saves the current queue.';
     return (
       `No playlist called **${truncate(name, 60)}**.${hint}\n` +
-      'You can also mix a playlist link directly: `V@mix <link> [flow|harmonic|energy|full]`.'
+      'You can also mix a playlist link directly — Spotify, YouTube/YouTube Music, Apple Music, SoundCloud set, or another supported link: `V@mix <link> [flow|harmonic|energy|full]`.'
     );
   }
 
@@ -13033,20 +13054,28 @@ export class DiscordBot {
       withFeatures: number;
       shavedFrom?: number;
       shavedName?: string;
+      sourceUrls?: string[];
     },
     token: string,
     clusters: MixCluster[],
   ): { embeds: EmbedBuilder[]; components: ActionRowBuilder<StringSelectMenuBuilder>[] } {
     const shavedNote =
       loaded.shavedName && loaded.shavedFrom
-        ? `Shaved ${loaded.shavedFrom} → ${loaded.tracks.length} songs for speed; auto-saved as **${truncate(loaded.shavedName, 50)}**.\n`
+        ? `Shaved ${loaded.shavedFrom} → ${loaded.tracks.length} songs for speed; auto-saved as ${savedPlaylistLink({
+            name: loaded.shavedName,
+            sourceUrls: loaded.sourceUrls,
+          })}.\n`
         : '';
+    const sourceNote = loaded.sourceUrls?.length
+      ? `Source: ${savedPlaylistLink({ name: loaded.name, sourceUrls: loaded.sourceUrls })}\n`
+      : '';
     const embed = new EmbedBuilder()
       .setTitle(`🎛️ Mix · ${loaded.name}`)
       .setColor(this.themeColor())
       .setDescription(
         'Pick a vibe group or an ordering mode. Picks play **right after the current song** (ahead of any long queue) and every transition is blended, so you can stack a few in order.\n' +
           `${loaded.withFeatures}/${loaded.tracks.length} tracks had vibe data (played before, or Spotify) — the rest are spread evenly.\n` +
+          sourceNote +
           shavedNote +
           'The menu stays live for 10 minutes.',
       )
@@ -13191,7 +13220,13 @@ export class DiscordBot {
     addedBy: string,
     join: () => Promise<boolean>,
   ): Promise<string | MixConfirmation> {
-    const loadedList: { name: string; tracks: MixTrack[]; shavedFrom?: number; shavedName?: string }[] = [];
+    const loadedList: {
+      name: string;
+      tracks: MixTrack[];
+      shavedFrom?: number;
+      shavedName?: string;
+      sourceUrls?: string[];
+    }[] = [];
     for (const name of names) {
       const loaded = await this.mixLoad(guildId, name);
       if (typeof loaded === 'string') return loaded;
@@ -13200,14 +13235,16 @@ export class DiscordBot {
         tracks: loaded.tracks,
         shavedFrom: loaded.shavedFrom,
         shavedName: loaded.shavedName,
+        sourceUrls: loaded.sourceUrls,
       });
     }
     const tracks = interleavePlaylists(
       loadedList.map((l) => l.tracks),
-      { orderByCompatibility: true },
+      { orderByCompatibility: true, variation: true },
     );
     if (tracks.length === 0) return '⚠️ Nothing to queue from those playlists.';
     const combinedName = `Mixed: ${loadedList.map((l) => l.name).join(' + ')}`;
+    const combinedUrls = [...new Set(loadedList.flatMap((l) => l.sourceUrls ?? []))];
     const saved = this.playlists.save(
       guildId,
       combinedName,
@@ -13220,11 +13257,13 @@ export class DiscordBot {
         source: t.source,
         image: t.image,
       })),
+      { sourceUrls: combinedUrls },
     );
     this.interleavedMixes.set(s.guildId, {
       name: combinedName,
       names: loadedList.map((l) => l.name),
       tracks,
+      sourceUrls: combinedUrls,
     });
     this.rememberMixPairing(
       guildId,
@@ -13263,7 +13302,9 @@ export class DiscordBot {
       .map((t) => `**${truncate(t.name, 50)}**`)
       .join(', ');
     const more = tracks.length > 3 ? ` +${tracks.length - 3} more` : '';
-    const sources = loadedList.map((l) => `**${truncate(l.name, 40)}** (${l.tracks.length})`).join(' + ');
+    const sources = loadedList
+      .map((l) => `${savedPlaylistLink({ name: l.name, sourceUrls: l.sourceUrls })} (${l.tracks.length})`)
+      .join(' + ');
     const shavedNotes = loadedList
       .filter((l) => l.shavedName && l.shavedFrom)
       .map(
@@ -13272,7 +13313,7 @@ export class DiscordBot {
       );
     const text =
       `Interleaved mix queued to play next — ${tracks.length} tracks from ${sources} (${head}${more}), woven evenly with key/tempo matching.` +
-      `${saved.ok ? ` Saved as “${truncate(combinedName, 60)}”.` : ''}` +
+      `${saved.ok ? ` Saved as ${savedPlaylistLink({ name: combinedName, sourceUrls: combinedUrls })}.` : ''}` +
       `${shavedNotes.length ? `\n📦 Shaved huge playlist${shavedNotes.length === 1 ? '' : 's'}: ${shavedNotes.join('; ')}.` : ''}` +
       `${failed ? `\n⚠️ ${failed}` : ''}\n🎚️ ${xfadeSec.toFixed(1)}s blends on${crossfadeChanged ? ' (enabled for the mix)' : ''} — ` +
       '`V@crossfade <2–15>` to change length. Tap **Add playlist** or use `V@mix add` to keep extending.';
@@ -13542,7 +13583,13 @@ export class DiscordBot {
     addedBy: string,
     join: () => Promise<boolean>,
   ): Promise<string | MixConfirmation> {
-    const loadedList: { name: string; tracks: MixTrack[]; shavedFrom?: number; shavedName?: string }[] = [];
+    const loadedList: {
+      name: string;
+      tracks: MixTrack[];
+      shavedFrom?: number;
+      shavedName?: string;
+      sourceUrls?: string[];
+    }[] = [];
     for (const name of names) {
       const loaded = await this.mixLoad(guildId, name);
       if (typeof loaded === 'string') return loaded;
@@ -13551,6 +13598,7 @@ export class DiscordBot {
         tracks: loaded.tracks,
         shavedFrom: loaded.shavedFrom,
         shavedName: loaded.shavedName,
+        sourceUrls: loaded.sourceUrls,
       });
     }
     if (!this.hasActiveCombinedMix(guildId)) {
@@ -13582,6 +13630,7 @@ export class DiscordBot {
       maxPerList: Math.max(100, existingUpcoming.length),
       maxTotal: Math.max(500, existingUpcoming.length + newCap),
       orderByCompatibility: true,
+      variation: true,
     };
     const mergedQueued = existingUpcoming.length
       ? (interleavePlaylists([existingUpcoming, ...newQueuedLists], interleaveOpts) as typeof existingUpcoming)
@@ -13603,6 +13652,7 @@ export class DiscordBot {
     const prefix = state?.name ?? (/^mixed:/i.test(am?.sourceName ?? '') ? am!.sourceName : '');
     const baseName = prefix || 'Mixed:';
     const combinedName = `${baseName.replace(/\s*$/, '')} + ${newNames.join(' + ')}`;
+    const combinedUrls = [...new Set([...(state?.sourceUrls ?? []), ...loadedList.flatMap((l) => l.sourceUrls ?? [])])];
     const saved = this.playlists.save(
       guildId,
       combinedName,
@@ -13615,6 +13665,7 @@ export class DiscordBot {
         source: t.source,
         image: t.image,
       })),
+      { sourceUrls: combinedUrls },
     );
     const activeNames = this.activeMixNames(guildId, am?.sourceName);
     this.rememberMixPairing(guildId, [...activeNames, ...newNames]);
@@ -13623,6 +13674,7 @@ export class DiscordBot {
       name: combinedName,
       names: previousNames.length ? [...previousNames, ...newNames] : [...activeNames, ...newNames],
       tracks: fullCombined,
+      sourceUrls: combinedUrls,
     });
     this.activeMixSources.set(s.guildId, { tracks: fullCombined, clusters, at: Date.now() });
     const options = [
@@ -13659,8 +13711,12 @@ export class DiscordBot {
       `[mix] extended interleaved mix (${combinedName}) with ${newNames.join(' + ')} for ${addedBy} — ${replaced} upcoming tracks`,
     );
     const text =
-      `➕ Added ${newNames.map((n) => `**${truncate(n, 40)}**`).join(' + ')} (${addedCount} songs) to the mix — ${replaced} tracks queued ahead, evenly woven with key/tempo matching.` +
-      `${saved.ok ? ` Saved as “${truncate(combinedName, 60)}”.` : ''}` +
+      `➕ Added ${loadedList
+        .map((l) => savedPlaylistLink({ name: l.name, sourceUrls: l.sourceUrls }))
+        .join(
+          ' + ',
+        )} (${addedCount} songs) to the mix — ${replaced} tracks queued ahead, evenly woven with key/tempo matching.` +
+      `${saved.ok ? ` Saved as ${savedPlaylistLink({ name: combinedName, sourceUrls: combinedUrls })}.` : ''}` +
       `${shavedNotes.length ? `\n📦 Shaved huge playlist${shavedNotes.length === 1 ? '' : 's'}: ${shavedNotes.join('; ')}.` : ''}` +
       `${failed ? `\n⚠️ ${failed}` : ''}\n🎚️ ${xfadeSec.toFixed(1)}s blends on${crossfadeChanged ? ' (enabled for the mix)' : ''}.`;
     return this.mixConfirmation(guildId, text, fullCombined);
@@ -16558,6 +16614,57 @@ function isTransientNetError(err: unknown): boolean {
   );
 }
 
+/** Turn a pasted playlist address/URI into a clickable https URL when possible. */
+function clickableSourceUrl(raw: string): string | undefined {
+  const text = raw.trim();
+  const sp = /^spotify:(playlist|album):([A-Za-z0-9]+)/i.exec(text);
+  if (sp) return `https://open.spotify.com/${sp[1].toLowerCase()}/${sp[2]}`;
+  if (/^https?:\/\//i.test(text)) return text;
+  if (/^[\w.-]+\.[a-z]{2,}\//i.test(text)) return `https://${text}`;
+  return undefined;
+}
+
+/** Short human name for a pasted playlist link, instead of a truncated raw URL. */
+function mixLinkDisplayName(raw: string): string {
+  const text = raw.trim();
+  try {
+    const sp = /^spotify:(playlist|album):([A-Za-z0-9]+)/i.exec(text);
+    if (sp) return `Spotify ${sp[1].toLowerCase()} ${sp[2].slice(0, 10)}`;
+    const url = new URL(/^https?:\/\//i.test(text) ? text : `https://${text}`);
+    const host = url.hostname.replace(/^www\./i, '').toLowerCase();
+    const path = url.pathname;
+    const kind = /\/album\//i.test(path) ? 'album' : /\/(set|sets)\//i.test(path) ? 'set' : 'playlist';
+    const tail = path.split('/').filter(Boolean).pop() ?? '';
+    if (host.endsWith('spotify.com')) return `Spotify ${kind} ${tail.slice(0, 10)}`.trim();
+    if (host.includes('youtube.com') || host.includes('youtu.be')) {
+      const id = url.searchParams.get('list') ?? tail;
+      return `YouTube playlist ${id.slice(0, 12)}`.trim();
+    }
+    if (host.includes('music.apple.com') || host.includes('itunes.apple.com')) {
+      return `Apple Music ${kind} ${tail.slice(0, 12)}`.trim();
+    }
+    if (host.includes('soundcloud.com')) return `SoundCloud ${kind} ${tail.slice(0, 12)}`.trim();
+    return `${truncate(host, 30)} playlist`;
+  } catch {
+    return truncate(text, 45);
+  }
+}
+
+/** Saved-playlist label: clickable markdown link when a source URL is stored. */
+function savedPlaylistLink(p: { name: string; sourceUrls?: string[] }): string {
+  const urls = (p.sourceUrls ?? []).filter((u): u is string => !!u && /^https?:\/\//i.test(u));
+  if (urls.length === 0) return `**${p.name}**`;
+  const label = p.name.replace(/[[\]()]/g, '').trim() || 'Playlist';
+  let out = `[${label}](${urls[0]})`;
+  if (urls.length > 1) {
+    out += ` (${urls
+      .slice(1, 4)
+      .map((u, i) => `[link ${i + 2}](${u})`)
+      .join(' · ')})`;
+  }
+  return out;
+}
+
 /** True when the play input is a direct link (resolve it) rather than a text
  *  search (which should open the interactive picker instead). */
 function isUrlPlayInput(query: string): boolean {
@@ -16569,6 +16676,8 @@ function isUrlPlayInput(query: string): boolean {
     isAppleMusicUrl(query) ||
     isSoundcloudSetUrl(query) ||
     isSoundcloudUrl(query) ||
+    isAudiusUrl(query) ||
+    isArchiveDetailsUrl(query) ||
     isGenericMediaUrl(query) ||
     /^(spotify:|https?:\/\/(open|play|embed)\.spotify\.com\/)/i.test(query)
   );

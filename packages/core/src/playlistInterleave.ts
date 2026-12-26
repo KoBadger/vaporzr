@@ -72,8 +72,22 @@ export interface InterleaveOptions {
    * proportions are unchanged — only which track fills each slot is chosen.
    */
   orderByCompatibility?: boolean;
+  /**
+   * Shuffle each source's track pool before filling the source slots, so a
+   * fresh combined mix does not open with the same first/last songs every time.
+   */
+  variation?: boolean;
   /** Custom transition scorer (lower is better); defaults to key/tempo/energy. */
   compatibility?: (previous: unknown, candidate: unknown) => number;
+}
+
+function shuffled<T>(input: readonly T[]): T[] {
+  const out = [...input];
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [out[i], out[j]] = [out[j], out[i]];
+  }
+  return out;
 }
 
 export function interleavePlaylists<T extends { uri: string }>(
@@ -129,6 +143,7 @@ export function interleavePlaylists<T extends { uri: string }>(
     }
     allocated = cleaned.map((l, i) => l.slice(0, quotas[i]));
   }
+  if (opts.variation) allocated = allocated.map((l) => shuffled(l));
   if (allocated.length === 1) return [...allocated[0]];
 
   // Smooth weighted round-robin over the allocated lists. First decide WHICH
