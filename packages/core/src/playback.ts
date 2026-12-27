@@ -16,7 +16,7 @@ import { analyzer } from './analyzer.js';
 import { LocalFeatureCollector, toAudioFeatures } from './audioFeatures.js';
 import { getMeasuredFeatures, rememberMeasuredFeatures } from './featureStore.js';
 import { writeJsonAtomicSync } from './jsonFile.js';
-import { buildAudioFxChain, isEqPreset } from './audiofx.js';
+import { buildAudioFxChain, clampSpeedFactor, isEqPreset } from './audiofx.js';
 import {
   adaptiveCrossfadeMs,
   beatPadMs,
@@ -945,10 +945,13 @@ export class PlaybackController {
         `${videoS <= 0 ? ' (video duration UNKNOWN)' : ''}`,
     );
     this.endUri = scheduled?.uri ?? null;
-    this.endTimer = setTimeout(() => {
+    const timer = setTimeout(() => {
+      // Token guard: only the currently armed timer may advance the track.
+      if (this.endTimer !== timer) return;
       this.endTimer = null;
       this.onTrackMaybeEnded();
     }, wait);
+    this.endTimer = timer;
     this.scheduleCrossfade(durationMs, positionMs);
   }
 
@@ -3930,8 +3933,14 @@ export class PlaybackController {
    * while preserving our playback position.
    */
   setSpeed(factor: number): void {
-    this.speedFactor = factor;
-    this.queue.setState({ speed: factor });
+    const safe = clampSpeedFactor(factor);
+    if (safe !== factor) {
+      console.warn(`[playback] ignoring out-of-band speed ${factor} — clamped to ${safe}`);
+    } else if (safe !== 1) {
+      console.log(`[playback] explicit speed set to x${safe}`);
+    }
+    this.speedFactor = safe;
+    this.queue.setState({ speed: safe === 1 ? undefined : safe });
     this.applyAudioFx();
     this.restartCurrent();
   }
@@ -4335,6 +4344,7 @@ export class PlaybackController {
   private stallRestartCount = 0;
 
   playAt(index: number): boolean {
+    console.log(`[playback] playAt(${index}) requested`);
     this.resumeOnReconnect = false;
     this.clearCrossfadeTimer();
     this.stopBridge();
@@ -4354,6 +4364,15 @@ export class PlaybackController {
   }
 
   next(keepXfade = false): void {
+    // Name the exact caller in the log so an early/unexpected skip is traceable
+    // (a skip at 40s into a 3-minute track previously left no clue who called it).
+    const frames = (new Error().stack ?? '')
+      .split('\n')
+      .slice(2, 7)
+      .map((l) => l.trim());
+    const caller = frames.find((f) => !f.includes('playback.ts')) ?? frames[0] ?? 'unknown';
+    const outName = this.queue.getCurrentTrack()?.name ?? 'none';
+    console.log(`[playback] next() keepXfade=${keepXfade} leaving "${outName}" via ${caller.slice(0, 180)}`);
     this.resumeOnReconnect = false;
     // A handoff bridge belongs to the track being left; a skip or the natural
     // advance must never keep feeding it over the next song.
@@ -4689,7 +4708,12 @@ export class PlaybackController {
    * track â€” so restoring can never stall playback.
    */
   adoptAudioState(state: { speed?: number; bassBoost?: number; eq?: string; loudnorm?: boolean }): void {
-    if (typeof state.speed === 'number' && state.speed > 0) this.speedFactor = state.speed;
+    if (typeof state.speed === 'number' && Number.isFinite(state.speed) && state.speed > 0) {
+      this.speedFactor = clampSpeedFactor(state.speed);
+      if (this.speedFactor !== 1) {
+        console.log(`[playback] restored session speed x${this.speedFactor} (raw ${state.speed})`);
+      }
+    }
     if (typeof state.bassBoost === 'number' && state.bassBoost > 0) this.bassBoostDb = state.bassBoost;
     if (state.eq && isEqPreset(state.eq)) this.eqPreset = state.eq;
     // On unless a saved session explicitly turned it off.
