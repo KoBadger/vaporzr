@@ -104,7 +104,10 @@ export function adaptiveCrossfadeMs(
   const kb = camelot(inT?.key ?? undefined, inT?.mode ?? undefined);
   if (ka && kb) {
     const d = harmonicDistance(ka, kb);
-    if (d >= 2) {
+    if (d >= 2.5) {
+      factor *= 0.55;
+      why.push(`keys ${ka}→${kb}`);
+    } else if (d >= 2) {
       factor *= 0.7;
       why.push(`keys ${ka}→${kb}`);
     }

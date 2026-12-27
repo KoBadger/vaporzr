@@ -136,15 +136,16 @@ describe('VoiceManager starvation cushion', () => {
     expect(writes.length).toBe(1);
   });
 
-  it('gives up after the cap so a real outage still reaches the rebuild path', () => {
+  it('keeps cushioning past the cap so the player never starves to Idle on long load gaps', () => {
     const { v, writes, state } = setup();
     v.feedPcm(Buffer.alloc(1920));
     state.missedFrames = 1;
     vi.advanceTimersByTime(60 + 10_000 + 200);
     const atCap = writes.length;
-    expect(atCap).toBeGreaterThan(1); // it did cushion the first ~10 s
+    expect(atCap).toBeGreaterThan(1);
     vi.advanceTimersByTime(2000);
-    expect(writes.length).toBe(atCap); // and then stopped for good
+    expect(writes.length).toBeGreaterThan(atCap); // cushion stays armed
+    expect(v.msSinceLastChunk()).toBe(12_260); // real PCM clock still untouched
   });
 
   it('keeps the feed supervisor seeing a dry feed (silence does not stamp lastChunkAt)', () => {

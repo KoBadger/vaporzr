@@ -192,7 +192,7 @@ describe('crossfade handoff re-check', () => {
     await vi.advanceTimersByTimeAsync(2_000); // resolver notices, gives up
 
     expect(calls.blends).toEqual([]);
-    expect(calls.fades).toEqual([2500]);
+    expect(calls.fades).toEqual([900]); // short fallback dip, never a multi-second fade to silence
   });
 
   it('keeps the blend when an earlier track is reordered but next is intact', async () => {
