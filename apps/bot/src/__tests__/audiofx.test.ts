@@ -41,4 +41,13 @@ describe('buildAudioFxChain (EQ + loudnorm)', () => {
     expect(buildAudioFxChain({ bassBoostDb: 8 })).toBe('bass=g=8.0:f=150:width_type=q:width=0.8');
     expect(buildAudioFxChain({ speedFactor: 1.25 })).toBe('aresample=48000,asetrate=60000,aresample=48000');
   });
+
+  it('never emits a 2x or otherwise out-of-band speed factor', () => {
+    // Stale state, config strings or bridge messages cannot make asetrate 2x.
+    expect(buildAudioFxChain({ speedFactor: 2 })).toContain('asetrate=60000');
+    expect(buildAudioFxChain({ speedFactor: 2 })).not.toContain('96000');
+    expect(buildAudioFxChain({ speedFactor: NaN })).toBe('');
+    expect(buildAudioFxChain({ speedFactor: 0 })).toBe('');
+    expect(buildAudioFxChain({ speedFactor: 0.2 })).toContain('asetrate=40800');
+  });
 });

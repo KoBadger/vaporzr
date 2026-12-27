@@ -49,6 +49,19 @@ export interface AudioFxInput {
   speedFactor?: number;
 }
 
+/**
+ * Allowed pitch/tempo speed band. Presets are slowed (0.85) and nightcore (1.25);
+ * clamping here guarantees no stale state, config string or bridge message can
+ * ever push `asetrate` into 2x (or faster) chipmunk audio.
+ */
+export const MIN_SPEED_FACTOR = 0.85;
+export const MAX_SPEED_FACTOR = 1.25;
+
+export function clampSpeedFactor(factor: number): number {
+  if (typeof factor !== 'number' || !Number.isFinite(factor) || factor <= 0) return 1;
+  return Math.min(MAX_SPEED_FACTOR, Math.max(MIN_SPEED_FACTOR, factor));
+}
+
 /** Build the `-af` stages appended after the base normalize + fade-in stage. */
 export function buildAudioFxChain(input: AudioFxInput): string {
   const stages: string[] = [];
@@ -60,11 +73,12 @@ export function buildAudioFxChain(input: AudioFxInput): string {
     // speakers instead of only sub-bass. q=0.8 is a moderate, non-boomy slope.
     stages.push(`bass=g=${(input.bassBoostDb ?? 0).toFixed(1)}:f=150:width_type=q:width=0.8`);
   }
-  if ((input.speedFactor ?? 1) !== 1) {
+  const speed = clampSpeedFactor(input.speedFactor ?? 1);
+  if (speed !== 1) {
     // asetrate shifts the sample-rate *field* only (pitch + tempo move
     // together); pre-resample to a known 48k so the factor is exact
     // regardless of the source's native rate, then aresample back out.
-    const shifted = Math.round(48000 * (input.speedFactor ?? 1));
+    const shifted = Math.round(48000 * speed);
     stages.push(`aresample=48000,asetrate=${shifted},aresample=48000`);
   }
   return stages.join(',');
