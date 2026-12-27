@@ -114,6 +114,7 @@ import { isArchiveDetailsUrl, resolveInternetArchive } from '@vaporzr/core/inter
 import { resolveSonglink } from '@vaporzr/core/songlink';
 import { isAppleMusicUrl, resolveAppleMusicUrl } from '@vaporzr/core/apple';
 import {
+  expandSoundcloudUrl,
   isSoundcloudSetUrl,
   isSoundcloudUrl,
   resolveSoundcloudSet,
@@ -16938,11 +16939,12 @@ async function resolvePlayInput(query: string): Promise<ResolvedTrack[]> {
   if (isAppleMusicUrl(query)) {
     return resolveAppleMusicUrl(query);
   }
-  if (isSoundcloudSetUrl(query)) {
-    return resolveSoundcloudSet(query);
-  }
   if (isSoundcloudUrl(query)) {
-    return [await resolveSoundcloudVideo(query)];
+    // Short links (on.soundcloud.com/<code>) can point at a playlist/set — expand
+    // redirects first so a set queues its tracks instead of resolving as one track.
+    const expanded = await expandSoundcloudUrl(query);
+    if (isSoundcloudSetUrl(expanded)) return resolveSoundcloudSet(expanded);
+    return [await resolveSoundcloudVideo(expanded)];
   }
   if (isAudiusUrl(query)) {
     const a = await resolveAudius(query);
