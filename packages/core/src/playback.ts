@@ -1118,7 +1118,10 @@ export class PlaybackController {
     const [outMeta, inMeta] = await Promise.all([this.trackAudioMeta(current), this.trackAudioMeta(next)]);
     if (!fresh()) return;
     const ratio = tempoMatchRatio(outMeta.tempo, inMeta.tempo);
-    const bridgeMs = next.source === 'spotify' && !this.spotifyFallback ? PlaybackController.BRIDGE_MAX_MS : 0;
+    // Decode only the blend head. The 12 s YouTube bridge is retired: its head
+    // often came from a different video cut than Spotify's master and left a
+    // pre-roll backlog that flushed into the stream as audible lag/jumps.
+    const bridgeMs = 0;
     const decode = this.voice.decodeHeadPcm(url, xfadeMs + bridgeMs, ratio);
     if (task) {
       task.ratio = ratio;
@@ -1153,7 +1156,7 @@ export class PlaybackController {
     xfadeMs: number,
     durationMs?: number,
   ): Promise<void> {
-    const bridgeMs = next.source === 'spotify' && !this.spotifyFallback ? PlaybackController.BRIDGE_MAX_MS : 0;
+    const bridgeMs = 0;
     if (!outgoingUri) return;
 
     // Keys decide whether an overlap blend sounds harmonic or like a clash.
@@ -1174,56 +1177,6 @@ export class PlaybackController {
       // Even on a quick cut, a ready head keeps the room audio going through
       // librespot's load (the old path faded out, then sat silent while the
       // next track loaded â€” heard as the player going Idle and skipping).
-      const pr = this.preRenderedHead;
-      if (
-        bridgeMs > 0 &&
-        pr &&
-        pr.uri === next.uri &&
-        pr.xfadeMs === xfadeMs &&
-        pr.pcm.length >= PlaybackController.BRIDGE_SLICE_BYTES
-      ) {
-        this.preRenderedHead = null;
-        this.pendingBridge = {
-          uri: next.uri,
-          pcm: pr.pcm.subarray(0, Math.min(pr.pcm.length, Math.round(bridgeMs * 192))),
-          startMs: 0,
-          ratio: pr.ratio,
-        };
-      }
-      if (!this.pendingBridge && bridgeMs > 0) {
-        // No ready head: share the in-flight pre-render decode, or decode live
-        // from the cached URL (same bounded race the blend path uses). Without
-        // a bridge the quick cut fades into librespot's load silence — and the
-        // player goes Idle at the start (2026-12-26 "Fresh" handoff).
-        const raceDecode = async (decode: Promise<Buffer | null>): Promise<Buffer | null> => {
-          const timeout = new Promise<null>((r) => {
-            const t = setTimeout(() => r(null), 2500);
-            t.unref?.();
-          });
-          return Promise.race([decode, timeout]);
-        };
-        const task = this.preRenderTask;
-        let head: Buffer | null = null;
-        let ratio = tempoMatchRatio(outMeta.tempo, inMeta.tempo);
-        if (task && task.uri === next.uri && task.xfadeMs === xfadeMs && task.decode) {
-          head = await raceDecode(task.decode);
-          ratio = task.ratio;
-        }
-        if (!head) {
-          const url = await this.resolveBlendUrl(outgoingUri, next);
-          if (url && this.nextIsStill(outgoingUri, next)) {
-            head = await raceDecode(this.voice.decodeHeadPcm(url, bridgeMs, ratio));
-          }
-        }
-        if (head && head.length >= PlaybackController.BRIDGE_SLICE_BYTES && this.nextIsStill(outgoingUri, next)) {
-          this.pendingBridge = {
-            uri: next.uri,
-            pcm: head.subarray(0, Math.min(head.length, Math.round(bridgeMs * 192))),
-            startMs: 0,
-            ratio,
-          };
-        }
-      }
       const quickMs = Math.min(xfadeMs, 900);
       this.sequentialFade(next, quickMs, outgoingUri, xfadeMs);
       return;
@@ -1308,19 +1261,11 @@ export class PlaybackController {
     const actualBlendMs = built.blendMs;
     padMs = built.padMs;
     const overlay = built.pcm;
-    const bridgeOffsetBytes = built.bridgeOffsetBytes;
     const consumedNativeMs = handoffOffsetMs(actualBlendMs, padMs, ratio);
     this.pendingXfadeSeekMs = consumedNativeMs;
-    const bridgeTail = Math.min(head.length - bridgeOffsetBytes, Math.max(0, Math.round(bridgeMs * 192)));
-    this.pendingBridge =
-      bridgeMs > 0 && bridgeTail >= PlaybackController.BRIDGE_SLICE_BYTES
-        ? {
-            uri: next.uri,
-            pcm: head.subarray(bridgeOffsetBytes, bridgeOffsetBytes + bridgeTail),
-            startMs: consumedNativeMs,
-            ratio,
-          }
-        : null;
+    // The blend head played as a mix-stream overlay; start the incoming Spotify track
+    // natively at pendingXfadeSeekMs with no YouTube-head bridge on top.
+    this.pendingBridge = null;
     // Schedule the overlay against the outgoing track's real PCM content when we
     // can (native Spotify: exact frame; ffmpeg streams: VoiceManager's content
     // clock). A wall-clock timer starts it while librespot/ffmpeg is still
@@ -1333,7 +1278,7 @@ export class PlaybackController {
       // and an outgoing-PCM-only overlay stalled with it until the player Idled.
       this.voice.queueSfxPcm(overlay);
       this.armOverlayHandoff(outgoingUri, overlay.length / 192);
-      scheduledAt = `mix-stream overlay ${(overlay.length / 192 / 1000).toFixed(3)}s + bridge`;
+      scheduledAt = `mix-stream overlay ${(overlay.length / 192 / 1000).toFixed(3)}s (no bridge)`;
     } else if (durMs > 0 && xfadeMs > overlay.length / 192) {
       // Non-native outgoing stream: the wall timer fired at (track end - xfade),
       // but adaptive blends and pads can be shorter. Wait the difference so the
@@ -1358,8 +1303,7 @@ export class PlaybackController {
       `[playback] crossfade: blending "${next.name}" over the last ${(actualBlendMs / 1000).toFixed(1)}s` +
         `${adapt.reason ? ` (adaptive from ${(xfadeMs / 1000).toFixed(1)}s: ${adapt.reason})` : ''}` +
         `${ratio !== 1 ? ` (tempo x${ratio.toFixed(3)})` : ''}` +
-        `${padMs !== 0 ? ` (beat-aligned ${padMs > 0 ? '+' : ''}${padMs}ms)` : ''} â€” next starts ${(this.pendingXfadeSeekMs / 1000).toFixed(1)}s in` +
-        `${this.pendingBridge ? ` + ${Math.round(this.pendingBridge.pcm.length / 192)}ms bridge` : ''}` +
+        `${padMs !== 0 ? ` (beat-aligned ${padMs > 0 ? '+' : ''}${padMs}ms)` : ''} — next starts ${(this.pendingXfadeSeekMs / 1000).toFixed(1)}s in` +
         ` (${scheduledAt})`,
     );
   }
@@ -2137,7 +2081,9 @@ export class PlaybackController {
         return;
       }
       const remainingSfx = this.voice.getSfxOverlayRemainingMs?.() ?? 0;
-      if (remainingSfx <= 150 || Date.now() >= deadline) {
+      // Hand over with ~0.9 s of blend head still sounding so librespot's ~1 s load
+      // overlaps the end of the blend instead of leaving a silent pause.
+      if (remainingSfx <= 900 || Date.now() >= deadline) {
         this.clearOverlayHandoff();
         this.contentCue = null;
         this.trackContentUri = null;
@@ -2147,7 +2093,7 @@ export class PlaybackController {
       this.overlayHandoffTimer = setTimeout(check, Math.min(200, Math.max(40, remainingSfx - 120)));
       this.overlayHandoffTimer.unref?.();
     };
-    this.overlayHandoffTimer = setTimeout(check, Math.max(40, overlayMs - 150));
+    this.overlayHandoffTimer = setTimeout(check, Math.max(40, overlayMs - 1_100));
     this.overlayHandoffTimer.unref?.();
   }
 

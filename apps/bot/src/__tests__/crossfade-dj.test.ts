@@ -100,11 +100,10 @@ describe('DJ crossfade enhancements (key clash, pre-render, local tempo)', () =>
     await internal.startCrossfade(cur.uri, next, 3000);
 
     expect(voice.queueSfxPcm).not.toHaveBeenCalled();
-    // No ready pre-render, so the quick cut decodes the bridge head live rather
-    // than fading into librespot's load silence (player Idle at the start).
-    expect(voice.decodeHeadPcm).toHaveBeenCalledTimes(1);
-    expect(internal.pendingBridge?.uri).toBe(next.uri);
-    expect(internal.pendingBridge?.startMs).toBe(0);
+    // A key-clash quick cut goes straight to Spotify from 0:00 after a short
+    // end-of-track fade — no YouTube bridge starting the device 5 s in.
+    expect(voice.decodeHeadPcm).not.toHaveBeenCalled();
+    expect(internal.pendingBridge).toBeNull();
     expect(internal.pendingXfadeSeekMs).toBe(0);
     // The quick cut lands near track end (delay before fade starts, then <=900ms fade).
     vi.advanceTimersByTime(5000);
