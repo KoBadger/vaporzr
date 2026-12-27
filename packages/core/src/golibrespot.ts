@@ -574,6 +574,37 @@ export class GoLibrespotManager implements SpotifyBackend {
   }
 
   /**
+   * Track URIs Spotify refused to stream ("media is restricted", region-locked,
+   * unavailable on this account). `/player/play` returns 200 as soon as the load
+   * job is queued, then go-librespot retries the track dozens of times and parks
+   * itself at `paused: true, track: null` — the only place that names the cause is
+   * stderr. Read just the last 32 KB so this is a sub-millisecond lookup.
+   */
+  getUnplayableUris(): Set<string> {
+    const out = new Set<string>();
+    try {
+      const file = path.join(config.goLibrespotConfigDir, 'stderr.log');
+      const size = fs.statSync(file).size;
+      if (size <= 0) return out;
+      const start = Math.max(0, size - 32_768);
+      const buf = Buffer.alloc(size - start);
+      const fd = fs.openSync(file, 'r');
+      try {
+        fs.readSync(fd, buf, 0, buf.length, start);
+      } finally {
+        fs.closeSync(fd);
+      }
+      const text = buf.toString('utf8');
+      const re = /(?:skipping unplayable media: |failed creating stream for )(spotify:track:[A-Za-z0-9]+)/g;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(text)) !== null) out.add(m[1]);
+    } catch {
+      /* stderr.log not written yet */
+    }
+    return out;
+  }
+
+  /**
    * Start playback of a Spotify URI via the local API.
    *
    * `positionMs` is passed to go-librespot's `/player/play`, which loads the
