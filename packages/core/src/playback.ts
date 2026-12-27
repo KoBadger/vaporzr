@@ -1051,6 +1051,19 @@ export class PlaybackController {
     const pick = (): string | undefined =>
       this.freshStreamUrl(next.uri) ?? (next.source === 'local' ? next.filePath : undefined);
     let url = pick();
+    if (!url && next.source === 'soundcloud') {
+      // Lazy SoundCloud playlist entries have no pre-cached stream URL (and their
+      // queued name can still be a bare numeric id that fails YouTube search).
+      // Resolve the SoundCloud source itself — fast and immune to YouTube 429/403.
+      const sc = await Promise.race([
+        resolveSoundcloudVideo(soundcloudUriToUrl(next.uri)).catch(() => null),
+        new Promise<null>((r) => {
+          const t = setTimeout(() => r(null), 12_000);
+          t.unref?.();
+        }),
+      ]);
+      if (sc?.streamUrl && this.nextIsStill(outgoingUri, next)) return sc.streamUrl;
+    }
     for (let i = 0; i < 8 && !url; i++) {
       await new Promise((r) => setTimeout(r, 250));
       // The queue may have changed while we waited â€” never blend over the wrong
@@ -1168,20 +1181,6 @@ export class PlaybackController {
       return;
     }
     const durMs = durationMs && durationMs > 0 ? durationMs : (currentTrack?.durationMs ?? 0);
-    if (keysClash(outMeta, inMeta)) {
-      console.log(
-        `[playback] crossfade: keys clash (${camelotPairLabel(outMeta, inMeta)}) â€” quick cut into "${next.name}" instead of blending`,
-      );
-      this.pendingXfadeSeekMs = 0;
-      this.pendingBridge = null;
-      // Even on a quick cut, a ready head keeps the room audio going through
-      // librespot's load (the old path faded out, then sat silent while the
-      // next track loaded â€” heard as the player going Idle and skipping).
-      const quickMs = Math.min(xfadeMs, 900);
-      this.sequentialFade(next, quickMs, outgoingUri, xfadeMs);
-      return;
-    }
-
     // Use the pre-rendered head if it is ready (or share its in-flight decode if
     // it already started decoding): no second ffmpeg spawn at crossfade time.
     // If pre-render is still polling for a URL we do NOT wait on it â€” decode live.
@@ -1205,7 +1204,8 @@ export class PlaybackController {
       ratio = task.ratio;
       outTempo = task.outTempo;
     } else {
-      // Spotifyâ†’Spotify without a pre-rendered/blend stream has no second source.
+      // No ready head for a native Spotify track: do the short 350 ms dip now
+      // rather than waiting on live YouTube resolution inside the window.
       const known = next.source === 'local' ? next.filePath : this.freshStreamUrl(next.uri);
       if (!known && next.source === 'spotify') {
         console.log(`[playback] crossfade: sequential fade for "${next.name}" (librespot has one stream)`);
@@ -1223,9 +1223,28 @@ export class PlaybackController {
       outTempo = outMeta.tempo;
       ratio = tempoMatchRatio(outMeta.tempo, inMeta.tempo);
       head = await this.voice.decodeHeadPcm(url, xfadeMs + bridgeMs, ratio);
+      if (!head && next.source !== 'local' && !url.toLowerCase().endsWith('.m3u8') && !url.includes('.m3u8?')) {
+        // Cached googlevideo URL 403'd (exit rotated) — re-resolve once and retry.
+        this.streamCache.delete(next.uri);
+        this.streamCacheAt.delete(next.uri);
+        const freshVideo = await Promise.race([
+          this.resolveYoutubeMatch(next).catch(() => null),
+          new Promise<null>((r) => {
+            const t = setTimeout(() => r(null), 8_000);
+            t.unref?.();
+          }),
+        ]);
+        if (freshVideo?.streamUrl && this.nextIsStill(outgoingUri, next)) {
+          this.cacheSet(next.uri, freshVideo);
+          head = await this.voice.decodeHeadPcm(freshVideo.streamUrl, xfadeMs + bridgeMs, ratio);
+        }
+      }
     }
     if (!head) {
-      console.log(`[playback] crossfade skipped â€” could not decode the head of "${next.name}"`);
+      console.log(`[playback] crossfade head unavailable — sequential fade for "${next.name}"`);
+      if (this.queue.getCurrentTrack()?.uri === outgoingUri) {
+        this.sequentialFade(next, xfadeMs, outgoingUri);
+      }
       return;
     }
     // The queue may have changed while decoding â€” don't mix over the wrong song.
@@ -1332,7 +1351,7 @@ export class PlaybackController {
     }
     // Keep the no-bridge dip brief: a 900 ms fade-out followed by librespot's
     // load gap was heard as the song stopping before the next one starts.
-    const fadeMs = next.source === 'spotify' ? Math.min(xfadeMs, 350) : xfadeMs;
+    const fadeMs = Math.min(xfadeMs, next.source === 'spotify' ? 350 : 900);
     const outgoing = this.queue.getCurrentTrack();
     const durMs = outgoing?.durationMs ?? 0;
     const start = (): void => {
@@ -3972,19 +3991,16 @@ export class PlaybackController {
    */
   private onFeedOrphaned(): void {
     const now = Date.now();
-    if (now - this.lastOrphanRepairAt < 5_000) return;
+    if (now - this.lastOrphanRepairAt < 3_000) return;
     const state = this.queue.getState();
     if (!state.playing || !state.track) return;
     if (this.voice.isPaused?.()) return;
     if (!stallRecoveryAllowed(this.voice.isDeckEngaged?.())) return;
-    // Rebuilding the mix stream only repairs a stream that died while PCM was
-    // flowing. When the resampler has produced nothing for >5 s (an unplayable
-    // Spotify release, a wedged device), rebuilding an empty stream every 5 s
-    // just churned player resources and reset watchdog timers. Leave that to
-    // the unplayable-release watcher and stall recovery.
-    if (!this.lastSpotifyPcmAt || now - this.lastSpotifyPcmAt > 5_000) return;
+    // Rebuild the mix stream/resource right away — including while Spotify is
+    // still loading the track. Leaving stream=null until PCM trickled in caused
+    // 4-5s silences after handoffs, and the keepalive cushion rides the load now.
     this.lastOrphanRepairAt = now;
-    console.warn(`[playback] PCM arrived with no mix stream on "${state.track.name}" â€” rebuilding the feed`);
+    console.warn(`[playback] mix stream ended while playing "${state.track.name}" — rebuilding the feed`);
     this.startSpotifyFeed();
   }
 

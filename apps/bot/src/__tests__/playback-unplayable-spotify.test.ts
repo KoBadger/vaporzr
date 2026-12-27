@@ -203,14 +203,12 @@ describe('unplayable Spotify releases', () => {
     expect(recoverSpy).toHaveBeenCalledTimes(1);
   });
 
-  it('onFeedOrphaned does not churn stream rebuilds when no Spotify PCM is flowing', () => {
+  it('onFeedOrphaned rebuilds an orphaned stream immediately and throttles bursts', () => {
     const { controller, voice } = build();
     const c = controller as unknown as Record<string, unknown>;
     (c.onFeedOrphaned as () => void)();
-    expect(voice.startStream).not.toHaveBeenCalled();
-    expect(voice.resume).not.toHaveBeenCalled();
-
-    c.lastSpotifyPcmAt = Date.now();
+    expect(voice.startStream).toHaveBeenCalledTimes(1);
+    // A burst of follow-up signals inside 3 s does not rebuild again.
     (c.onFeedOrphaned as () => void)();
     expect(voice.startStream).toHaveBeenCalledTimes(1);
   });

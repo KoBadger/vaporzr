@@ -2422,9 +2422,10 @@ export class VoiceManager implements AudioTransport {
     const maxBytes = Math.ceil(seconds * 48000) * 4;
     const isHttp = /^https?:\/\//i.test(url);
     const isHls = isHttp && /\.m3u8(\?|$)/i.test(url);
-    if (isHls) return null;
     const args = ['-hide_banner', '-loglevel', 'error'];
-    if (isHttp) args.push('-i', 'pipe:0', '-t', String(seconds));
+    // HLS playlists (SoundCloud streams) must be opened by ffmpeg's HLS demuxer
+    // directly, not piped raw playlist text into ffmpeg's stdin.
+    if (isHttp && !isHls) args.push('-i', 'pipe:0', '-t', String(seconds));
     else args.push('-t', String(seconds), '-i', url);
     args.push('-vn', '-ac', '2', '-ar', '48000');
     // Time-stretch so the incoming head matches the outgoing tempo (-t caps the
@@ -2464,7 +2465,7 @@ export class VoiceManager implements AudioTransport {
       proc.stderr?.on('data', () => {});
       proc.on('error', () => finish(null));
       proc.on('exit', () => finish(out.length ? Buffer.concat(out).subarray(0, maxBytes) : null));
-      if (isHttp) {
+      if (isHttp && !isHls) {
         void this.fetchHeadIntoStdin(url, proc, Math.max(maxBytes * 6, 1_500_000));
       } else {
         try {
@@ -3153,15 +3154,10 @@ export class VoiceManager implements AudioTransport {
       this.scheduleKeepAliveTick();
       return;
     }
-    const now = Date.now();
-    if (this.keepAliveSince === 0) this.keepAliveSince = now;
-    if (now - this.keepAliveSince > VoiceManager.KEEPALIVE_MAX_MS) {
-      // A real outage, not a hand-off gap: stop cushioning and let the player
-      // fall Idle so the orphan path rebuilds the feed (unchanged recovery).
-      this.keepAliveSince = 0;
-      this.keepAlivePrimed = false;
-      return;
-    }
+    // Never switch the cushion off permanently mid-gap: an Idle AudioPlayer drops
+    // the stream and forces a multi-second silent rebuild on the next handoff.
+    // Keep pacing silence while PCM is expected; the watchdog separately tracks
+    // real PCM (lastChunkAt / lastRealPcmAt) to detect and recover dead sources.
     const state = this.player?.state.status;
     if (state === AudioPlayerStatus.Playing || state === AudioPlayerStatus.Buffering) {
       // Only start once the player has actually run out: @discordjs/voice

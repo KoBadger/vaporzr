@@ -77,11 +77,10 @@ describe('DJ crossfade enhancements (key clash, pre-render, local tempo)', () =>
     vi.unstubAllGlobals();
   });
 
-  it('does a short cut instead of blending when musical keys clash', async () => {
+  it('blends a shortened overlap instead of skipping crossfade when musical keys clash', async () => {
     const { queue, voice, controller } = setup();
     const cur = queue.getCurrentTrack()!;
     const next = queue.getSnapshot().tracks[1];
-    // 8A (A minor) vs 11A (F# minor, key 6) -> distance 3 -> clash.
     rememberMeasuredFeatures(cur.uri, { tempo: 128, key: 9, mode: 0, energy: 0.7 });
     rememberMeasuredFeatures(next.uri, { tempo: 128, key: 6, mode: 0, energy: 0.7 });
 
@@ -94,22 +93,14 @@ describe('DJ crossfade enhancements (key clash, pre-render, local tempo)', () =>
       streamCacheAt: Map<string, number>;
     };
     internal.preRenderTask = null;
-    // Give the next track a decodable stream so ONLY the key clash prevents a blend.
     internal.streamCache.set(next.uri, { streamUrl: 'https://example.com/clash-head.m4a' });
     internal.streamCacheAt.set(next.uri, Date.now());
-    await internal.startCrossfade(cur.uri, next, 3000);
+    await internal.startCrossfade(cur.uri, next, 6000);
+    await vi.advanceTimersByTimeAsync(3000);
 
-    expect(voice.queueSfxPcm).not.toHaveBeenCalled();
-    // A key-clash quick cut goes straight to Spotify from 0:00 after a short
-    // end-of-track fade — no YouTube bridge starting the device 5 s in.
-    expect(voice.decodeHeadPcm).not.toHaveBeenCalled();
+    expect(voice.queueSfxPcm).toHaveBeenCalledTimes(1);
     expect(internal.pendingBridge).toBeNull();
-    expect(internal.pendingXfadeSeekMs).toBe(0);
-    // The quick cut lands near track end (delay before fade starts, then <=900ms fade).
-    vi.advanceTimersByTime(5000);
-    expect(voice.fadeOutResource).toHaveBeenCalledWith(expect.any(Number), expect.any(Function));
-    const ms = (voice.fadeOutResource as unknown as { mock: { calls: number[][] } }).mock.calls.at(-1)![0];
-    expect(ms).toBeLessThanOrEqual(900);
+    expect(internal.pendingXfadeSeekMs).toBeGreaterThan(0);
   });
 
   it('still blends when one key is unknown and uses the pre-rendered head without re-decoding', async () => {
