@@ -47,6 +47,7 @@ import {
   spotifySeek,
   spotifySetShuffle,
   spotifySetVolume,
+  searchTracks,
   SpotifyError,
   type ResolvedTrack,
 } from '@vaporzr/core/spotify';
@@ -520,6 +521,14 @@ export class PlaybackController {
   ];
   /** Invalidates in-flight play() calls when skip/previous/stop changes the cursor. */
   private playGeneration = 0;
+  /** Spotify track URIs refused by go-librespot (region/catalog restriction) and when we learned that. */
+  private readonly unplayableSpotifyUris = new Map<string, number>();
+  /** Poll timer watching a just-issued Spotify track until the device confirms it or refuses it. */
+  private unplayableTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Alternative Spotify releases already tried for the current failing track (guards against release loops). */
+  private unplayableAltKey = '';
+  private readonly unplayableAltTried = new Set<string>();
+  private unplayableRecoveryActive = false;
   /**
    * Timestamp until which a track start is considered in flight. The stall
    * watchdog used to fire while a natural-advance play() was still resolving
@@ -2773,16 +2782,22 @@ export class PlaybackController {
       // device starts preRoll deeper into the track: its first PCM lines up
       // with the bridge frontier with no fast-forward/skip.
       const deviceStartMs = initialPositionMs + this.bridgePreRollContentMs;
+      if (this.isUnplayableSpotifyUri(current.uri)) {
+        void this.recoverUnplayableSpotify(current, generation, current.uri);
+        return;
+      }
       try {
         const positionedByPlay = await this.playOnDevice(device.id, current.uri, deviceStartMs);
         if (generation !== this.playGeneration || this.queue.getCurrentTrack()?.uri !== current.uri) {
-          this.pauseSpotifyAny();
+          // A newer start already owns the shared Spotify device — pausing here
+          // used to pause THAT track underneath the room.
           return;
         }
         this.spotifyRetryAttempts = 0;
         this.seekStallResume(current.uri, positionedByPlay);
         if (!positionedByPlay) this.seekAfterCrossfade(deviceStartMs);
         this.scheduleBridgeArm(current.uri, generation);
+        this.watchSpotifyTrackLoad(current, generation, current.uri);
       } catch (err) {
         if (err instanceof SpotifyError && err.status === 404 && this.librespot?.ensureDevice) {
           // Device not registered (usually librespot mid-reconnect). Re-register
@@ -2797,13 +2812,14 @@ export class PlaybackController {
             this.startSpotifyFeed();
             const positionedByPlay = await this.playOnDevice(device.id, current.uri, deviceStartMs);
             if (generation !== this.playGeneration || this.queue.getCurrentTrack()?.uri !== current.uri) {
-              this.pauseSpotifyAny();
+              // Do not pause the shared device on behalf of a superseded start.
               return;
             }
             this.spotifyRetryAttempts = 0;
             this.seekStallResume(current.uri, positionedByPlay);
             if (!positionedByPlay) this.seekAfterCrossfade(deviceStartMs);
             this.scheduleBridgeArm(current.uri, generation);
+            this.watchSpotifyTrackLoad(current, generation, current.uri);
           } catch (retryErr) {
             this.stopSpotifyFeed();
             this.voice.stopStream();
@@ -3495,6 +3511,145 @@ export class PlaybackController {
     return false;
   }
 
+  /** True (and cached for 6h) when go-librespot logged Spotify refusing this track URI. */
+  private isUnplayableSpotifyUri(uri: string): boolean {
+    const reported = this.librespot?.getUnplayableUris?.();
+    if (reported) {
+      const now = Date.now();
+      for (const u of reported) {
+        if (!this.unplayableSpotifyUris.has(u)) this.unplayableSpotifyUris.set(u, now);
+      }
+    }
+    const at = this.unplayableSpotifyUris.get(uri);
+    if (!at) return false;
+    if (Date.now() - at > 6 * 60 * 60_000) {
+      this.unplayableSpotifyUris.delete(uri);
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * `/player/play` on go-librespot returns 200 as soon as the load job is queued.
+   * When Spotify refuses the track ("media is restricted"), the daemon retries it
+   * ~50x in a second and parks itself at `paused: true, track: null` — the bot then
+   * sat on a silent timer, re-issuing the same dead URI every stall window and
+   * rebuilding an empty mix stream every few seconds. Watch for the daemon's
+   * refusal lines right after issuing play so a refused release swaps to a
+   * playable Spotify release (or YouTube) in ~1 s instead of ~60 s.
+   */
+  private watchSpotifyTrackLoad(track: TrackInfo, generation: number, uri: string): void {
+    if (!this.librespot?.getUnplayableUris) return;
+    if (this.unplayableTimer) clearTimeout(this.unplayableTimer);
+    this.unplayableTimer = null;
+    const startedAt = Date.now();
+    const check = (): void => {
+      this.unplayableTimer = null;
+      if (generation !== this.playGeneration) return;
+      if (this.queue.getCurrentTrack()?.uri !== uri) return;
+      if (this.isUnplayableSpotifyUri(uri)) {
+        void this.recoverUnplayableSpotify(track, generation, uri);
+        return;
+      }
+      if (Date.now() - startedAt >= 8_000) return;
+      this.unplayableTimer = setTimeout(check, 250);
+      this.unplayableTimer.unref?.();
+    };
+    this.unplayableTimer = setTimeout(check, 150);
+    this.unplayableTimer.unref?.();
+  }
+
+  /** Find a different Spotify track release of the same song (region/catalog restrictions are per-release). */
+  private async findAlternativeSpotifyTrack(track: TrackInfo): Promise<ResolvedTrack | null> {
+    // The original bad URI + at most 2 alternate Spotify releases, then YouTube.
+    if (this.unplayableAltTried.size > 2) return null;
+    const query = `${track.name} ${(track.artists ?? []).join(' ')}`.trim();
+    let results: ResolvedTrack[];
+    try {
+      results = await searchTracks(query, 10);
+    } catch (err) {
+      console.warn(
+        `[playback] Spotify alternative search failed for "${track.name}": ${err instanceof Error ? err.message : err}`,
+      );
+      return null;
+    }
+    const candidates = results.filter(
+      (r) =>
+        r.uri.startsWith('spotify:track:') &&
+        !this.unplayableAltTried.has(r.uri) &&
+        !this.isUnplayableSpotifyUri(r.uri),
+    );
+    if (candidates.length === 0) return null;
+    const targetDur = track.durationMs || 0;
+    candidates.sort(
+      (a, b) => Math.abs((a.durationMs || targetDur) - targetDur) - Math.abs((b.durationMs || targetDur) - targetDur),
+    );
+    return candidates[0];
+  }
+
+  /**
+   * Recover a Spotify URI that Spotify refuses to stream: swap the current queue
+   * item to another playable release of the same track and restart cleanly at
+   * the position reached, or fall back to YouTube when no release plays.
+   */
+  private async recoverUnplayableSpotify(track: TrackInfo, generation: number, badUri: string): Promise<void> {
+    if (generation !== this.playGeneration || this.unplayableRecoveryActive) return;
+    if (this.queue.getCurrentTrack()?.uri !== badUri) return;
+    if (this.unplayableTimer) {
+      clearTimeout(this.unplayableTimer);
+      this.unplayableTimer = null;
+    }
+    this.unplayableRecoveryActive = true;
+    this.unplayableSpotifyUris.set(badUri, Date.now());
+    try {
+      const key = `${track.name.toLowerCase()}|${(track.artists?.[0] ?? '').toLowerCase()}`;
+      if (this.unplayableAltKey !== key) {
+        this.unplayableAltKey = key;
+        this.unplayableAltTried.clear();
+      }
+      this.unplayableAltTried.add(badUri);
+
+      const pos = Math.max(0, Math.min(track.durationMs || 0, this.queue.getState().positionMs ?? 0));
+      const alt = await this.findAlternativeSpotifyTrack(track);
+      if (generation !== this.playGeneration) return;
+
+      if (!alt) {
+        console.warn(`[playback] no playable Spotify release for "${track.name}" — falling back to YouTube`);
+        try {
+          await this.playYoutubeFallback(track, generation, pos);
+        } catch (err) {
+          console.warn(
+            `[playback] YouTube fallback after unplayable Spotify track failed: ${err instanceof Error ? err.message : err}`,
+          );
+          if (generation === this.playGeneration) this.next();
+        }
+        return;
+      }
+
+      const nextTrack: TrackInfo = {
+        ...track,
+        uri: alt.uri,
+        name: alt.name || track.name,
+        artists: alt.artists?.length ? alt.artists : track.artists,
+        album: alt.album || track.album,
+        durationMs: alt.durationMs || track.durationMs,
+      };
+      console.warn(
+        `[playback] Spotify refused release ${badUri} for "${track.name}" — switching to playable release ${alt.uri}`,
+      );
+      this.queue.updateCurrentTrack(nextTrack);
+      // Pass the duplicate-start guard and resume from where playback had reached.
+      this.lastPlayUri = null;
+      this.stallResumeMs = pos;
+      this.stallResumeUri = nextTrack.uri;
+      this.queue.setState({ playing: true });
+      this.unplayableRecoveryActive = false;
+      await this.play();
+    } finally {
+      this.unplayableRecoveryActive = false;
+    }
+  }
+
   /** After a stall-driven re-issue, seek the resumed track back to where it
    *  dried up so the listener hears continuity instead of a restart. Only
    *  fires when the track being played is the one that stalled (a skip in
@@ -3823,6 +3978,12 @@ export class PlaybackController {
         return;
       }
       if (state.playing && (playing.source ?? 'spotify') === 'spotify' && !this.spotifyFallback) {
+        // Spotify refused this URI outright: re-issuing it on the stall timer
+        // just made the room pause again — swap release / fall back right away.
+        if (this.isUnplayableSpotifyUri(playing.uri)) {
+          void this.recoverUnplayableSpotify(playing, this.playGeneration, playing.uri);
+          return;
+        }
         // Second stall for the same track: the re-issue did not restore the
         // feed, so re-issuing again would only buy more silence. Play the
         // YouTube match instead so the song actually comes back.
@@ -3870,6 +4031,12 @@ export class PlaybackController {
     if (!state.playing || !state.track) return;
     if (this.voice.isPaused?.()) return;
     if (!stallRecoveryAllowed(this.voice.isDeckEngaged?.())) return;
+    // Rebuilding the mix stream only repairs a stream that died while PCM was
+    // flowing. When the resampler has produced nothing for >5 s (an unplayable
+    // Spotify release, a wedged device), rebuilding an empty stream every 5 s
+    // just churned player resources and reset watchdog timers. Leave that to
+    // the unplayable-release watcher and stall recovery.
+    if (!this.lastSpotifyPcmAt || now - this.lastSpotifyPcmAt > 5_000) return;
     this.lastOrphanRepairAt = now;
     console.warn(`[playback] PCM arrived with no mix stream on "${state.track.name}" â€” rebuilding the feed`);
     this.startSpotifyFeed();

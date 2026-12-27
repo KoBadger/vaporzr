@@ -88,6 +88,8 @@ export interface SpotifyBackend {
   playUri?(uri: string, opts?: { positionMs?: number }): Promise<boolean>;
   /** go-librespot only: current local /status (track uri, paused, buffering, position). */
   getState?(): Promise<unknown>;
+  /** go-librespot only: Spotify track URIs the daemon refused to stream (e.g. `media is restricted`), parsed from recent stderr. */
+  getUnplayableUris?(): Set<string>;
   /** go-librespot only: drop the next `ms` of PCM while reading ahead. */
   fastForwardPcm?(ms: number): void;
   pausePlayback?(): Promise<void>;

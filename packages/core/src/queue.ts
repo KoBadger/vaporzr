@@ -702,6 +702,26 @@ export class QueueManager {
     return this.state;
   }
 
+  /**
+   * Replace the current queue item (e.g. a Spotify release URI that Spotify
+   * refuses to stream, swapped for a playable release of the same song).
+   * Updates both the queue list and `state.track` so cursor lookups and the
+   * Now Playing card stay in sync.
+   */
+  updateCurrentTrack(track: TrackInfo): void {
+    if (this.currentIndex >= 0 && this.currentIndex < this.tracks.length) {
+      this.tracks[this.currentIndex] = track;
+    }
+    this.state = {
+      ...this.state,
+      track,
+      durationMs: track.durationMs,
+      updatedAt: Date.now(),
+    };
+    this.emitQueue();
+    this.emitState();
+  }
+
   private emitQueue(): void {
     for (const l of this.listeners) l.onQueueChanged();
   }

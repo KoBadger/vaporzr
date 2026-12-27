@@ -242,6 +242,9 @@ describe('Spotify feed supervisor', () => {
     expect(orphan.cb).toBeTypeOf('function');
 
     vi.mocked(voice.startStream).mockClear();
+    // Orphan rebuild is for a torn-down stream while Spotify PCM is flowing;
+    // a dead source that produced nothing for >5 s goes through stall recovery.
+    (controller as unknown as { lastSpotifyPcmAt: number }).lastSpotifyPcmAt = Date.now();
     orphan.cb?.();
 
     // No 15s supervisor wait: the feed is rebuilt on the spot.

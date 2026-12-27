@@ -287,6 +287,8 @@ export class VoiceManager implements AudioTransport {
   private idleTimer: NodeJS.Timeout | null = null;
   private watchdog: NodeJS.Timeout | null = null;
   private lastChunkAt = 0;
+  /** Last real PCM chunk accepted by feedPcm — never overwritten by watchdog/setExpectingPcm resets. */
+  private lastRealPcmAt = 0;
   /** Last time the ffmpeg-backed stream actually delivered stdout bytes. Used by
    *  the watchdog to spot a child wedged on a full pipe. */
   private lastStreamChunkAt = 0;
@@ -869,7 +871,7 @@ export class VoiceManager implements AudioTransport {
               console.warn(
                 '[voice] audio player went Idle while PCM was expected — the mix stream is no longer playing' +
                   ` (cushion=${this.keepAliveTimer ? 'armed' : 'off'}, backpressured=${this.feedBackpressured}, ` +
-                  `lastChunk=${this.lastChunkAt ? Date.now() - this.lastChunkAt : 'never'}ms)`,
+                  `lastRealPcm=${this.lastRealPcmAt ? Date.now() - this.lastRealPcmAt : 'never'}ms)`,
               );
             }
             this.stream = null;
@@ -1224,12 +1226,17 @@ export class VoiceManager implements AudioTransport {
 
   /** Arm/disarm the "audio expected" watchdog, set by the playback feed. */
   setExpectingPcm(expected: boolean): void {
+    const wasExpecting = this.expectingPcm;
     this.expectingPcm = expected;
     if (expected) {
-      this.lastChunkAt = Date.now();
-      // A freshly armed feed has produced nothing yet — the short stall window
-      // applies until the first chunk lands.
-      this.everGotPcm = false;
+      // Only a fresh false→true arm resets the clock/stall counters. Re-arming an
+      // already-armed feed (every startSpotifyFeed / orphan rebuild) used to wipe
+      // lastChunkAt and everGotPcm, hiding a feed that had produced zero audio.
+      if (!wasExpecting) {
+        this.lastChunkAt = Date.now();
+        this.everGotPcm = false;
+        this.stallWarnings = 0;
+      }
       // Start the starvation cushion clock even when no PCM has arrived yet:
       // otherwise a feed rebuilt into silence had no keepalive at all.
       if (!this.paused && this.hasLiveStream() && !this.keepAliveTimer) {
@@ -1238,8 +1245,8 @@ export class VoiceManager implements AudioTransport {
       }
     } else {
       this.clearKeepAlive();
+      this.stallWarnings = 0;
     }
-    this.stallWarnings = 0;
   }
 
   /**
@@ -3219,6 +3226,8 @@ export class VoiceManager implements AudioTransport {
       // set looked idle, so every sample and voice drop interrupted the decks
       // instead of layering on top of them.
       this.lastChunkAt = Date.now();
+      this.lastRealPcmAt = this.lastChunkAt;
+      this.everGotPcm = true;
       // Real audio is flowing again: the starvation cushion is not needed
       // until the next gap (see keepAliveTick).
       this.notePcmActivity();
