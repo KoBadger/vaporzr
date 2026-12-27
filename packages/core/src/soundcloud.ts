@@ -28,6 +28,83 @@ export function isSoundcloudSetUrl(input: string): boolean {
   }
 }
 
+/** Follow SoundCloud short-link redirects (on.soundcloud.com/<code>) to a clean canonical URL. */
+export async function expandSoundcloudUrl(input: string): Promise<string> {
+  const raw = input.trim().startsWith('http') ? input.trim() : `https://${input.trim()}`;
+  try {
+    const u = new URL(raw);
+    if (u.hostname !== 'on.soundcloud.com' && u.search === '') return raw.split('#')[0];
+    const res = await fetch(raw, {
+      method: 'GET',
+      redirect: 'follow',
+      signal: AbortSignal.timeout(12_000),
+      headers: { 'User-Agent': 'Mozilla/5.0' },
+    });
+    await res.body?.cancel().catch(() => {});
+    const landed = new URL(res.url || raw);
+    if (landed.hostname === 'soundcloud.com' || landed.hostname.endsWith('.soundcloud.com')) {
+      return `${landed.origin}${landed.pathname}`.replace(/\/+$/, '') || landed.origin;
+    }
+  } catch {
+    /* fall back to input URL */
+  }
+  return raw.split('?')[0].split('#')[0];
+}
+
+function decodeHtmlEntities(s: string): string {
+  return s
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&#x27;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>');
+}
+
+function extractMetaContent(html: string, property: string): string {
+  const re = new RegExp(`<meta[^>]+property=["']${property}["'][^>]*>`, 'i');
+  const tag = re.exec(html)?.[0];
+  if (!tag) return '';
+  const content = /\scontent\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(tag);
+  const val = content?.[1] ?? content?.[2] ?? content?.[3] ?? '';
+  return decodeHtmlEntities(val).trim();
+}
+
+interface SoundcloudPageMeta {
+  title: string;
+  thumbnail?: string;
+}
+
+async function fetchSoundcloudPageMeta(canonicalUrl: string): Promise<SoundcloudPageMeta> {
+  try {
+    const res = await fetch(canonicalUrl, {
+      signal: AbortSignal.timeout(12_000),
+      headers: { 'User-Agent': 'Mozilla/5.0' },
+    });
+    if (!res.ok) return { title: '' };
+    const html = (await res.text()).slice(0, 600_000);
+    const title = extractMetaContent(html, 'og:title');
+    const image = extractMetaContent(html, 'og:image');
+    return { title, thumbnail: image || undefined };
+  } catch {
+    return { title: '' };
+  }
+}
+
+/** Artist handle from canonical /artist/... or /artist/sets/... URL. */
+function artistSlugFromUrl(canonicalUrl: string): string {
+  try {
+    const parts = new URL(canonicalUrl).pathname.split('/').filter(Boolean);
+    return parts[0] ?? '';
+  } catch {
+    return '';
+  }
+}
+
+/** Short-link codes like qAaE46fqJABOMIstVP are not search queries. */
+function isOpaqueShortCode(s: string): boolean {
+  return s.length >= 12 && s.length <= 32 && !/\s/.test(s) && /[a-z]/.test(s) && /[A-Z]/.test(s) && /\d/.test(s);
+}
+
 /** Track URIs carry the source URL so lazy playlist entries can be resolved later. */
 export function soundcloudUriToUrl(uri: string): string {
   return decodeURIComponent(uri.replace(/^soundcloud:/, ''));
@@ -110,7 +187,7 @@ function slugFromUrl(entryUrl: string): string {
  *  DRM-protected tracks (major-label catalog) automatically fall back to the
  *  best YouTube match of the same song, so playback "just works". */
 export async function resolveSoundcloudVideo(input: string): Promise<ResolvedSoundcloudTrack> {
-  const url = input.trim().startsWith('http') ? input.trim() : `https://${input.trim()}`;
+  const url = await expandSoundcloudUrl(input);
 
   try {
     return await resolveSoundcloudVideoInner(url);
@@ -118,21 +195,39 @@ export async function resolveSoundcloudVideo(input: string): Promise<ResolvedSou
     const msg = err instanceof Error ? err.message : String(err);
     if (!/DRM/i.test(msg)) throw err;
     console.warn(`[soundcloud] DRM-protected track (${url}) — falling back to YouTube match`);
-    // Best-effort query: real title if extractable, else the URL slug.
-    let query = decodeURIComponent(url.split('/').pop()?.split('?')[0] ?? '')
+    // Real title + artist from the SoundCloud page's OpenGraph tags (works even
+    // when yt-dlp refuses a DRM stream). Never fall back to the short-link code.
+    const pageMeta = await fetchSoundcloudPageMeta(url);
+    let title = pageMeta.title;
+    let uploader = artistSlugFromUrl(url).replace(/[-_]+/g, ' ').trim();
+    try {
+      if (!title) {
+        const meta = await runYtDlp(['--no-warnings', '--skip-download', '--print', '%(title)s', url], 0, {
+          timeoutMs: 15_000,
+        });
+        const t = meta.trim().split(/\r?\n/)[0]?.trim() ?? '';
+        if (t && !/^ERROR/i.test(t)) title = t;
+      }
+    } catch {
+      /* page title or clean error below */
+    }
+    const cleanSlug = decodeURIComponent(url.split('/').pop()?.split('?')[0] ?? '')
       .replace(/[-_]+/g, ' ')
       .trim();
-    try {
-      const meta = await runYtDlp(['--no-warnings', '--print', '%(title)s', url]);
-      const title = meta.trim().split(/\r?\n/)[0];
-      if (title && !/^ERROR/i.test(title)) query = title;
-    } catch {
-      /* slug query is fine */
+    if (!title && cleanSlug && !isOpaqueShortCode(cleanSlug)) title = cleanSlug;
+    if (!title || isOpaqueShortCode(title)) {
+      throw new SoundcloudError(
+        'That SoundCloud track is DRM-protected and its title could not be read for a YouTube fallback.',
+      );
     }
-    const yt = await searchAndResolveYoutube(query);
+    const query = uploader && !title.toLowerCase().includes(uploader.toLowerCase()) ? `${uploader} ${title}` : title;
+    const yt = await searchAndResolveYoutube(query, {
+      name: title,
+      ...(uploader ? { artists: [uploader] } : {}),
+    });
     if (!yt) {
       throw new SoundcloudError(
-        `That SoundCloud track is DRM-protected and no YouTube match was found for "${query}".`,
+        `That SoundCloud track is DRM-protected and no YouTube match was found for "${title}".`,
       );
     }
     console.log(`[soundcloud] DRM fallback -> YouTube: "${yt.name}"`);
@@ -182,16 +277,20 @@ async function resolveSoundcloudVideoInner(url: string): Promise<ResolvedSoundcl
  *  Handles large DJ sets: full extraction with generous limits, a fast flat-listing
  *  fallback, and a whole-set YouTube fallback for DRM/unavailable sets. */
 export async function resolveSoundcloudSet(input: string): Promise<ResolvedSoundcloudTrack[]> {
-  const url = input.trim().startsWith('http') ? input.trim() : `https://${input.trim()}`;
+  const url = await expandSoundcloudUrl(input);
 
   // 1) Full extraction — real titles, but slow/heavy for large DJ sets. Generous
   //    limits so a 100+ track set doesn't blow the 60s/4MB defaults.
   let lines: string[] = [];
   try {
-    const raw = await runYtDlp(['--no-warnings', '--print', '%(webpage_url)s|%(title)s|%(uploader)s', url], 1, {
-      timeoutMs: 180_000,
-      maxBufferBytes: 16 * 1024 * 1024,
-    });
+    const raw = await runYtDlp(
+      ['--no-warnings', '--ignore-errors', '--print', '%(webpage_url)s|%(title)s|%(uploader)s', url],
+      0,
+      {
+        timeoutMs: 60_000,
+        maxBufferBytes: 16 * 1024 * 1024,
+      },
+    );
     lines = raw
       .trim()
       .split(/\r?\n/)
@@ -206,9 +305,16 @@ export async function resolveSoundcloudSet(input: string): Promise<ResolvedSound
   if (lines.length === 0) {
     try {
       const raw = await runYtDlp(
-        ['--no-warnings', '--flat-playlist', '--print', '%(webpage_url)s|%(title)s|%(uploader)s', url],
-        1,
-        { timeoutMs: 90_000, maxBufferBytes: 8 * 1024 * 1024 },
+        [
+          '--no-warnings',
+          '--ignore-errors',
+          '--flat-playlist',
+          '--print',
+          '%(webpage_url)s|%(title)s|%(uploader)s',
+          url,
+        ],
+        0,
+        { timeoutMs: 45_000, maxBufferBytes: 8 * 1024 * 1024 },
       );
       lines = raw
         .trim()
@@ -228,16 +334,25 @@ export async function resolveSoundcloudSet(input: string): Promise<ResolvedSound
       const uploader = m?.[3] ?? '';
       if (!entryUrl) return null;
       const title = !rawTitle || /^(na|none|null)$/i.test(rawTitle.trim()) ? slugFromUrl(entryUrl) : rawTitle;
+      const cleanUploader = !uploader || /^(na|none|null)$/i.test(uploader.trim()) ? '' : uploader;
+      let slugArtist = '';
+      try {
+        const seg = new URL(entryUrl).pathname.split('/').filter(Boolean);
+        if (seg[0] && seg[0] !== 'tracks') slugArtist = seg[0].replace(/[-_]+/g, ' ');
+      } catch {
+        /* non-standard URL */
+      }
+      const artist = cleanUploader || slugArtist || 'SoundCloud';
       return {
         videoId: entryUrl,
         uri: toSoundcloudUri(entryUrl),
         name: title,
-        artists: [uploader || 'SoundCloud'],
+        artists: [artist],
         album: 'SoundCloud',
         durationMs: 0,
         source: 'soundcloud' as const,
         streamUrl: '',
-        channel: uploader || 'SoundCloud',
+        channel: artist,
       };
     })
     .filter((t): t is ResolvedSoundcloudTrack => t !== null);
@@ -245,9 +360,15 @@ export async function resolveSoundcloudSet(input: string): Promise<ResolvedSound
 
   // 3) Whole-set fallback: treat it as one long mix — search YouTube for the set
   //    title (covers DRM-only/unavailable sets and single long uploads).
-  const slug = slugFromUrl(url);
-  if (slug && slug !== 'SoundCloud track') {
-    const yt = await searchAndResolveYoutube(slug);
+  const pageMeta = await fetchSoundcloudPageMeta(url);
+  const setTitle = pageMeta.title || slugFromUrl(url);
+  const owner = artistSlugFromUrl(url);
+  const query = [owner, setTitle].filter(Boolean).join(' ').trim();
+  if (query) {
+    const yt = await searchAndResolveYoutube(query, {
+      name: setTitle,
+      ...(owner ? { artists: [owner] } : {}),
+    });
     if (yt) {
       console.log(`[soundcloud] set unavailable — falling back to YouTube: "${yt.name}"`);
       return [yt as ResolvedSoundcloudTrack];
