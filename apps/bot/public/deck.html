@@ -445,6 +445,10 @@
         body:not(.two-decks) .rig .deck .loop-pads {
           grid-template-columns: repeat(8, 1fr);
         }
+        body:not(.two-decks) .rig .deck .loop-pads .loop-tap,
+        body:not(.two-decks) .rig .deck .loop-pads .prog-btn {
+          grid-column: span 1;
+        }
         /* At half height a deck keeps only what you touch: title, waveform,
            jog, pads, loops, transport. Labels and the beat strip go. */
         body:not(.two-decks) .rig .deck .block-label,
@@ -1512,7 +1516,7 @@
       }
       .loop-pads {
         display: grid;
-        grid-template-columns: repeat(4, 1fr);
+        grid-template-columns: repeat(6, minmax(0, 1fr));
         gap: 6px;
       }
       .loop-pads button {
@@ -1523,15 +1527,36 @@
         color: #ffb98a;
         background: linear-gradient(var(--t-bg1), var(--t-bg0));
       }
+      .loop-pads .loop-tap,
+      .loop-pads .prog-btn {
+        grid-column: span 3;
+        font-weight: 800;
+        letter-spacing: 0.16em;
+      }
       .loop-pads button:hover {
         border-color: #8a4a1f;
         color: #ffd0a8;
+      }
+      .loop-pads button.set {
+        color: #ffd0a8;
+        border-color: #6a3a18;
+        background: linear-gradient(#2a1a12, #140c08);
+      }
+      .loop-pads button.pending {
+        color: #ffe4cc;
+        border-color: #c1702d;
+        animation: loopPulse 0.9s ease-in-out infinite;
       }
       .loop-pads button.on {
         color: #ffd0a8;
         border-color: #8a4a1f;
         background: linear-gradient(#2a1a12, #140c08);
         box-shadow: inset 0 0 0 1px rgba(255, 138, 61, 0.35);
+      }
+      @keyframes loopPulse {
+        50% {
+          opacity: 0.55;
+        }
       }
       /* ---------- mixer ---------- */
       .mixer {
@@ -2104,7 +2129,8 @@
       }
       @media (prefers-reduced-motion: reduce) {
         .meter i,
-        .fn.rec.on .led {
+        .fn.rec.on .led,
+        .loop-pads button.pending {
           animation: none !important;
         }
       }
@@ -4045,16 +4071,28 @@
         </div>
 
         <div class="loop-block">
-          <div class="block-label">BEAT LOOP</div>
+          <div class="block-label">LOOP PROGRAMMER<span class="hint">LOOP = in/out · PROG + 1–6 stores</span></div>
           <div class="loop-pads">
-            <button data-loop="0.25">1/4</button>
-            <button data-loop="0.5">1/2</button>
-            <button data-loop="1">1</button>
-            <button data-loop="2">2</button>
-            <button data-loop="4">4</button>
-            <button data-loop="8">8</button>
-            <button data-loop="toggle">ON/OFF</button>
-            <button data-loop="off">EXIT</button>
+            <button
+              class="loop-tap"
+              data-loop-tap
+              title="Tap once to mark loop-start, tap again to close the loop and start looping"
+            >
+              LOOP
+            </button>
+            <button
+              class="prog-btn"
+              data-role="prog"
+              title="PROG: lights when a loop is ready — press Program 1–6 to store it"
+            >
+              PROG
+            </button>
+            <button class="prog-key" data-program="1" title="Program 1">1</button>
+            <button class="prog-key" data-program="2" title="Program 2">2</button>
+            <button class="prog-key" data-program="3" title="Program 3">3</button>
+            <button class="prog-key" data-program="4" title="Program 4">4</button>
+            <button class="prog-key" data-program="5" title="Program 5">5</button>
+            <button class="prog-key" data-program="6" title="Program 6">6</button>
           </div>
         </div>
       </section>
@@ -4761,16 +4799,28 @@
         </div>
 
         <div class="loop-block">
-          <div class="block-label">BEAT LOOP</div>
+          <div class="block-label">LOOP PROGRAMMER<span class="hint">LOOP = in/out · PROG + 1–6 stores</span></div>
           <div class="loop-pads">
-            <button data-loop="0.25">1/4</button>
-            <button data-loop="0.5">1/2</button>
-            <button data-loop="1">1</button>
-            <button data-loop="2">2</button>
-            <button data-loop="4">4</button>
-            <button data-loop="8">8</button>
-            <button data-loop="toggle">ON/OFF</button>
-            <button data-loop="off">EXIT</button>
+            <button
+              class="loop-tap"
+              data-loop-tap
+              title="Tap once to mark loop-start, tap again to close the loop and start looping"
+            >
+              LOOP
+            </button>
+            <button
+              class="prog-btn"
+              data-role="prog"
+              title="PROG: lights when a loop is ready — press Program 1–6 to store it"
+            >
+              PROG
+            </button>
+            <button class="prog-key" data-program="1" title="Program 1">1</button>
+            <button class="prog-key" data-program="2" title="Program 2">2</button>
+            <button class="prog-key" data-program="3" title="Program 3">3</button>
+            <button class="prog-key" data-program="4" title="Program 4">4</button>
+            <button class="prog-key" data-program="5" title="Program 5">5</button>
+            <button class="prog-key" data-program="6" title="Program 6">6</button>
           </div>
         </div>
       </section>
@@ -6574,7 +6624,9 @@
             tempoOut: el('[data-out="tempo"]', root),
             pads: all('[data-pad]', root),
             loopOut: el('[data-role="loop"]', root),
-            loopBtns: all('[data-loop]', root),
+            loopTap: el('[data-loop-tap]', root),
+            progBtn: el('[data-role="prog"]', root),
+            programBtns: all('[data-program]', root),
             wave: el('[data-role="wave"]', root),
             knobs: [root, strip].filter(Boolean).reduce(function (acc, host) {
               return acc.concat(all('[data-knob]', host));
@@ -6667,19 +6719,43 @@
               pbtn.classList.toggle('set', cue != null);
               setText(pbtn, cue != null ? fmt(cue) : pbtn.getAttribute('data-pad'));
             }
+            var pendingIn = slot.loopInMs != null ? slot.loopInMs : null;
+            var activeProg = typeof slot.activeProgram === 'number' ? slot.activeProgram : null;
             setText(
               r.loopOut,
-              slot.loop ? 'loop ' + fmt(slot.loop.outMs - slot.loop.inMs) + (slot.looping ? ' ●' : '') : 'no loop',
+              slot.loop
+                ? (activeProg != null ? 'prog ' + (activeProg + 1) + ' ' : 'loop ') +
+                    fmt(slot.loop.outMs - slot.loop.inMs) +
+                    (slot.looping ? ' ●' : '')
+                : pendingIn != null
+                  ? 'in ' + fmt(pendingIn)
+                  : 'no loop',
             );
-            for (var lb = 0; lb < r.loopBtns.length; lb += 1) {
-              var lbtn = r.loopBtns[lb];
-              var v = lbtn.getAttribute('data-loop');
-              var on =
-                v === 'toggle'
-                  ? !!slot.loop
-                  : v !== 'off' &&
-                    !!(slot.loop && slot.loop.beats != null && Math.abs(slot.loop.beats - Number(v)) < 0.01);
-              lbtn.classList.toggle('on', on);
+            if (r.loopTap) {
+              r.loopTap.classList.toggle('on', !!(slot.loop && slot.looping));
+              r.loopTap.classList.toggle('pending', !!(pendingIn != null && !slot.loop));
+            }
+            if (r.progBtn) r.progBtn.classList.toggle('on', !!slot.progArmed);
+            var programs = slot.programs || [];
+            for (var pb = 0; pb < r.programBtns.length; pb += 1) {
+              var pbtn = r.programBtns[pb];
+              var pi = Number(pbtn.getAttribute('data-program')) - 1;
+              var stored = programs[pi] || null;
+              pbtn.classList.toggle('set', stored != null);
+              pbtn.classList.toggle('on', activeProg === pi && stored != null);
+              var tip = stored
+                ? 'Program ' +
+                  (pi + 1) +
+                  ': ' +
+                  fmt(stored.inMs) +
+                  '–' +
+                  fmt(stored.outMs) +
+                  (slot.progArmed ? ' (tap to overwrite)' : ' (tap to loop)')
+                : 'Program ' + (pi + 1) + (slot.progArmed ? ' — tap to store current loop' : ' — empty');
+              if (pbtn._vzTip !== tip) {
+                pbtn._vzTip = tip;
+                pbtn.title = tip;
+              }
             }
             drawWave(id);
           });
@@ -7676,12 +7752,27 @@
                 control('cue-clear', { deck: id, slot: pad });
               };
             });
-            all('[data-loop]', root).forEach(function (btn) {
+            var loopTapBtn = el('[data-loop-tap]', root);
+            if (loopTapBtn) {
+              loopTapBtn.onclick = function () {
+                var extra = { deck: id };
+                if (state && state[id]) {
+                  var lslot = state[id];
+                  var lpos = lslot.positionMs + (lslot.playing && localClock.at ? Date.now() - localClock.at : 0);
+                  if (isFinite(lpos)) extra.positionMs = Math.round(lpos);
+                }
+                control('loop-tap', extra);
+              };
+            }
+            var progBtn = el('[data-role="prog"]', root);
+            if (progBtn) {
+              progBtn.onclick = function () {
+                control('prog-toggle', { deck: id });
+              };
+            }
+            all('[data-program]', root).forEach(function (btn) {
               btn.onclick = function () {
-                var v = btn.getAttribute('data-loop');
-                if (v === 'off') control('loop-clear', { deck: id });
-                else if (v === 'toggle') control('loop-toggle', { deck: id });
-                else control('loop-beats', { deck: id, beats: Number(v) });
+                control('program', { deck: id, slot: Number(btn.getAttribute('data-program')) });
               };
             });
             el('[data-role="seek"]', root).onclick = function (e) {

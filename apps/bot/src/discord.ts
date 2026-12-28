@@ -2414,6 +2414,15 @@ export class DiscordBot {
         case 'loop-clear':
           quiet(decks.loopClear(deck));
           break;
+        case 'loop-tap':
+          quiet(decks.loopTap(deck, msg.positionMs));
+          break;
+        case 'prog-toggle':
+          quiet(decks.progToggle(deck));
+          break;
+        case 'program':
+          report(decks.program(deck, msg.slot ?? 1));
+          break;
         case 'lock':
           report(decks.lock(msg.enabled === false ? null : deck));
           break;

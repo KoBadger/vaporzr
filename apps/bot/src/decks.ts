@@ -8,6 +8,7 @@ import {
   DECK_CUE_SLOTS,
   DECK_EQ_MAX_DB,
   DECK_EQ_MIN_DB,
+  DECK_PROGRAM_SLOTS,
   DeckMixer,
   type DeckEq,
   type DeckId,
@@ -1056,6 +1057,72 @@ export class DeckController {
   loopClear(deck: DeckId): DeckActionResult {
     this.mixer.clearLoop(deck);
     return { ok: true, message: `Deck ${deck.toUpperCase()} loop cleared.` };
+  }
+
+  /** Regular LOOP button: tap once for loop-start, again to close and loop. */
+  loopTap(deck: DeckId, positionMs?: number): DeckActionResult {
+    const res = this.mixer.tapLoop(deck, positionMs);
+    const D = deck.toUpperCase();
+    if (res === 'empty') return { ok: false, message: `Deck ${D} is empty.` };
+    if (res === 'invalid') {
+      const st = this.mixer.state()[deck];
+      return {
+        ok: false,
+        message: `Deck ${D} loop end must be at least 50 ms after the start (${formatMs(st.loopInMs ?? 0)}).`,
+      };
+    }
+    if (res === 'pending') {
+      const st = this.mixer.state()[deck];
+      return { ok: true, message: `Deck ${D} loop in at ${formatMs(st.loopInMs ?? 0)} — tap LOOP again to close it.` };
+    }
+    if (res === 'cleared') return { ok: true, message: `Deck ${D} loop off.` };
+    const loop = this.mixer.state()[deck].loop;
+    return {
+      ok: true,
+      message: loop
+        ? `Deck ${D} looping ${formatMs(loop.inMs)}–${formatMs(loop.outMs)} — PROG lit, press 1–6 to store.`
+        : `Deck ${D} looping.`,
+    };
+  }
+
+  /** PROG button: arm/disarm storing the active loop on a Program key. */
+  progToggle(deck: DeckId): DeckActionResult {
+    const res = this.mixer.toggleProgram(deck);
+    const D = deck.toUpperCase();
+    if (res === 'empty') return { ok: false, message: `Deck ${D} is empty.` };
+    if (res === 'no-loop') return { ok: false, message: `Deck ${D} has no loop — tap LOOP twice first.` };
+    return {
+      ok: true,
+      message:
+        res === 'armed' ? `Deck ${D} PROG armed — press Program 1–${DECK_PROGRAM_SLOTS}.` : `Deck ${D} PROG off.`,
+    };
+  }
+
+  /** Program 1–6: store the active loop while PROG is lit, else recall the slot. */
+  program(deck: DeckId, slotNumber: number): DeckActionResult {
+    const st = this.mixer.state()[deck];
+    const D = deck.toUpperCase();
+    if (!st.source) return { ok: false, message: `Deck ${D} is empty.` };
+    const n = Math.round(Number(slotNumber));
+    if (!Number.isFinite(n) || n < 1 || n > DECK_PROGRAM_SLOTS) {
+      return { ok: false, message: `Program must be 1–${DECK_PROGRAM_SLOTS}.` };
+    }
+    if (st.progArmed) {
+      if (!this.mixer.saveProgram(deck, n)) {
+        return { ok: false, message: `Deck ${D} has no active loop to store — tap LOOP twice first.` };
+      }
+      return { ok: true, message: `prog ${n} set` };
+    }
+    if (!this.mixer.recallProgram(deck, n)) {
+      return { ok: false, message: `Program ${n} is empty on deck ${D}.` };
+    }
+    const loop = this.mixer.state()[deck].loop;
+    return {
+      ok: true,
+      message: loop
+        ? `Deck ${D} program ${n} looping (${formatMs(loop.inMs)}–${formatMs(loop.outMs)}).`
+        : `Deck ${D} program ${n} looping.`,
+    };
   }
 
   /* ------------------------------------------------------------ beat-lock -- */
