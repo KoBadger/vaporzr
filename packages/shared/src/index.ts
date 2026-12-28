@@ -170,6 +170,14 @@ export interface DeckSlotState {
   loop: DeckLoop | null;
   /** True while the playhead is actually cycling the loop. */
   looping: boolean;
+  /** Loop in-point held after the first LOOP tap; null until closed. */
+  loopInMs: number | null;
+  /** True while PROG is lit: a Program 1–6 key stores the active loop. */
+  progArmed: boolean;
+  /** Custom loops stored on Program 1–6, or null for an empty slot. */
+  programs: Array<DeckLoop | null>;
+  /** Index (0–5) of the stored program currently playing, or null. */
+  activeProgram: number | null;
   /** Fine tempo correction applied for sync-lock (1 = none). */
   drift: number;
   /** DJ filter state (single-knob LPF ↔ off ↔ HPF). */
@@ -253,6 +261,12 @@ export type DeckAction =
   | 'loop-clear'
   | 'loop-toggle'
   | 'loop-beats'
+  /** Manual LOOP button: first tap sets the in-point, second closes and loops. */
+  | 'loop-tap'
+  /** PROG button: arm/disarm storing the active loop on a Program key. */
+  | 'prog-toggle'
+  /** Program key 1–6: stores when PROG is lit, else recalls the saved loop. */
+  | 'program'
   | 'lock'
   | 'rec-start'
   | 'rec-stop'
@@ -505,7 +519,7 @@ export type InboundMessage =
       tempo?: number;
       /** Pitch shift in semitones for action 'transpose' (-6..6). */
       semitones?: number;
-      /** Hot-cue pad 1..8 for the cue actions. */
+      /** Hot-cue pad 1..8 for the cue actions, or Program 1..6 for 'program'. */
       slot?: number;
       /** Loop length in beats for 'loop-beats'. */
       beats?: number;

@@ -813,6 +813,7 @@ const THEMES: Array<{ id: string; name: string; accent: string; accent2: string 
   { id: 'ultraviolet', name: 'Ultraviolet', accent: '#a855f7', accent2: '#6366f1' },
   { id: 'marshmallow', name: 'Marshmallow', accent: '#f472b6', accent2: '#e879f9' },
   { id: 'emerald', name: 'Emerald City', accent: '#34d399', accent2: '#22d3ee' },
+  { id: 'contrast', name: 'High Contrast', accent: '#ffe600', accent2: '#00f0ff' },
 ];
 let activeThemeId = 'vaporzr';
 

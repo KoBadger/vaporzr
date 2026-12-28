@@ -1534,7 +1534,7 @@ export class DiscordBot {
         .replace(/\s+/g, ' ')
         .trim();
       if (q.length < 2) return [];
-      const want = Math.max(1, Math.min(10, Math.round(limit) || 6));
+      const want = Math.max(1, Math.min(25, Math.round(limit) || 6));
       const out: Array<{
         title: string;
         artist: string;
@@ -1809,6 +1809,7 @@ export class DiscordBot {
         // `V@r` picks up exactly where the set interrupted it.
         pauseQueue: () => s.playback.pause(),
         onState: (state) => this.bridge.broadcastDeck(state, guildId),
+        onWaveform: (deck, peaks, durationMs) => this.bridge.broadcastDeckWaveform(guildId, deck, peaks, durationMs),
         onMonitor: (pcm) => this.bridge.broadcastDeckPcm(guildId, pcm),
         uploadRecording: async (file, name) => {
           const channel = await this.panelShareChannel(guildId);
@@ -2412,6 +2413,15 @@ export class DiscordBot {
           break;
         case 'loop-clear':
           quiet(decks.loopClear(deck));
+          break;
+        case 'loop-tap':
+          quiet(decks.loopTap(deck, msg.positionMs));
+          break;
+        case 'prog-toggle':
+          quiet(decks.progToggle(deck));
+          break;
+        case 'program':
+          report(decks.program(deck, msg.slot ?? 1));
           break;
         case 'lock':
           report(decks.lock(msg.enabled === false ? null : deck));

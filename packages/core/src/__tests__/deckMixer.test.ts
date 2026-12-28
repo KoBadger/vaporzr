@@ -467,3 +467,105 @@ describe('loop clamping', () => {
     expect(m.state().a.loop).toMatchObject({ inMs: 1000, outMs: 3000 });
   });
 });
+
+describe('loop programmer', () => {
+  const mixer = () => new DeckMixer({ sink: () => true });
+  const SOURCE = { file: 'C:/tmp/track.mp3', title: 'T', artist: 'X', durationMs: 180_000 };
+
+  it('marks an in-point on the first LOOP tap, then closes and loops on the second', () => {
+    const m = mixer();
+    m.load('a', SOURCE, { play: false });
+    expect(m.tapLoop('a', 10_000)).toBe('pending');
+    let s = m.state().a;
+    expect(s.loop).toBeNull();
+    expect(s.loopInMs).toBe(10_000);
+    expect(s.looping).toBe(false);
+    expect(s.progArmed).toBe(false);
+
+    expect(m.tapLoop('a', 14_000)).toBe('armed');
+    s = m.state().a;
+    expect(s.loop).toEqual({ inMs: 10_000, outMs: 14_000, beats: null });
+    expect(s.loopInMs).toBeNull();
+    expect(s.looping).toBe(true);
+    // A ready loop lights PROG so the next Program key can store it.
+    expect(s.progArmed).toBe(true);
+    expect(s.positionMs).toBe(10_000);
+
+    // Tapping LOOP again exits the loop and disarms PROG.
+    expect(m.tapLoop('a', 12_000)).toBe('cleared');
+    s = m.state().a;
+    expect(s.loop).toBeNull();
+    expect(s.looping).toBe(false);
+    expect(s.progArmed).toBe(false);
+  });
+
+  it('rejects a loop end that is not at least 50 ms after the in-point', () => {
+    const m = mixer();
+    m.load('a', SOURCE, { play: false });
+    m.tapLoop('a', 10_000);
+    expect(m.tapLoop('a', 10_040)).toBe('invalid');
+    expect(m.state().a.loopInMs).toBe(10_000);
+    expect(m.state().a.loop).toBeNull();
+    expect(m.tapLoop('b', 0)).toBe('empty');
+  });
+
+  it('stores the running loop on a Program key, disarms PROG, and recalls it later', () => {
+    const m = mixer();
+    m.load('a', SOURCE, { play: false });
+    m.setLoop('a', { inMs: 2_000, outMs: 5_000, beats: null });
+    expect(m.state().a.progArmed).toBe(true);
+
+    expect(m.toggleProgram('b')).toBe('empty');
+    expect(m.saveProgram('a', 1)).toBe(true);
+    let s = m.state().a;
+    expect(s.programs).toHaveLength(6);
+    expect(s.programs[0]).toEqual({ inMs: 2_000, outMs: 5_000, beats: null });
+    expect(s.progArmed).toBe(false);
+    expect(s.activeProgram).toBe(0);
+
+    // Clear the live loop, then recall Program 1 from cold.
+    m.clearLoop('a');
+    expect(m.state().a.loop).toBeNull();
+    expect(m.state().a.programs[0]).not.toBeNull();
+    expect(m.recallProgram('a', 1)).toBe(true);
+    s = m.state().a;
+    expect(s.loop).toEqual({ inMs: 2_000, outMs: 5_000, beats: null });
+    expect(s.looping).toBe(true);
+    expect(s.activeProgram).toBe(0);
+    // Recall starts looping; it must not leave PROG armed for an overwrite.
+    expect(s.progArmed).toBe(false);
+  });
+
+  it('toggles PROG only when a loop exists and refuses empty program slots', () => {
+    const m = mixer();
+    m.load('a', SOURCE, { play: false });
+    expect(m.toggleProgram('a')).toBe('no-loop');
+    expect(m.saveProgram('a', 1)).toBe(false);
+    expect(m.recallProgram('a', 1)).toBe(false);
+
+    m.setLoop('a', { inMs: 1_000, outMs: 2_000, beats: null });
+    expect(m.state().a.progArmed).toBe(true);
+    expect(m.toggleProgram('a')).toBe('disarmed');
+    expect(m.state().a.progArmed).toBe(false);
+    expect(m.toggleProgram('a')).toBe('armed');
+    expect(m.state().a.progArmed).toBe(true);
+    expect(m.saveProgram('a', 7)).toBe(false);
+    expect(m.recallProgram('a', 0)).toBe(false);
+  });
+
+  it('keeps stored programs across loop exits but drops them when a new track loads', () => {
+    const m = mixer();
+    m.load('a', SOURCE, { play: false });
+    m.setLoop('a', { inMs: 1_000, outMs: 2_000, beats: null });
+    m.saveProgram('a', 3);
+    m.tapLoop('a', 1_500);
+    expect(m.state().a.loop).toBeNull();
+    expect(m.state().a.programs[2]).not.toBeNull();
+
+    m.load('a', SOURCE, { play: false });
+    const s = m.state().a;
+    expect(s.programs).toEqual([null, null, null, null, null, null]);
+    expect(s.progArmed).toBe(false);
+    expect(s.activeProgram).toBeNull();
+  });
+});

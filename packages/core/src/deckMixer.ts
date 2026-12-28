@@ -57,6 +57,8 @@ export const DECK_EQ_MAX_DB = 6;
 export const FLAT_EQ: DeckEq = { low: 0, mid: 0, high: 0 };
 /** Hot-cue pads per deck. */
 export const DECK_CUE_SLOTS = 8;
+/** Programmable custom-loop keys per deck. */
+export const DECK_PROGRAM_SLOTS = 6;
 /** Longest loop the decoded-PCM cache will hold (32 MB of stereo Int16). */
 export const DECK_LOOP_MAX_MS = 30_000;
 
@@ -355,6 +357,10 @@ const emptySlot = (): DeckSlotState => ({
   cues: new Array<number | null>(DECK_CUE_SLOTS).fill(null),
   loop: null,
   looping: false,
+  loopInMs: null,
+  progArmed: false,
+  programs: new Array<DeckLoop | null>(DECK_PROGRAM_SLOTS).fill(null),
+  activeProgram: null,
   drift: 1,
   jogMode: 'vinyl',
   quantize: true,
@@ -443,6 +449,7 @@ export class DeckMixer {
       eq: { ...slot.state.eq },
       cues: [...slot.state.cues],
       loop: slot.state.loop ? { ...slot.state.loop } : null,
+      programs: slot.state.programs.map((p) => (p ? { ...p } : null)),
       filter: { ...slot.state.filter },
       stems: slot.state.stems ? { lanes: [...slot.state.stems.lanes], gains: [...slot.state.stems.gains] } : null,
     });
@@ -502,6 +509,11 @@ export class DeckMixer {
     // A new track invalidates every musical anchor from the old one.
     slot.state.cues = new Array<number | null>(DECK_CUE_SLOTS).fill(null);
     slot.state.loop = null;
+    slot.state.looping = false;
+    slot.state.loopInMs = null;
+    slot.state.progArmed = false;
+    slot.state.programs = new Array<DeckLoop | null>(DECK_PROGRAM_SLOTS).fill(null);
+    slot.state.activeProgram = null;
     slot.lastLoop = null;
     this.resetLoopCache(slot);
     slot.micro = 1;
@@ -559,12 +571,16 @@ export class DeckMixer {
   }
 
   /** Jump a deck to a position (restarts its decoder — the audio gap is the cost
-   *  of an accurate seek, and a cued deck has nothing to interrupt). */
-  seek(id: DeckId, ms: number): void {
+   *  of an accurate seek, and a cued deck has nothing to interrupt).
+   *  `snap` is false for internal loop jumps, which must land on their exact
+   *  marked in-point instead of the nearest beat. */
+  seek(id: DeckId, ms: number, snap = true): void {
     const slot = this.slot(id);
     if (!slot.state.source) return;
     const dur = slot.state.durationMs;
-    const snapped = snapToBeat(ms, slot.state.bpm, slot.state.quantize, slot.state.beatOffsetMs);
+    const snapped = snap
+      ? snapToBeat(ms, slot.state.bpm, slot.state.quantize, slot.state.beatOffsetMs)
+      : Math.max(0, Math.round(Number.isFinite(ms) ? ms : 0));
     const target = Math.max(0, dur ? Math.min(snapped, dur - 250) : Math.round(snapped));
     slot.baseMs = target;
     slot.consumedFrames = 0;
@@ -696,16 +712,30 @@ export class DeckMixer {
     if (outMs - inMs > DECK_LOOP_MAX_MS) outMs = inMs + DECK_LOOP_MAX_MS;
     const loop: DeckLoop = { inMs, outMs, beats: region.beats ?? null };
     s.state.loop = loop;
+    s.state.loopInMs = null;
+    s.state.progArmed = true;
+    s.state.activeProgram = null;
     s.lastLoop = { ...loop };
     this.resetLoopCache(s);
     s.state.looping = true;
-    this.seek(id, inMs);
+    // Exact in-point: a beat-snapped seek could land before `inMs` and drop the
+    // loop we just armed (and a hand-marked loop should start where marked).
+    this.seek(id, inMs, false);
   }
 
-  /** Turn the loop off and hand playback back to the live decoder. */
+  /** Turn the loop off and hand playback back to the live decoder. Also
+   *  cancels a pending loop in-point and disarms PROG. */
   clearLoop(id: DeckId): void {
     const s = this.slot(id);
-    if (!s.state.loop) return;
+    const hadLoop = Boolean(s.state.loop);
+    const hadPending = s.state.loopInMs != null || s.state.progArmed;
+    if (!hadLoop) {
+      if (hadPending) {
+        this.clearLoopState(s);
+        this.emit();
+      }
+      return;
+    }
     const at = s.state.positionMs;
     this.clearLoopState(s);
     this.seek(id, at);
@@ -727,6 +757,80 @@ export class DeckMixer {
     if (!s.state.source) return;
     const region = beatLoopRegion(s.state.positionMs, s.state.bpm, beats);
     this.setLoop(id, region);
+  }
+
+  /* ------------------------------------------------- loop programmer -- */
+
+  /** Clamp a loop tap position into the loaded track. */
+  private loopPoint(slot: SlotRuntime, ms: number | undefined, allowEnd: boolean): number {
+    const dur = slot.state.durationMs;
+    const raw = typeof ms === 'number' && Number.isFinite(ms) ? ms : slot.state.positionMs;
+    if (!dur) return Math.max(0, Math.round(raw));
+    const max = allowEnd ? dur : Math.max(0, dur - 250);
+    return Math.max(0, Math.min(Math.round(raw), max));
+  }
+
+  /**
+   * The regular LOOP button. First tap marks the in-point; the second closes
+   * the loop at the playhead and starts looping it with PROG lit so a Program
+   * key can store it; tapping while a loop runs exits it.
+   */
+  tapLoop(id: DeckId, positionMs?: number): 'empty' | 'pending' | 'armed' | 'cleared' | 'invalid' {
+    const s = this.slot(id);
+    if (!s.state.source) return 'empty';
+    const pos = this.loopPoint(s, positionMs, Boolean(s.state.loopInMs != null));
+    if (s.state.loop) {
+      this.clearLoop(id);
+      return 'cleared';
+    }
+    if (s.state.loopInMs != null) {
+      const inMs = s.state.loopInMs;
+      if (pos < inMs + 50) return 'invalid';
+      this.setLoop(id, { inMs, outMs: pos, beats: null });
+      return 'armed';
+    }
+    s.state.loopInMs = this.loopPoint(s, positionMs, false);
+    s.state.activeProgram = null;
+    s.state.progArmed = false;
+    this.emit();
+    return 'pending';
+  }
+
+  /** PROG button: arm storing the active loop, or disarm the pending store. */
+  toggleProgram(id: DeckId): 'empty' | 'no-loop' | 'armed' | 'disarmed' {
+    const s = this.slot(id);
+    if (!s.state.source) return 'empty';
+    if (!s.state.loop) return 'no-loop';
+    s.state.progArmed = !s.state.progArmed;
+    this.emit();
+    return s.state.progArmed ? 'armed' : 'disarmed';
+  }
+
+  /** Store the running loop into Program `slotNumber` (1-based). */
+  saveProgram(id: DeckId, slotNumber: number): boolean {
+    const s = this.slot(id);
+    const index = Math.round(slotNumber) - 1;
+    if (!s.state.source || !s.state.loop) return false;
+    if (index < 0 || index >= DECK_PROGRAM_SLOTS) return false;
+    s.state.programs[index] = { ...s.state.loop };
+    s.state.progArmed = false;
+    s.state.activeProgram = index;
+    this.emit();
+    return true;
+  }
+
+  /** Recall a stored Program loop and start looping it immediately. */
+  recallProgram(id: DeckId, slotNumber: number): boolean {
+    const s = this.slot(id);
+    const index = Math.round(slotNumber) - 1;
+    if (!s.state.source || index < 0 || index >= DECK_PROGRAM_SLOTS) return false;
+    const loop = s.state.programs[index];
+    if (!loop) return false;
+    this.setLoop(id, loop);
+    s.state.progArmed = false;
+    s.state.activeProgram = index;
+    this.emit();
+    return true;
   }
 
   /**
@@ -967,6 +1071,9 @@ export class DeckMixer {
   private clearLoopState(slot: SlotRuntime): void {
     slot.state.loop = null;
     slot.state.looping = false;
+    slot.state.loopInMs = null;
+    slot.state.progArmed = false;
+    slot.state.activeProgram = null;
     this.resetLoopCache(slot);
   }
 
