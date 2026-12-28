@@ -3380,7 +3380,7 @@ a.ghost{background:rgba(148,163,184,.1);border:1px solid rgba(140,160,255,.22);c
           return;
         }
         const q = (url.searchParams.get('q') ?? '').trim().slice(0, 120);
-        const limit = Math.max(1, Math.min(10, Number(url.searchParams.get('limit')) || 6));
+        const limit = Math.max(1, Math.min(25, Number(url.searchParams.get('limit')) || 6));
         if (q.length < 2) {
           res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
           res.end(JSON.stringify({ ok: true, items: [] }));

@@ -73,6 +73,14 @@ export const THEMES: VaporzrTheme[] = [
     glow: 'rgba(52, 211, 153, 0.4)',
     embedColor: 0x34d399,
   },
+  {
+    id: 'contrast',
+    name: 'High Contrast',
+    accent: '#ffe600',
+    accent2: '#00f0ff',
+    glow: 'rgba(255, 230, 0, 0.5)',
+    embedColor: 0xffe600,
+  },
 ];
 
 export const DEFAULT_THEME: VaporzrTheme = THEMES[0];

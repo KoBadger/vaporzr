@@ -3021,6 +3021,7 @@
 
         var THEMES = [
           { id: 'vaporzr', name: 'Vaporzr', accent: '#6a5cff', accent2: '#00f0ff' },
+          { id: 'sunset', name: 'Sunset Drive', accent: '#ff8a3d', accent2: '#ff3cac' },
           { id: 'neon', name: 'Neon Blast', accent: '#ff073a', accent2: '#1ed6ff' },
           { id: 'midnight', name: 'Midnight Club', accent: '#8a7dff', accent2: '#60a5fa' },
           { id: 'synthwave', name: 'Synthwave', accent: '#f472b6', accent2: '#fb923c' },
@@ -3028,6 +3029,7 @@
           { id: 'ultraviolet', name: 'Ultraviolet', accent: '#a855f7', accent2: '#6366f1' },
           { id: 'marshmallow', name: 'Marshmallow', accent: '#f472b6', accent2: '#e879f9' },
           { id: 'emerald', name: 'Emerald City', accent: '#34d399', accent2: '#22d3ee' },
+          { id: 'contrast', name: 'High Contrast', accent: '#ffe600', accent2: '#00f0ff' },
         ];
         var theme = THEMES[0];
 
@@ -3379,6 +3381,13 @@
           var r = document.documentElement.style;
           r.setProperty('--accent', t.accent);
           r.setProperty('--accent2', t.accent2);
+          var hi = t.id === 'contrast';
+          r.setProperty('--bg', hi ? '#000000' : '#0b1026');
+          r.setProperty('--panel', hi ? 'rgba(0, 0, 0, 0.96)' : 'rgba(16, 22, 46, 0.78)');
+          r.setProperty('--line', hi ? '#8a8a8a' : 'rgba(140, 160, 255, 0.24)');
+          r.setProperty('--text', hi ? '#ffffff' : '#e2e8f0');
+          r.setProperty('--muted', hi ? '#e6e6e6' : '#94a3b8');
+          document.body.setAttribute('data-theme', t.id);
           renderSwatches();
           paintProgress();
         }
@@ -4059,6 +4068,8 @@
           disp.push(0);
         }
         var lastBarAt = 0;
+        var specGrad = null;
+        var specGradKey = '';
         function fitSpec() {
           var r = Math.min(window.devicePixelRatio || 1, 2);
           var w = Math.round(spec.clientWidth * r),
@@ -4076,6 +4087,14 @@
             H = spec.height;
           specCtx.clearRect(0, 0, W, H);
           var active = now - lastBarAt < 2500;
+          var gradKey = W + 'x' + H + ':' + theme.accent + ':' + theme.accent2;
+          if (!specGrad || specGradKey !== gradKey) {
+            specGradKey = gradKey;
+            specGrad = specCtx.createLinearGradient(0, H, 0, 0);
+            specGrad.addColorStop(0, theme.accent + 'cc');
+            specGrad.addColorStop(1, theme.accent2 + 'ee');
+          }
+          specCtx.fillStyle = specGrad;
           var slot = W / BARS,
             bw = Math.max(2, slot * 0.5);
           for (var i = 0; i < BARS; i++) {
@@ -4084,10 +4103,6 @@
             var h = Math.max(2, v * (H - 6)),
               x = i * slot + (slot - bw) / 2,
               y = H - h;
-            var g = specCtx.createLinearGradient(0, H, 0, 0);
-            g.addColorStop(0, theme.accent + 'cc');
-            g.addColorStop(1, theme.accent2 + 'ee');
-            specCtx.fillStyle = g;
             roundRect(specCtx, x, y, bw, h, bw / 2);
           }
         }
@@ -4387,7 +4402,7 @@
                     (msg.total ? '  ·  ' + ((msg.index || 0) + 1) + '/' + msg.total : '');
                 break;
               case 'visuals:bars':
-                lastBarAt = Date.now();
+                lastBarAt = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
                 for (var k = 0; k < BARS; k++) target[k] = Math.max(0, Math.min(1, (msg.bars[k] || 0) * sensitivity));
                 break;
               case 'panel:notice':

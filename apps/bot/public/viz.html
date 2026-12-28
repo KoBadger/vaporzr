@@ -556,13 +556,15 @@ body.mini #preset-lib,body.mini .sens-wrap{display:none}
 
   var THEMES=[
     {id:'vaporzr',name:'Vaporzr',accent:'#6a5cff',accent2:'#00f0ff'},
+    {id:'sunset',name:'Sunset Drive',accent:'#ff8a3d',accent2:'#ff3cac'},
     {id:'neon',name:'Neon Blast',accent:'#ff073a',accent2:'#1ed6ff'},
     {id:'midnight',name:'Midnight Club',accent:'#8a7dff',accent2:'#60a5fa'},
     {id:'synthwave',name:'Synthwave',accent:'#f472b6',accent2:'#fb923c'},
     {id:'plasma',name:'Plasma',accent:'#22d3ee',accent2:'#a78bfa'},
     {id:'ultraviolet',name:'Ultraviolet',accent:'#a855f7',accent2:'#6366f1'},
     {id:'marshmallow',name:'Marshmallow',accent:'#f472b6',accent2:'#e879f9'},
-    {id:'emerald',name:'Emerald City',accent:'#34d399',accent2:'#22d3ee'}
+    {id:'emerald',name:'Emerald City',accent:'#34d399',accent2:'#22d3ee'},
+    {id:'contrast',name:'High Contrast',accent:'#ffe600',accent2:'#00f0ff'}
   ];
   var theme=THEMES[0];
 
@@ -599,9 +601,12 @@ body.mini #preset-lib,body.mini .sens-wrap{display:none}
   function applyTheme(t){
     theme=t;
     var r=document.documentElement.style;
+    var hi=t.id==='contrast';
     r.setProperty('--acc',t.accent);
     r.setProperty('--acc2',t.accent2);
     r.setProperty('--glow',t.accent+'55');
+    r.setProperty('--bg',hi?'#000000':'#05060f');
+    if(document.body)document.body.setAttribute('data-theme',t.id);
     renderSwatches();
   }
 

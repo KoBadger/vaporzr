@@ -65,6 +65,18 @@
         --b: #ff3cac;
         --radius: 14px;
         --mono: ui-monospace, 'SF Mono', 'Roboto Mono', Menlo, Consolas, monospace;
+        /* Themeable neutrals: the picker swaps these six stops so every panel,
+           border and readout recolors together. */
+        --t-bg0: #04040d;
+        --t-bg1: #080914;
+        --t-bg2: #101121;
+        --t-line: #23253f;
+        --t-dim: #757bb4;
+        --t-ink: #cad5ff;
+        --grid: rgba(106, 92, 255, 0.045);
+        --haze1: rgba(106, 92, 255, 0.26);
+        --haze2: rgba(34, 211, 238, 0.13);
+        --haze3: rgba(255, 60, 172, 0.15);
       }
       * {
         box-sizing: border-box;
@@ -86,11 +98,10 @@
            over the faint 44px indigo grid the visualizer uses. */
         background-color: var(--chassis);
         background-image:
-          linear-gradient(rgba(106, 92, 255, 0.045) 1px, transparent 1px),
-          linear-gradient(90deg, rgba(106, 92, 255, 0.045) 1px, transparent 1px),
-          radial-gradient(1100px 640px at 50% -20%, rgba(106, 92, 255, 0.26), transparent 62%),
-          radial-gradient(740px 460px at 2% 104%, rgba(34, 211, 238, 0.13), transparent 62%),
-          radial-gradient(740px 460px at 98% 102%, rgba(255, 60, 172, 0.15), transparent 62%);
+          linear-gradient(var(--grid) 1px, transparent 1px), linear-gradient(90deg, var(--grid) 1px, transparent 1px),
+          radial-gradient(1100px 640px at 50% -20%, var(--haze1), transparent 62%),
+          radial-gradient(740px 460px at 2% 104%, var(--haze2), transparent 62%),
+          radial-gradient(740px 460px at 98% 102%, var(--haze3), transparent 62%);
         background-size:
           44px 44px,
           44px 44px,
@@ -112,7 +123,7 @@
         padding: 10px 14px;
         border-radius: 12px;
         border: 1px solid var(--line);
-        background: linear-gradient(#141735, #0b0b1c);
+        background: linear-gradient(var(--t-bg1), var(--t-bg0));
         box-shadow:
           inset 0 1px 0 rgba(255, 255, 255, 0.05),
           0 10px 26px rgba(0, 0, 0, 0.45);
@@ -196,7 +207,7 @@
         padding: 4px 9px 4px 10px;
         border-radius: 8px;
         border: 1px solid var(--line);
-        background: linear-gradient(#141733, #0b0d1e);
+        background: linear-gradient(var(--t-bg1), var(--t-bg1));
         box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
       }
       .guild-pick:focus-within {
@@ -232,7 +243,7 @@
         text-overflow: ellipsis;
       }
       #guild-select option {
-        background: #0d0f22;
+        background: var(--t-bg1);
         color: var(--ink);
       }
       .guild-pick .gp-caret {
@@ -255,8 +266,8 @@
         padding: 7px 11px;
         border-radius: 7px;
         border: 1px solid var(--line);
-        background: linear-gradient(#17182c, #0f1020);
-        color: #aeb7ff;
+        background: linear-gradient(var(--t-bg1), var(--t-bg1));
+        color: var(--t-ink);
         font: 700 10px/1 inherit;
         letter-spacing: 0.14em;
         cursor: pointer;
@@ -270,23 +281,23 @@
         width: 7px;
         height: 7px;
         border-radius: 50%;
-        background: #2b2d4a;
-        box-shadow: inset 0 0 0 1px #000006;
+        background: var(--t-line);
+        box-shadow: inset 0 0 0 1px var(--t-bg0);
       }
       .fn .lbl {
         white-space: nowrap;
       }
       .fn:hover {
-        color: #d6e0ff;
-        border-color: #313355;
+        color: var(--t-ink);
+        border-color: var(--t-line);
       }
       .fn:active {
         transform: translateY(1px);
       }
       .fn.on {
-        color: #d6e0ff;
+        color: var(--t-ink);
         border-color: #2f7a63;
-        background: linear-gradient(#182630, #0d141c);
+        background: linear-gradient(var(--t-bg2), var(--t-bg1));
       }
       .fn.on .led {
         background: var(--green);
@@ -294,7 +305,7 @@
       }
       .fn.rec.on {
         border-color: #6b1f42;
-        background: linear-gradient(#25121c, #120a12);
+        background: linear-gradient(#25121c, var(--t-bg0));
       }
       .fn.rec.on .led {
         background: var(--red);
@@ -353,7 +364,7 @@
           overflow-y: auto;
           overscroll-behavior: contain;
           scrollbar-width: thin;
-          scrollbar-color: #26305a transparent;
+          scrollbar-color: var(--t-line) transparent;
         }
         .rig .mixer {
           position: static;
@@ -369,7 +380,7 @@
           overscroll-behavior: contain;
           padding-right: 2px;
           scrollbar-width: thin;
-          scrollbar-color: #26305a transparent;
+          scrollbar-color: var(--t-line) transparent;
         }
         /* The coach line is onboarding for a first visit; on a real rig it just
            steals a row from the mixer. */
@@ -688,7 +699,8 @@
         border: 1px solid var(--line);
         background:
           radial-gradient(560px 240px at 50% -6%, color-mix(in srgb, var(--deck) 15%, transparent), transparent 72%),
-          linear-gradient(180deg, rgba(255, 255, 255, 0.045), transparent 140px), linear-gradient(#121324, #0b0b19);
+          linear-gradient(180deg, rgba(255, 255, 255, 0.045), transparent 140px),
+          linear-gradient(var(--t-bg1), var(--t-bg0));
         box-shadow:
           inset 0 1px 0 rgba(255, 255, 255, 0.07),
           inset 0 -1px 0 rgba(0, 0, 0, 0.7),
@@ -783,7 +795,7 @@
       input[type='text'] {
         flex: 1;
         min-width: 110px;
-        background: #080915;
+        background: var(--t-bg0);
         border: 1px solid var(--line);
         border-radius: 7px;
         color: var(--ink);
@@ -802,9 +814,9 @@
       }
       .load-btn {
         appearance: none;
-        border: 1px solid color-mix(in srgb, var(--deck) 45%, #16172b);
-        background: linear-gradient(#1b1f38, #111325);
-        color: #c5d8ff;
+        border: 1px solid color-mix(in srgb, var(--deck) 45%, var(--t-bg1));
+        background: linear-gradient(var(--t-bg2), var(--t-bg1));
+        color: var(--t-ink);
         border-radius: 7px;
         padding: 7px 12px;
         font: 800 10px/1 inherit;
@@ -812,7 +824,7 @@
         cursor: pointer;
       }
       .load-btn:hover {
-        background: linear-gradient(#202542, #13172b);
+        background: linear-gradient(var(--t-bg2), var(--t-bg1));
       }
       /* ---------- display shelf ---------- */
       .display {
@@ -822,8 +834,8 @@
         gap: 8px;
         padding: 9px 10px 8px;
         border-radius: 10px;
-        border: 1px solid #04040e;
-        background: linear-gradient(#04040e, #080917 55%, #04040e);
+        border: 1px solid var(--t-bg0);
+        background: linear-gradient(var(--t-bg0), var(--t-bg0) 55%, var(--t-bg0));
         box-shadow:
           inset 0 0 0 1px rgba(255, 255, 255, 0.03),
           inset 0 12px 26px rgba(0, 0, 0, 0.75),
@@ -842,7 +854,7 @@
         min-width: 0;
         font: 700 13px/1.25 inherit;
         letter-spacing: 0.01em;
-        color: #cfdbff;
+        color: var(--t-ink);
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
@@ -877,10 +889,10 @@
         height: 74px;
         margin-top: 7px;
         border-radius: 6px;
-        border: 1px solid #0d0e22;
+        border: 1px solid var(--t-bg1);
         background:
           repeating-linear-gradient(90deg, rgba(255, 255, 255, 0.028) 0 1px, transparent 1px 32px),
-          repeating-linear-gradient(0deg, rgba(255, 255, 255, 0.022) 0 1px, transparent 1px 14px), #050613;
+          repeating-linear-gradient(0deg, rgba(255, 255, 255, 0.022) 0 1px, transparent 1px 14px), var(--t-bg0);
         cursor: crosshair;
       }
       .seek {
@@ -888,8 +900,8 @@
         height: 6px;
         margin-top: 7px;
         border-radius: 99px;
-        background: #090b1b;
-        border: 1px solid #12142a;
+        background: var(--t-bg0);
+        border: 1px solid var(--t-bg1);
         cursor: pointer;
         overflow: hidden;
       }
@@ -898,7 +910,7 @@
         inset: 0 auto 0 0;
         width: 0%;
         border-radius: 99px;
-        background: linear-gradient(90deg, color-mix(in srgb, var(--deck) 55%, #000006), var(--deck));
+        background: linear-gradient(90deg, color-mix(in srgb, var(--deck) 55%, var(--t-bg0)), var(--deck));
         box-shadow: 0 0 10px color-mix(in srgb, var(--deck) 50%, transparent);
       }
       .times {
@@ -907,7 +919,7 @@
         gap: 6px;
         margin-top: 5px;
         font: 700 12px/1 var(--mono);
-        color: #bbcbff;
+        color: var(--t-ink);
       }
       .times .dim {
         font-size: 10px;
@@ -941,7 +953,7 @@
         /* the low end of each meter carries that deck's brand colour */
         background: linear-gradient(
           90deg,
-          color-mix(in srgb, var(--deck, var(--a)) 34%, #05060f),
+          color-mix(in srgb, var(--deck, var(--a)) 34%, var(--t-bg0)),
           var(--deck, var(--a))
         );
       }
@@ -991,7 +1003,7 @@
         color: var(--dim);
       }
       .jog-mode.on {
-        color: #04121a;
+        color: var(--t-bg1);
         border-color: #17c48c;
         background: linear-gradient(var(--green), #17c48c);
       }
@@ -1011,7 +1023,7 @@
         font-size: 9px;
         font-weight: 700;
         letter-spacing: 0.06em;
-        color: #9fb0e8;
+        color: var(--t-ink);
         text-align: center;
       }
       .beat-strip {
@@ -1025,7 +1037,7 @@
       }
       .left-read {
         margin-top: 2px;
-        color: #9fb0e8;
+        color: var(--t-ink);
         letter-spacing: 0.04em;
       }
       @media (max-width: 1120px) {
@@ -1043,7 +1055,7 @@
         width: min(172px, 100%);
         aspect-ratio: 1;
         border-radius: 50%;
-        background: radial-gradient(circle at 50% 42%, #18192d, #0b0b19 62%, #04040d 100%);
+        background: radial-gradient(circle at 50% 42%, var(--t-bg1), var(--t-bg0) 62%, var(--t-bg0) 100%);
         box-shadow:
           inset 0 2px 3px rgba(255, 255, 255, 0.07),
           inset 0 -6px 14px rgba(0, 0, 0, 0.9),
@@ -1057,9 +1069,9 @@
         position: absolute;
         inset: 3px;
         border-radius: 50%;
-        background: repeating-conic-gradient(from 0deg, #17182b 0 1.6deg, #232540 1.6deg 3.2deg);
-        -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 9px), #000006 calc(100% - 8px));
-        mask: radial-gradient(farthest-side, transparent calc(100% - 9px), #000006 calc(100% - 8px));
+        background: repeating-conic-gradient(from 0deg, var(--t-bg1) 0 1.6deg, var(--t-bg2) 1.6deg 3.2deg);
+        -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 9px), var(--t-bg0) calc(100% - 8px));
+        mask: radial-gradient(farthest-side, transparent calc(100% - 9px), var(--t-bg0) calc(100% - 8px));
         opacity: 0.9;
       }
       .jog::after {
@@ -1069,8 +1081,8 @@
         inset: 12px;
         border-radius: 50%;
         background: conic-gradient(from -90deg, var(--deck) calc(var(--prog) * 1%), rgba(255, 255, 255, 0.05) 0);
-        -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000006 calc(100% - 2px));
-        mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000006 calc(100% - 2px));
+        -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 3px), var(--t-bg0) calc(100% - 2px));
+        mask: radial-gradient(farthest-side, transparent calc(100% - 3px), var(--t-bg0) calc(100% - 2px));
       }
       .jog-face {
         position: relative;
@@ -1082,7 +1094,7 @@
         place-content: center;
         justify-items: center;
         gap: 3px;
-        background: radial-gradient(circle at 50% 35%, #121326, #060612 78%);
+        background: radial-gradient(circle at 50% 35%, var(--t-bg1), var(--t-bg0) 78%);
         box-shadow:
           inset 0 0 0 1px rgba(255, 255, 255, 0.06),
           inset 0 8px 18px rgba(0, 0, 0, 0.8);
@@ -1090,7 +1102,7 @@
       .jog-time {
         font: 800 19px/1 var(--mono);
         letter-spacing: 0.02em;
-        color: #c5d6ff;
+        color: var(--t-ink);
         text-shadow: 0 0 14px color-mix(in srgb, var(--deck) 35%, transparent);
       }
       .jog-sub {
@@ -1142,9 +1154,9 @@
         width: 7px;
         transform: translateX(-50%);
         border-radius: 4px;
-        background: linear-gradient(180deg, #04040e, #111225 40%, #04040e);
+        background: linear-gradient(180deg, var(--t-bg0), var(--t-bg1) 40%, var(--t-bg0));
         box-shadow:
-          inset 0 0 0 1px #1d213a,
+          inset 0 0 0 1px var(--t-bg2),
           inset 0 2px 8px rgba(0, 0, 0, 0.95);
       }
       .pitch-wrap::after {
@@ -1164,7 +1176,8 @@
         height: 26px;
         margin-top: -12px;
         border-radius: 3px;
-        background: linear-gradient(180deg, #cfdaff, #8e98db 46%, #636ca4 54%, #bbc8ff), #818dcf;
+        background:
+          linear-gradient(180deg, var(--t-ink), var(--t-dim) 46%, var(--t-dim) 54%, var(--t-ink)), var(--t-dim);
       }
       /* ---------- shared range styling ---------- */
       input[type='range'] {
@@ -1178,8 +1191,8 @@
       input[type='range']::-webkit-slider-runnable-track {
         height: 5px;
         border-radius: 99px;
-        background: linear-gradient(180deg, #1d213d, #3a426d 48%, #232847);
-        border: 1px solid #04040e;
+        background: linear-gradient(180deg, var(--t-bg2), var(--t-line) 48%, var(--t-bg2));
+        border: 1px solid var(--t-bg0);
         box-shadow:
           inset 0 1px 0 rgba(255, 255, 255, 0.14),
           inset 0 -1px 2px rgba(0, 0, 0, 0.9);
@@ -1190,8 +1203,8 @@
         height: 19px;
         margin-top: -8px;
         border-radius: 3px;
-        background: linear-gradient(#cbd7ff, #868fd0 55%, #5d669a);
-        border: 1px solid #04040d;
+        background: linear-gradient(var(--t-ink), var(--t-dim) 55%, var(--t-dim));
+        border: 1px solid var(--t-bg0);
         box-shadow:
           0 1px 2px rgba(0, 0, 0, 0.8),
           inset 0 1px 0 rgba(255, 255, 255, 0.7);
@@ -1199,14 +1212,14 @@
       input[type='range']::-moz-range-track {
         height: 4px;
         border-radius: 99px;
-        background: #1d203a;
+        background: var(--t-bg2);
       }
       input[type='range']::-moz-range-thumb {
         width: 13px;
         height: 19px;
         border-radius: 3px;
-        border: 1px solid #04040d;
-        background: linear-gradient(#cbd7ff, #868fd0 55%, #5d669a);
+        border: 1px solid var(--t-bg0);
+        background: linear-gradient(var(--t-ink), var(--t-dim) 55%, var(--t-dim));
       }
       .pitch::-webkit-slider-runnable-track {
         height: 4px;
@@ -1221,8 +1234,8 @@
       button {
         appearance: none;
         border: 1px solid var(--line);
-        background: linear-gradient(#16172b, #0f1020);
-        color: #b3bdff;
+        background: linear-gradient(var(--t-bg1), var(--t-bg1));
+        color: var(--t-ink);
         padding: 9px 12px;
         border-radius: 8px;
         font: 700 10px/1 inherit;
@@ -1236,8 +1249,8 @@
         box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.045);
       }
       button:hover {
-        color: #d6e0ff;
-        border-color: #313356;
+        color: var(--t-ink);
+        border-color: var(--t-line);
       }
       button:active {
         transform: translateY(1px);
@@ -1265,7 +1278,7 @@
         opacity: 0.5;
       }
       .deck.playing .transport .play {
-        color: #04121a;
+        color: var(--t-bg1);
         background: linear-gradient(var(--green), #17c48c);
         border-color: #17c48c;
         box-shadow:
@@ -1289,7 +1302,7 @@
         padding: 0 6px;
         border: 1px solid var(--line-soft);
         border-radius: 8px;
-        background: #0b0b1a;
+        background: var(--t-bg0);
       }
       .nudge span {
         font: 700 8px/1 inherit;
@@ -1317,11 +1330,11 @@
         border-radius: 7px;
         font: 800 9px/1 var(--mono);
         letter-spacing: 0.04em;
-        color: #9aa6d6;
+        color: var(--t-ink);
       }
       .cap-mini button:hover {
-        color: #dfe6ff;
-        border-color: #3a4270;
+        color: var(--t-ink);
+        border-color: var(--t-line);
       }
       /* ---------- channel strip (EQ) ---------- */
       .channel {
@@ -1330,7 +1343,7 @@
         padding: 9px 10px;
         border-radius: 10px;
         border: 1px solid var(--line-soft);
-        background: linear-gradient(#0d0e1d, #090a16);
+        background: linear-gradient(var(--t-bg1), var(--t-bg0));
       }
       .eq-knobs {
         display: grid;
@@ -1372,7 +1385,7 @@
       }
       .knob-track {
         fill: none;
-        stroke: #1d1f38;
+        stroke: var(--t-bg2);
         stroke-width: 3.5;
         stroke-linecap: round;
       }
@@ -1390,7 +1403,7 @@
         width: 1px;
         height: 4px;
         margin-left: -0.5px;
-        background: #3a3f66;
+        background: var(--t-line);
       }
       .knob-cap {
         position: absolute;
@@ -1400,8 +1413,8 @@
         height: 24px;
         margin: -12px 0 0 -12px;
         border-radius: 50%;
-        border: 1px solid #2c2f52;
-        background: radial-gradient(circle at 35% 30%, #272b4d, #0e1020 72%);
+        border: 1px solid var(--t-line);
+        background: radial-gradient(circle at 35% 30%, var(--t-line), var(--t-bg1) 72%);
         box-shadow:
           inset 0 1px 2px rgba(255, 255, 255, 0.08),
           0 2px 6px rgba(0, 0, 0, 0.55);
@@ -1425,7 +1438,7 @@
       }
       .knob output {
         font: 700 9px/1 var(--mono);
-        color: #aebaff;
+        color: var(--t-ink);
         min-height: 9px;
       }
       .kill-row {
@@ -1439,7 +1452,7 @@
         letter-spacing: 0.18em;
         color: var(--dim);
         border-radius: 5px;
-        background: #0a0b19;
+        background: var(--t-bg0);
       }
       .kill-row button:hover {
         color: #ffc2d6;
@@ -1472,9 +1485,9 @@
         appearance: none;
         padding: 10px 0;
         border-radius: 7px;
-        border: 1px solid #232a52;
-        background: linear-gradient(#111226, #0a0b1a);
-        color: #7881c9;
+        border: 1px solid var(--t-line);
+        background: linear-gradient(var(--t-bg1), var(--t-bg0));
+        color: var(--t-dim);
         font: 700 11px/1 var(--mono);
         letter-spacing: 0.04em;
         cursor: pointer;
@@ -1483,15 +1496,15 @@
           0 1px 2px rgba(0, 0, 0, 0.6);
       }
       .pads .pad:hover {
-        color: #d6e0ff;
-        border-color: #2f3568;
+        color: var(--t-ink);
+        border-color: var(--t-line);
       }
       .pads .pad.set {
-        color: #cdddff;
-        border-color: color-mix(in srgb, var(--deck) 70%, #000006);
+        color: var(--t-ink);
+        border-color: color-mix(in srgb, var(--deck) 70%, var(--t-bg0));
         background: linear-gradient(
-          color-mix(in srgb, var(--deck) 40%, #090a1b),
-          color-mix(in srgb, var(--deck) 18%, #070715)
+          color-mix(in srgb, var(--deck) 40%, var(--t-bg0)),
+          color-mix(in srgb, var(--deck) 18%, var(--t-bg0))
         );
         box-shadow:
           inset 0 1px 0 rgba(255, 255, 255, 0.16),
@@ -1508,7 +1521,7 @@
         letter-spacing: 0.08em;
         border-color: #3d1c26;
         color: #ffb98a;
-        background: linear-gradient(#161319, #0b0a0f);
+        background: linear-gradient(var(--t-bg1), var(--t-bg0));
       }
       .loop-pads button:hover {
         border-color: #8a4a1f;
@@ -1533,7 +1546,8 @@
         position: relative;
         background:
           radial-gradient(560px 240px at 50% -6%, rgba(106, 92, 255, 0.2), transparent 72%),
-          linear-gradient(180deg, rgba(255, 255, 255, 0.04), transparent 120px), linear-gradient(#121324, #0a0b19);
+          linear-gradient(180deg, rgba(255, 255, 255, 0.04), transparent 120px),
+          linear-gradient(var(--t-bg1), var(--t-bg0));
         box-shadow:
           inset 0 1px 0 rgba(255, 255, 255, 0.06),
           0 14px 34px rgba(0, 0, 0, 0.5);
@@ -1556,7 +1570,7 @@
         justify-content: space-between;
         font: 800 11px/1 inherit;
         letter-spacing: 0.26em;
-        color: #a9b4fe;
+        color: var(--t-ink);
       }
       .mixer-head .dim {
         letter-spacing: 0.18em;
@@ -1591,7 +1605,7 @@
         padding: 5px 4px 4px;
         border-radius: 8px;
         border: 1px solid var(--line-soft);
-        background: linear-gradient(#0d0e1d, #08080f);
+        background: linear-gradient(var(--t-bg1), var(--t-bg0));
       }
       .chan-strip[data-chan-deck='a'] {
         --deck: var(--a);
@@ -1618,8 +1632,8 @@
         width: 5px;
         height: 5px;
         border-radius: 50%;
-        background: #1c2340;
-        box-shadow: inset 0 0 0 1px #0a0c18;
+        background: var(--t-bg2);
+        box-shadow: inset 0 0 0 1px var(--t-bg0);
       }
       .chan-strip.playing .chan-led {
         background: var(--green);
@@ -1640,11 +1654,11 @@
       .chan-strip .knob-name {
         font: 700 7px/1 inherit;
         letter-spacing: 0.1em;
-        color: #8d99cf;
+        color: var(--t-dim);
       }
       .chan-strip output {
         font: 700 8px/1 var(--mono);
-        color: #c3cdfa;
+        color: var(--t-ink);
         font-variant-numeric: tabular-nums;
       }
       .chan-strip .kill-row {
@@ -1657,8 +1671,8 @@
         border-radius: 4px;
         font: 700 7.5px/1 inherit;
         letter-spacing: 0.08em;
-        color: #8d99cf;
-        background: #0a0a16;
+        color: var(--t-dim);
+        background: var(--t-bg0);
       }
       .chan-strip .kill-row button.on {
         color: #ffc2d2;
@@ -1679,11 +1693,11 @@
         border-radius: 6px;
         font: 800 8px/1 inherit;
         letter-spacing: 0.1em;
-        color: #7f8cbd;
-        background: #0a0a16;
+        color: var(--t-dim);
+        background: var(--t-bg0);
       }
       .mix-tabs button.on {
-        color: #cfe0ff;
+        color: var(--t-ink);
         border-color: rgba(120, 140, 255, 0.5);
         background: rgba(80, 110, 255, 0.14);
       }
@@ -1704,7 +1718,7 @@
         min-width: 8px;
         height: 3px;
         border-radius: 2px;
-        background: #141a30;
+        background: var(--t-bg1);
         overflow: hidden;
       }
       .chan-meter b {
@@ -1718,7 +1732,7 @@
         height: 3px;
         margin-top: 5px;
         border-radius: 2px;
-        background: #141a30;
+        background: var(--t-bg1);
         overflow: hidden;
       }
       .master-meter b {
@@ -1739,7 +1753,7 @@
         padding: 8px 10px;
         border-radius: 9px;
         border: 1px solid var(--line-soft);
-        background: linear-gradient(#0c0c1c, #070713);
+        background: linear-gradient(var(--t-bg1), var(--t-bg0));
       }
       .filter-unit .filter-top {
         display: flex;
@@ -1752,7 +1766,7 @@
         color: var(--dim);
       }
       .filter-unit .filter-top .f-name {
-        color: #b5c0ff;
+        color: var(--t-ink);
       }
       .filter-unit .detent {
         position: relative;
@@ -1785,7 +1799,7 @@
         padding: 9px 10px 6px;
         border-radius: 9px;
         border: 1px solid var(--line-soft);
-        background: linear-gradient(#0c0c1c, #070713);
+        background: linear-gradient(var(--t-bg1), var(--t-bg0));
       }
       .xfade-head {
         display: flex;
@@ -1801,14 +1815,14 @@
         letter-spacing: 0;
       }
       #xfade {
-        --deck: #aebaff;
+        --deck: var(--t-ink);
         height: 26px;
       }
       #xfade::-webkit-slider-runnable-track {
         height: 6px;
-        background: linear-gradient(90deg, var(--a), #16182d 50%, var(--b));
+        background: linear-gradient(90deg, var(--a), var(--t-bg1) 50%, var(--b));
         border-radius: 99px;
-        border: 1px solid #04040e;
+        border: 1px solid var(--t-bg0);
       }
       #xfade::-webkit-slider-thumb {
         width: 26px;
@@ -1816,7 +1830,8 @@
         margin-top: -11px;
         border-radius: 4px;
         background:
-          linear-gradient(90deg, #232641 0 2px, #a7b3fc 2px calc(100% - 2px), #232641 calc(100% - 2px)), #818dcf;
+          linear-gradient(90deg, var(--t-bg2) 0 2px, var(--t-ink) 2px calc(100% - 2px), var(--t-bg2) calc(100% - 2px)),
+          var(--t-dim);
         box-shadow:
           0 2px 4px rgba(0, 0, 0, 0.8),
           inset 0 1px 0 rgba(255, 255, 255, 0.6);
@@ -1835,7 +1850,7 @@
         padding: 9px 10px 10px;
         border-radius: 9px;
         border: 1px solid var(--line-soft);
-        background: linear-gradient(#0c0c1c, #070713);
+        background: linear-gradient(var(--t-bg1), var(--t-bg0));
       }
       .match-block .match-row {
         display: flex;
@@ -1843,7 +1858,7 @@
         align-items: baseline;
         font: 700 11px/1 var(--mono);
         letter-spacing: 0.04em;
-        color: #b4bfff;
+        color: var(--t-ink);
       }
       .match-block .tag {
         font: 700 8px/1 inherit;
@@ -1876,12 +1891,12 @@
         padding: 5px 9px;
         border-radius: 6px;
         border: 1px solid var(--line-soft);
-        background: #0a0a16;
+        background: var(--t-bg0);
         color: var(--dim);
         cursor: pointer;
       }
       #monitor.on {
-        color: #06121a;
+        color: var(--t-bg1);
         background: var(--a);
         border-color: transparent;
       }
@@ -1893,17 +1908,17 @@
         font-size: 11px;
         line-height: 2.05;
         letter-spacing: 0.015em;
-        color: #9aa6d0;
+        color: var(--t-ink);
       }
       .kbd {
         display: inline-block;
         font: 600 9px/1.3 var(--mono);
-        background: #131428;
-        border: 1px solid #252743;
+        background: var(--t-bg1);
+        border: 1px solid var(--t-bg2);
         border-bottom-width: 2px;
         border-radius: 4px;
         padding: 1px 4px;
-        color: #929ce1;
+        color: var(--t-dim);
       }
       /* ---------- toasts ---------- */
       #toasts {
@@ -1985,7 +2000,7 @@
         flex: 1;
         min-width: 0;
         appearance: none;
-        background: #080915;
+        background: var(--t-bg0);
         border: 1px solid var(--line);
         border-radius: 6px;
         color: var(--ink);
@@ -2000,9 +2015,9 @@
         white-space: nowrap;
       }
       .midi-row button.on {
-        color: #d6e0ff;
+        color: var(--t-ink);
         border-color: #2f7a63;
-        background: linear-gradient(#182630, #0d141c);
+        background: linear-gradient(var(--t-bg2), var(--t-bg1));
       }
       /* ---------- mobile thumb dock ---------- */
       .thumbbar {
@@ -2023,7 +2038,7 @@
         border-color: color-mix(in srgb, var(--b) 45%, var(--line));
       }
       .thumbbar button.on {
-        color: #04121a;
+        color: var(--t-bg1);
         background: linear-gradient(var(--green), #17c48c);
         border-color: #17c48c;
         box-shadow: 0 0 14px rgba(34, 230, 164, 0.35);
@@ -2049,7 +2064,7 @@
           bottom: var(--bb-h, 0px);
           z-index: 41;
           padding: 9px 10px calc(9px + env(safe-area-inset-bottom));
-          background: linear-gradient(#101123, #07070f);
+          background: linear-gradient(var(--t-bg1), var(--t-bg0));
           border-top: 1px solid var(--line);
           box-shadow: 0 -14px 30px rgba(0, 0, 0, 0.62);
         }
@@ -2123,7 +2138,7 @@
       }
       .mini-chan .mc-val {
         text-align: right;
-        color: #b4bfff;
+        color: var(--t-ink);
         font-variant-numeric: tabular-nums;
       }
       .mid-btns {
@@ -2137,12 +2152,12 @@
         padding: 7px 3px;
         border-radius: 6px;
         border: 1px solid var(--line-soft);
-        background: #0a0a16;
+        background: var(--t-bg0);
         color: var(--dim);
         cursor: pointer;
       }
       .mid-btns button:hover {
-        color: #dfe6ff;
+        color: var(--t-ink);
         border-color: rgba(120, 140, 255, 0.45);
       }
       .mid-btns button.on {
@@ -2169,7 +2184,7 @@
         border: 1px solid var(--line);
         background:
           radial-gradient(600px 120px at 50% 0%, rgba(106, 92, 255, 0.14), transparent 70%),
-          linear-gradient(#0c0d1c, #07080f);
+          linear-gradient(var(--t-bg1), var(--t-bg0));
         box-shadow:
           inset 0 1px 0 rgba(255, 255, 255, 0.04),
           0 8px 22px rgba(0, 0, 0, 0.4);
@@ -2186,8 +2201,8 @@
         width: 100%;
         height: 100%;
         border-radius: 8px;
-        border: 1px solid #12142a;
-        background: #05060f;
+        border: 1px solid var(--t-bg1);
+        background: var(--t-bg0);
       }
       .mw-note {
         position: absolute;
@@ -2195,8 +2210,8 @@
         bottom: 5px;
         font: 700 8.5px/1 var(--mono);
         letter-spacing: 0.12em;
-        color: #77839f;
-        text-shadow: 0 1px 2px #05060f;
+        color: var(--t-dim);
+        text-shadow: 0 1px 2px var(--t-bg0);
         pointer-events: none;
       }
       .mw-info {
@@ -2226,7 +2241,7 @@
       .mw-title {
         max-width: 100%;
         font: 700 11px/1.15 inherit;
-        color: #dfe6ff;
+        color: var(--t-ink);
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
@@ -2234,7 +2249,7 @@
       .mw-meta {
         font: 700 8.5px/1.2 var(--mono);
         letter-spacing: 0.1em;
-        color: #6f7cab;
+        color: var(--t-dim);
         max-width: 100%;
         white-space: nowrap;
         overflow: hidden;
@@ -2319,8 +2334,8 @@
         padding: 7px 9px;
         border-radius: 7px;
         border: 1px solid var(--line-soft);
-        background: #08080f;
-        color: #e6e9f5;
+        background: var(--t-bg0);
+        color: var(--t-ink);
         font: 12px/1 inherit;
       }
       .shout-row input:focus {
@@ -2361,7 +2376,7 @@
         padding: 4px 2px;
         border-radius: 4px;
         border: 1px solid var(--line-soft);
-        background: #0a0a16;
+        background: var(--t-bg0);
         color: var(--dim-2);
         font: 700 8.5px/1 var(--mono);
         letter-spacing: 0.06em;
@@ -2409,7 +2424,7 @@
         height: 6px;
         border-radius: 3px;
         border: 1px solid var(--line-soft);
-        background: #07070f;
+        background: var(--t-bg0);
         overflow: hidden;
       }
       .vu-row b {
@@ -2428,7 +2443,7 @@
         height: 8px;
       }
       .vu-row.master span {
-        color: #b4bfff;
+        color: var(--t-ink);
       }
       /* ---------- drop targets: samples and dropped tracks ---------- */
       .drop-hint {
@@ -2460,7 +2475,7 @@
         border: 1px solid var(--line);
         border-radius: 7px;
         overflow: hidden;
-        background: #0a0b19;
+        background: var(--t-bg0);
       }
       .mode-switch button {
         padding: 6px 10px;
@@ -2476,8 +2491,8 @@
         border-left: 1px solid var(--line);
       }
       .mode-switch button.on {
-        color: #dbe4ff;
-        background: linear-gradient(#1c2340, #121628);
+        color: var(--t-ink);
+        background: linear-gradient(var(--t-bg2), var(--t-bg1));
       }
       .help-btn {
         width: 26px;
@@ -2500,10 +2515,10 @@
         padding: 9px 12px;
         border-radius: 10px;
         border: 1px solid color-mix(in srgb, var(--brand) 40%, var(--line));
-        background: linear-gradient(#171c38, #0c0f1f);
+        background: linear-gradient(var(--t-bg2), var(--t-bg1));
         font-size: 11.5px;
         letter-spacing: 0.01em;
-        color: #cbd6ff;
+        color: var(--t-ink);
       }
       .coach .coach-led {
         flex: none;
@@ -2587,14 +2602,14 @@
         padding: 16px 16px 14px;
         border-radius: 16px;
         border: 1px solid var(--line);
-        background: linear-gradient(#121428, #080a14);
+        background: linear-gradient(var(--t-bg1), var(--t-bg0));
         box-shadow: 0 24px 60px rgba(0, 0, 0, 0.72);
       }
       .tut-card h2 {
         margin: 0 0 4px;
         font: 800 15px/1.2 var(--display);
         letter-spacing: 0.12em;
-        color: #e6ecff;
+        color: var(--t-ink);
       }
       .tut-card .lead {
         margin: 0 0 10px;
@@ -2608,7 +2623,7 @@
         border-top: 1px solid var(--line-soft);
         font-size: 11.5px;
         line-height: 1.5;
-        color: #b9c4f5;
+        color: var(--t-ink);
       }
       .tut-step .n {
         flex: none;
@@ -2618,11 +2633,11 @@
         display: grid;
         place-items: center;
         font: 800 10px/1 var(--mono);
-        color: #04121a;
+        color: var(--t-bg1);
         background: var(--green);
       }
       .tut-step b {
-        color: #eef2ff;
+        color: var(--t-ink);
       }
       .tut-actions {
         display: flex;
@@ -2636,7 +2651,7 @@
       .tut-actions .primary {
         background: linear-gradient(var(--green), #17c48c);
         border-color: #17c48c;
-        color: #04121a;
+        color: var(--t-bg1);
         font-weight: 800;
       }
       /* ---------- keyboard shortcut sheet ---------- */
@@ -2671,8 +2686,8 @@
         border-radius: 5px;
         border: 1px solid rgba(140, 160, 255, 0.32);
         border-bottom-width: 2px;
-        background: #0b0d1c;
-        color: #dfe6ff;
+        background: var(--t-bg1);
+        color: var(--t-ink);
         font: 700 10px/1.35 var(--mono);
         white-space: nowrap;
       }
@@ -2680,7 +2695,7 @@
         flex: 1 1 130px;
         font-size: 11px;
         line-height: 1.45;
-        color: #b9c4f5;
+        color: var(--t-ink);
       }
       @media (max-width: 560px) {
         .keys-card .ks-cols {
@@ -2726,19 +2741,19 @@
         letter-spacing: 0.12em;
         border-radius: 6px;
         color: var(--dim);
-        background: #10142a;
+        background: var(--t-bg1);
         border: 1px solid var(--line);
         box-shadow: none;
       }
       .mini-btn:hover,
       .mini-btn.on {
-        color: #dbe4ff;
+        color: var(--t-ink);
         border-color: var(--brand);
       }
       .sample-lib {
         border: 1px solid var(--line);
         border-radius: 10px;
-        background: #0b0e1d;
+        background: var(--t-bg1);
         padding: 8px;
         display: grid;
         gap: 8px;
@@ -2768,8 +2783,8 @@
         padding: 5px 8px;
         border-radius: 6px;
         border: 1px solid var(--line);
-        background: #12172c;
-        color: #c9d4ff;
+        background: var(--t-bg1);
+        color: var(--t-ink);
         font: 500 10.5px/1 inherit;
         cursor: grab;
         max-width: 100%;
@@ -2797,10 +2812,10 @@
         padding: 4px;
         border: 1px solid var(--line);
         border-radius: 8px;
-        background: #080b18;
+        background: var(--t-bg0);
         box-shadow: 0 14px 30px rgba(0, 0, 0, 0.6);
         scrollbar-width: thin;
-        scrollbar-color: #2a3560 transparent;
+        scrollbar-color: var(--t-line) transparent;
       }
       .sample-suggest[hidden] {
         display: none;
@@ -2809,7 +2824,7 @@
         width: 8px;
       }
       .sample-suggest::-webkit-scrollbar-thumb {
-        background: #222b52;
+        background: var(--t-line);
         border-radius: 8px;
       }
       .sg-item {
@@ -2821,7 +2836,7 @@
         border: 0;
         border-radius: 6px;
         background: transparent;
-        color: #c9d4ff;
+        color: var(--t-ink);
         font: 500 10.5px/1.2 inherit;
         text-align: left;
         cursor: pointer;
@@ -2842,7 +2857,7 @@
       }
       .sg-item:hover,
       .sg-item.active {
-        background: #151b34;
+        background: var(--t-bg1);
         color: #fff;
       }
       .sg-item.active .sg-cat {
@@ -2871,7 +2886,7 @@
         padding: 3px 6px;
         border-radius: 5px;
         border: 1px solid var(--line);
-        background: #0b0e1d;
+        background: var(--t-bg1);
         font: 700 9px/1 var(--mono);
         letter-spacing: 0.06em;
         color: var(--dim-2);
@@ -2884,7 +2899,7 @@
       }
       .key-badge.set {
         color: var(--ink);
-        border-color: #2a3560;
+        border-color: var(--t-line);
       }
       .key-badge.set b {
         color: var(--dim);
@@ -2926,7 +2941,7 @@
       }
       .drift-ring .ring-track {
         fill: none;
-        stroke: #1a2036;
+        stroke: var(--t-bg2);
         stroke-width: 3.5;
       }
       .drift-ring .ring-arc {
@@ -3044,10 +3059,10 @@
         padding: 4px;
         border: 1px solid var(--line);
         border-radius: 8px;
-        background: #080b18;
+        background: var(--t-bg0);
         box-shadow: 0 16px 34px rgba(0, 0, 0, 0.62);
         scrollbar-width: thin;
-        scrollbar-color: #2a3560 transparent;
+        scrollbar-color: var(--t-line) transparent;
       }
       .song-suggest[hidden] {
         display: none;
@@ -3056,7 +3071,7 @@
         width: 8px;
       }
       .song-suggest::-webkit-scrollbar-thumb {
-        background: #222b52;
+        background: var(--t-line);
         border-radius: 8px;
       }
       .ss-item {
@@ -3069,7 +3084,7 @@
         border: 0;
         border-radius: 6px;
         background: transparent;
-        color: #c9d4ff;
+        color: var(--t-ink);
         text-align: left;
         cursor: pointer;
       }
@@ -3102,7 +3117,7 @@
       }
       .ss-item:hover,
       .ss-item.active {
-        background: #151b34;
+        background: var(--t-bg1);
       }
       .ss-item.active .ss-title {
         color: #fff;
@@ -3115,7 +3130,7 @@
         padding: 7px 9px;
         font-size: 11px;
         color: var(--ink);
-        background: #080b18;
+        background: var(--t-bg0);
         border: 1px solid var(--line);
         border-radius: 7px;
         appearance: none;
@@ -3127,7 +3142,7 @@
         -webkit-appearance: none;
       }
       #sample-search:hover {
-        border-color: #2a3560;
+        border-color: var(--t-line);
       }
       #sample-search:focus {
         outline: none;
@@ -3145,7 +3160,7 @@
         padding: 6px 8px;
         font-size: 10.5px;
         color: var(--ink);
-        background: #080b18;
+        background: var(--t-bg0);
         border: 1px solid var(--line);
         border-radius: 7px;
         appearance: none;
@@ -3167,7 +3182,7 @@
       }
       .sample-lib-list {
         scrollbar-width: thin;
-        scrollbar-color: #2a3560 transparent;
+        scrollbar-color: var(--t-line) transparent;
       }
       .sample-lib-list::-webkit-scrollbar {
         width: 8px;
@@ -3176,11 +3191,11 @@
         background: transparent;
       }
       .sample-lib-list::-webkit-scrollbar-thumb {
-        background: #222b52;
+        background: var(--t-line);
         border-radius: 8px;
       }
       .sample-lib-list::-webkit-scrollbar-thumb:hover {
-        background: #2f3b6d;
+        background: var(--t-line);
       }
       .sample-sets .mini-btn {
         flex: none;
@@ -3195,7 +3210,7 @@
       .pad.empty {
         color: var(--dim);
         border-style: dashed;
-        background: #0a0d1b;
+        background: var(--t-bg1);
       }
       /* ---------- all-deck rail ---------- */
       .deck-rail {
@@ -3212,19 +3227,19 @@
         gap: 8px;
         padding: 6px 9px;
         border-radius: 9px;
-        border: 1px solid #2a3350;
+        border: 1px solid var(--t-line);
         background: rgba(13, 17, 32, 0.55);
-        color: #9fb0e8;
+        color: var(--t-ink);
         cursor: pointer;
         text-align: left;
         font: 600 10px/1.2 inherit;
       }
       .dr-chip:hover {
-        border-color: #4a5b9a;
+        border-color: var(--t-dim);
       }
       .dr-chip.focus {
         border-color: var(--brand);
-        color: #eef1ff;
+        color: var(--t-ink);
         background: rgba(106, 92, 255, 0.12);
       }
       .dr-letter {
@@ -3244,14 +3259,14 @@
       }
       .dr-bpm {
         font: 800 8px/1 var(--mono);
-        color: #6d7cae;
+        color: var(--t-dim);
         white-space: nowrap;
       }
       .dr-led {
         width: 6px;
         height: 6px;
         border-radius: 50%;
-        background: #2a3350;
+        background: var(--t-line);
         flex: none;
       }
       .dr-chip.playing .dr-led {
@@ -3261,7 +3276,8 @@
 
       /* ---------- track browser (VirtualDJ-style drawer) ---------- */
       #browser-pane,
-      #sets-pane {
+      #sets-pane,
+      #queue-pane {
         position: fixed;
         left: 0;
         right: 0;
@@ -3271,16 +3287,18 @@
         flex-direction: column;
         height: min(46vh, 540px);
         background: rgba(8, 10, 24, 0.98);
-        border-top: 1px solid #2a3350;
+        border-top: 1px solid var(--t-line);
         box-shadow: 0 -18px 50px rgba(0, 0, 0, 0.62);
         transform: translateY(102%);
         transition: transform 0.18s ease;
       }
       #browser-pane.open,
-      #sets-pane.open {
+      #sets-pane.open,
+      #queue-pane.open {
         transform: none;
       }
-      body.browsing .rig {
+      body.browsing .rig,
+      body.queue-open .rig {
         padding-bottom: min(46vh, 540px);
       }
       .bp-head {
@@ -3288,13 +3306,13 @@
         align-items: center;
         gap: 10px;
         padding: 10px 14px;
-        border-bottom: 1px solid #1b2340;
+        border-bottom: 1px solid var(--t-bg2);
         flex: none;
       }
       .bp-title {
         font: 800 10px/1 var(--display);
         letter-spacing: 0.18em;
-        color: #b9c6ff;
+        color: var(--t-ink);
         white-space: nowrap;
       }
       #browser-q {
@@ -3302,9 +3320,9 @@
         min-width: 0;
         padding: 8px 10px;
         border-radius: 8px;
-        border: 1px solid #2a3350;
-        background: #0b0e1d;
-        color: #e7ecff;
+        border: 1px solid var(--t-line);
+        background: var(--t-bg1);
+        color: var(--t-ink);
         font: 600 12px/1.2 inherit;
         outline: none;
       }
@@ -3312,7 +3330,7 @@
         border-color: var(--brand);
       }
       .bp-count {
-        color: #6d7cae;
+        color: var(--t-dim);
         font: 600 10px/1 var(--mono);
         white-space: nowrap;
       }
@@ -3320,13 +3338,14 @@
         width: 28px;
         height: 28px;
         border-radius: 8px;
-        border: 1px solid #2a3350;
+        border: 1px solid var(--t-line);
         background: transparent;
-        color: #9fb0e8;
+        color: var(--t-ink);
         cursor: pointer;
         font: 700 15px/1 system-ui;
       }
-      #browser-results {
+      #browser-results,
+      #queue-results {
         flex: 1;
         overflow: auto;
         overscroll-behavior: contain;
@@ -3348,14 +3367,14 @@
       .bp-name {
         display: block;
         font: 600 12.5px/1.25 inherit;
-        color: #e7ecff;
+        color: var(--t-ink);
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
       }
       .bp-sub {
         font: 600 10px/1.25 inherit;
-        color: #6d7cae;
+        color: var(--t-dim);
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
@@ -3364,8 +3383,8 @@
         font: 800 8px/1 var(--mono);
         letter-spacing: 0.1em;
         text-transform: uppercase;
-        color: #8e9bd0;
-        border: 1px solid #2a3350;
+        color: var(--t-dim);
+        border: 1px solid var(--t-line);
         border-radius: 5px;
         padding: 3px 5px;
         white-space: nowrap;
@@ -3378,9 +3397,9 @@
         width: 24px;
         height: 24px;
         border-radius: 6px;
-        border: 1px solid #2a3350;
-        background: #12172a;
-        color: #b9c6ff;
+        border: 1px solid var(--t-line);
+        background: var(--t-bg1);
+        color: var(--t-ink);
         font: 800 9px/1 var(--mono);
         cursor: pointer;
       }
@@ -3390,7 +3409,7 @@
       }
       .bp-msg {
         padding: 18px 14px;
-        color: #6d7cae;
+        color: var(--t-dim);
         font: 600 11px/1.5 inherit;
       }
       .rec-last {
@@ -3423,13 +3442,13 @@
         gap: 10px;
         padding: 7px 12px;
         background: rgba(7, 9, 20, 0.96);
-        border-top: 1px solid #1e2647;
+        border-top: 1px solid var(--t-bg2);
         box-shadow: 0 -10px 30px rgba(0, 0, 0, 0.45);
       }
       .browser-bar .bb-tag {
         font: 800 9px/1 inherit;
         letter-spacing: 0.18em;
-        color: #7d8ac4;
+        color: var(--t-dim);
         white-space: nowrap;
       }
       .browser-bar input {
@@ -3438,19 +3457,41 @@
         height: 30px;
         padding: 0 10px;
         border-radius: 8px;
-        border: 1px solid #232b52;
-        background: #0a0d1e;
-        color: #dbe4ff;
+        border: 1px solid var(--t-line);
+        background: var(--t-bg1);
+        color: var(--t-ink);
         font: 600 12px/1 inherit;
       }
       .browser-bar input:focus {
         outline: none;
-        border-color: color-mix(in srgb, var(--a) 60%, #232b52);
+        border-color: color-mix(in srgb, var(--a) 60%, var(--t-line));
+      }
+      #bb-queue,
+      #browser-queue {
+        height: 30px;
+        padding: 0 10px;
+        border-radius: 8px;
+        border: 1px solid color-mix(in srgb, var(--brand) 55%, var(--t-line));
+        background: color-mix(in srgb, var(--brand) 14%, var(--t-bg2));
+        color: var(--t-ink);
+        font: 800 8.5px/1 var(--mono);
+        letter-spacing: 0.1em;
+        white-space: nowrap;
+        cursor: pointer;
+      }
+      #browser-queue {
+        height: 28px;
+        padding: 0 8px;
+      }
+      #bb-queue:hover,
+      #browser-queue:hover {
+        border-color: var(--brand);
+        background: color-mix(in srgb, var(--brand) 25%, var(--t-bg2));
       }
       .browser-bar .bb-hint {
         font: 600 9.5px/1.2 inherit;
         letter-spacing: 0.04em;
-        color: #66739f;
+        color: var(--t-dim);
         white-space: nowrap;
       }
       .bb-results {
@@ -3462,7 +3503,7 @@
         max-height: 46vh;
         overflow-y: auto;
         background: rgba(9, 11, 24, 0.98);
-        border-top: 1px solid #1e2647;
+        border-top: 1px solid var(--t-bg2);
         box-shadow: 0 -16px 40px rgba(0, 0, 0, 0.5);
       }
       .bb-results[hidden] {
@@ -3486,14 +3527,14 @@
       }
       .bb-title {
         font: 600 12.5px/1.25 inherit;
-        color: #dfe6ff;
+        color: var(--t-ink);
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
       }
       .bb-artist {
         font: 600 10.5px/1.2 inherit;
-        color: #7e8ab5;
+        color: var(--t-dim);
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
@@ -3503,7 +3544,7 @@
         font: 700 8px/1 inherit;
         letter-spacing: 0.12em;
         text-transform: uppercase;
-        color: #5f6c9c;
+        color: var(--t-dim);
       }
       .bb-load {
         display: flex;
@@ -3517,7 +3558,7 @@
         letter-spacing: 0.06em;
       }
       .bb-load button.a {
-        border-color: #1c4d63;
+        border-color: var(--t-line);
         color: #7fe6ff;
       }
       .bb-load button.b {
@@ -3527,7 +3568,7 @@
       .bb-note {
         padding: 10px 12px;
         font: 600 11px/1.4 inherit;
-        color: #7e8ab5;
+        color: var(--t-dim);
       }
       @media (max-width: 640px) {
         .browser-bar .bb-hint {
@@ -3562,6 +3603,248 @@
           display: none;
         }
       }
+
+      /* ---------- queue drawer ---------- */
+      .bbadge {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 16px;
+        height: 15px;
+        padding: 0 4px;
+        margin-left: 4px;
+        border-radius: 8px;
+        background: var(--brand);
+        color: #080914;
+        font: 800 9px/1 var(--mono);
+        font-variant-numeric: tabular-nums;
+      }
+      .bbadge[hidden] {
+        display: none;
+      }
+      #queue-pane .bp-head .bp-btn {
+        height: 26px;
+        padding: 0 9px;
+        border-radius: 7px;
+        border: 1px solid var(--t-line);
+        background: transparent;
+        color: var(--t-dim);
+        cursor: pointer;
+        font: 800 8px/1 var(--mono);
+        letter-spacing: 0.12em;
+      }
+      #queue-pane .bp-head .bp-btn:hover {
+        border-color: var(--brand);
+        color: var(--t-ink);
+      }
+      #queue-pane .bp-head .bp-btn[disabled] {
+        opacity: 0.4;
+        cursor: default;
+      }
+      .q-row {
+        display: grid;
+        grid-template-columns: 24px minmax(0, 1fr) auto auto;
+        align-items: center;
+        gap: 10px;
+        padding: 7px 14px;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.045);
+      }
+      .q-row:hover {
+        background: rgba(106, 92, 255, 0.08);
+      }
+      .q-row.current {
+        background: color-mix(in srgb, var(--brand) 14%, transparent);
+        box-shadow: inset 3px 0 0 var(--brand);
+      }
+      .q-idx {
+        font: 800 10px/1 var(--mono);
+        color: var(--t-dim);
+        text-align: right;
+        font-variant-numeric: tabular-nums;
+      }
+      .q-row.current .q-idx {
+        color: var(--brand);
+      }
+      .q-meta {
+        min-width: 0;
+      }
+      .q-title {
+        display: block;
+        font: 600 12.5px/1.25 inherit;
+        color: var(--t-ink);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .q-sub {
+        display: block;
+        font: 600 10px/1.3 inherit;
+        color: var(--t-dim);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .q-tag {
+        font: 800 8px/1 var(--mono);
+        letter-spacing: 0.1em;
+        text-transform: uppercase;
+        color: var(--t-dim);
+        border: 1px solid var(--t-line);
+        border-radius: 5px;
+        padding: 3px 5px;
+        white-space: nowrap;
+      }
+      .q-act {
+        display: flex;
+        gap: 4px;
+      }
+      .q-act button {
+        width: 26px;
+        height: 26px;
+        border-radius: 7px;
+        border: 1px solid var(--t-line);
+        background: var(--t-bg2);
+        color: var(--t-dim);
+        cursor: pointer;
+        font: 800 11px/1 var(--mono);
+      }
+      .q-act button:hover {
+        border-color: var(--brand);
+        color: var(--t-ink);
+      }
+      .q-act .q-remove:hover {
+        border-color: #ff3c5f;
+        color: #ff9db0;
+      }
+
+      /* ---------- theme picker ---------- */
+      #theme-pane {
+        position: fixed;
+        top: 58px;
+        right: 12px;
+        z-index: 90;
+        width: min(360px, calc(100vw - 24px));
+        background: color-mix(in srgb, var(--panel) 96%, #000);
+        border: 1px solid var(--t-line);
+        border-radius: 12px;
+        box-shadow: 0 20px 54px rgba(0, 0, 0, 0.62);
+        opacity: 0;
+        visibility: hidden;
+        transform: translateY(-8px);
+        transition:
+          opacity 0.14s ease,
+          transform 0.14s ease,
+          visibility 0.14s;
+      }
+      #theme-pane.open {
+        opacity: 1;
+        visibility: visible;
+        transform: none;
+      }
+      #theme-pane .bp-head {
+        padding: 9px 12px;
+      }
+      .tp-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 8px;
+        padding: 10px 12px;
+      }
+      .tsw {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        min-width: 0;
+        padding: 8px 9px;
+        border-radius: 9px;
+        border: 1px solid var(--sw-line, #2a3350);
+        background: var(--sw-bg, #101121);
+        color: #fff;
+        cursor: pointer;
+        text-align: left;
+        font: 700 10.5px/1.2 inherit;
+      }
+      .tsw:hover {
+        border-color: var(--sw-accent, #6a5cff);
+      }
+      .tsw.on {
+        box-shadow:
+          0 0 0 2px var(--sw-accent, #6a5cff),
+          0 0 18px -6px var(--sw-accent, #6a5cff);
+      }
+      .tsw-dots {
+        display: inline-flex;
+        flex: none;
+        gap: 2px;
+      }
+      .tsw-dots i {
+        width: 10px;
+        height: 16px;
+        border-radius: 3px;
+      }
+      .tsw-name {
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        color: var(--sw-ink, #fff);
+      }
+      .tp-hint {
+        margin: 0;
+        padding: 0 12px 11px;
+        color: var(--t-dim);
+        font: 600 10px/1.4 inherit;
+      }
+      body[data-theme='contrast'] *,
+      body[data-theme='contrast'] *::before,
+      body[data-theme='contrast'] *::after,
+      body[data-theme='contrast'] h1,
+      body[data-theme='contrast'] h2,
+      body[data-theme='contrast'] h3,
+      body[data-theme='contrast'] h4,
+      body[data-theme='contrast'] h5,
+      body[data-theme='contrast'] h6,
+      body[data-theme='contrast'] [class='title' i],
+      body[data-theme='contrast'] [id*='title' i],
+      body[data-theme='contrast'] [title],
+      body[data-theme='contrast'] [aria-label],
+      body[data-theme='contrast'] [aria-labelledby],
+      body[data-theme='contrast'] [role='heading'],
+      body[data-theme='contrast'] pre,
+      body[data-theme='contrast'] code,
+      body[data-theme='contrast'] span,
+      body[data-theme='contrast'] p,
+      body[data-theme='contrast'] a,
+      body[data-theme='contrast'] div {
+        -webkit-text-fill-color: #ffffff !important;
+        color: #ffffff !important;
+        text-shadow: none !important;
+      }
+      body[data-theme='contrast'] .topbar,
+      body[data-theme='contrast'] #browser-pane,
+      body[data-theme='contrast'] #sets-pane,
+      body[data-theme='contrast'] #queue-pane {
+        border-color: #8a8a8a;
+      }
+      body[data-theme='contrast'] .tsw.on {
+        box-shadow: 0 0 0 3px #fff;
+      }
+      body[data-theme='contrast'] .fn,
+      body[data-theme='contrast'] .bp-row {
+        border-color: #6b6b6b;
+      }
+      @media (max-width: 640px) {
+        #theme-pane {
+          top: 52px;
+          right: 8px;
+        }
+        .q-row {
+          grid-template-columns: 20px minmax(0, 1fr) auto;
+        }
+        .q-tag {
+          display: none;
+        }
+      }
     </style>
   </head>
   <body>
@@ -3586,6 +3869,12 @@
         <button id="mode-pro" aria-pressed="true" title="Full CDJ layout">PRO</button>
       </div>
       <button class="fn" id="btn-browse" title="Track browser (press /)"><span class="led"></span>BROWSE</button>
+      <button class="fn" id="btn-queue" title="Play queue">
+        <span class="lbl">QUEUE</span><span class="bbadge" id="queue-badge" hidden>0</span>
+      </button>
+      <button class="fn" id="btn-theme" title="Color theme (contrast included)">
+        <span class="lbl" id="theme-label">THEME</span>
+      </button>
       <button class="fn" id="btn-keys" title="Keyboard shortcuts (press ?)">KEYS</button>
       <button class="fn pro-only" id="btn-range" title="Pitch fader range"><span class="lbl">±8%</span></button>
       <div class="mode-switch" id="deck-layout" role="group" aria-label="Deck layout">
@@ -4493,11 +4782,12 @@
       <span class="bb-tag">⌨ LIBRARY</span>
       <input
         id="bb-search"
-        placeholder="Search a song, artist or paste a link…"
+        placeholder="Search, paste a song or a playlist link…"
         autocomplete="off"
         spellcheck="false"
       />
-      <span class="bb-hint">Enter → A · Shift+Enter → B · Esc closes</span>
+      <button id="bb-queue" type="button" title="Queue the whole link or playlist (Ctrl+Enter)">＋ QUEUE</button>
+      <span class="bb-hint">Enter → A · Shift+Enter → B · Ctrl+Enter → queue whole playlist</span>
     </div>
 
     <div class="thumbbar" id="thumb">
@@ -4519,13 +4809,51 @@
           autocomplete="off"
         />
         <span class="bp-count" id="browser-count">press / to search</span>
+        <button
+          class="bp-btn"
+          id="browser-queue"
+          type="button"
+          title="Add this link or playlist to the queue as a whole"
+        >
+          ＋ QUEUE ALL
+        </button>
         <button class="bp-close" id="browser-close" title="Close browser" aria-label="Close browser">×</button>
       </div>
       <div id="browser-results">
         <div class="bp-msg">
-          Type at least two characters. Load straight to A, B, C or D without closing the browser.
+          Type at least two characters. Load straight to A, B, C or D without closing the browser, or queue a whole
+          playlist link in one go.
         </div>
       </div>
+    </section>
+
+    <!-- Play queue: what is playing now and what is next. -->
+    <section id="queue-pane" aria-label="Play queue" aria-hidden="true">
+      <div class="bp-head">
+        <span class="bp-title">QUEUE</span>
+        <span class="bp-count" id="queue-count">0 tracks</span>
+        <span class="spacer"></span>
+        <button class="bp-btn" id="queue-clear" type="button" title="Remove every queued track">CLEAR</button>
+        <button class="bp-close" id="queue-close" title="Close queue" aria-label="Close queue">×</button>
+      </div>
+      <div id="queue-results">
+        <div class="bp-msg">
+          The queue is empty. Paste a playlist link into the library and press ＋ QUEUE (or Ctrl+Enter).
+        </div>
+      </div>
+    </section>
+
+    <!-- Color theme picker: eight vaporwave palettes plus High Contrast. -->
+    <section id="theme-pane" aria-label="Color theme" aria-hidden="true">
+      <div class="bp-head">
+        <span class="bp-title">COLOR THEME</span>
+        <span class="spacer"></span>
+        <button class="bp-close" id="theme-close" title="Close theme picker" aria-label="Close theme picker">×</button>
+      </div>
+      <div class="tp-grid" id="theme-swatches"></div>
+      <p class="tp-hint">
+        Click a palette to apply it everywhere. High Contrast uses black, white and yellow for low vision.
+      </p>
     </section>
 
     <!-- Recorded sets: download or re-load a finished mix. -->
@@ -4660,6 +4988,408 @@
         var all = function (sel, root) {
           return Array.prototype.slice.call((root || document).querySelectorAll(sel));
         };
+
+        /* ---------- themes + queue (shared by the deck page controls) ----------
+           Eight vaporwave-friendly palettes, one of them built for bright rooms
+           and low-vision use. Palette stops feed both the CSS neutral ramp and
+           the A/B deck accents, so switching recolours the whole rig at once. */
+        var THEMES = [
+          {
+            id: 'vaporzr',
+            name: 'Vaporzr',
+            accent: '#6a5cff',
+            accent2: '#00f0ff',
+            a: '#22d3ee',
+            b: '#ff3cac',
+            sunset: 'linear-gradient(100deg,#6a5cff,#ff3cac 48%,#22d3ee 78%,#ff8a3d)',
+            bg0: '#04040d',
+            bg1: '#080914',
+            bg2: '#101121',
+            line: '#23253f',
+            dim: '#757bb4',
+            ink: '#cad5ff',
+            grid: 'rgba(106,92,255,0.045)',
+            haze1: 'rgba(106,92,255,0.26)',
+            haze2: 'rgba(34,211,238,0.13)',
+            haze3: 'rgba(255,60,172,0.15)',
+          },
+          {
+            id: 'sunset',
+            name: 'Sunset Drive',
+            accent: '#ff8a3d',
+            accent2: '#ff3cac',
+            a: '#ff8a3d',
+            b: '#ff3cac',
+            sunset: 'linear-gradient(100deg,#ff8a3d,#ff3cac 48%,#8a7dff 78%,#22d3ee)',
+            bg0: '#0c050a',
+            bg1: '#150811',
+            bg2: '#211020',
+            line: '#432134',
+            dim: '#b87a9c',
+            ink: '#ffe0ee',
+            grid: 'rgba(255,138,61,0.05)',
+            haze1: 'rgba(255,138,61,0.24)',
+            haze2: 'rgba(255,60,172,0.15)',
+            haze3: 'rgba(106,92,255,0.14)',
+          },
+          {
+            id: 'neon',
+            name: 'Neon Blast',
+            accent: '#ff073a',
+            accent2: '#1ed6ff',
+            a: '#1ed6ff',
+            b: '#ff073a',
+            sunset: 'linear-gradient(100deg,#ff073a,#ff00b8 45%,#1ed6ff)',
+            bg0: '#07040c',
+            bg1: '#0e0716',
+            bg2: '#180c25',
+            line: '#3e184b',
+            dim: '#a274c7',
+            ink: '#ffe7f4',
+            grid: 'rgba(255,7,58,0.055)',
+            haze1: 'rgba(255,7,58,0.22)',
+            haze2: 'rgba(30,214,255,0.14)',
+            haze3: 'rgba(255,0,184,0.15)',
+          },
+          {
+            id: 'midnight',
+            name: 'Midnight Club',
+            accent: '#8a7dff',
+            accent2: '#60a5fa',
+            a: '#60a5fa',
+            b: '#8a7dff',
+            sunset: 'linear-gradient(100deg,#8a7dff,#60a5fa 55%,#22d3ee)',
+            bg0: '#050812',
+            bg1: '#081020',
+            bg2: '#101c35',
+            line: '#24375f',
+            dim: '#7f93c9',
+            ink: '#dbe6ff',
+            grid: 'rgba(138,125,255,0.045)',
+            haze1: 'rgba(138,125,255,0.22)',
+            haze2: 'rgba(96,165,250,0.16)',
+            haze3: 'rgba(34,211,238,0.10)',
+          },
+          {
+            id: 'synthwave',
+            name: 'Synthwave',
+            accent: '#f472b6',
+            accent2: '#fb923c',
+            a: '#fb923c',
+            b: '#f472b6',
+            sunset: 'linear-gradient(100deg,#fb923c,#f472b6 48%,#a855f7 78%,#22d3ee)',
+            bg0: '#0a0612',
+            bg1: '#130a1e',
+            bg2: '#201032',
+            line: '#422467',
+            dim: '#b084d6',
+            ink: '#ffe8fb',
+            grid: 'rgba(244,114,182,0.05)',
+            haze1: 'rgba(244,114,182,0.24)',
+            haze2: 'rgba(251,146,60,0.16)',
+            haze3: 'rgba(168,85,247,0.14)',
+          },
+          {
+            id: 'plasma',
+            name: 'Plasma',
+            accent: '#22d3ee',
+            accent2: '#a78bfa',
+            a: '#22d3ee',
+            b: '#a78bfa',
+            sunset: 'linear-gradient(100deg,#22d3ee,#38bdf8 45%,#a78bfa)',
+            bg0: '#030c12',
+            bg1: '#06131d',
+            bg2: '#0c2230',
+            line: '#1a4258',
+            dim: '#6fa8bd',
+            ink: '#d9f8ff',
+            grid: 'rgba(34,211,238,0.05)',
+            haze1: 'rgba(34,211,238,0.22)',
+            haze2: 'rgba(167,139,250,0.17)',
+            haze3: 'rgba(59,130,246,0.12)',
+          },
+          {
+            id: 'ultraviolet',
+            name: 'Ultraviolet',
+            accent: '#a855f7',
+            accent2: '#6366f1',
+            a: '#a855f7',
+            b: '#6366f1',
+            sunset: 'linear-gradient(100deg,#a855f7,#6366f1 55%,#22d3ee)',
+            bg0: '#070412',
+            bg1: '#0e071e',
+            bg2: '#190e31',
+            line: '#352160',
+            dim: '#9b7ed6',
+            ink: '#efe4ff',
+            grid: 'rgba(168,85,247,0.05)',
+            haze1: 'rgba(168,85,247,0.25)',
+            haze2: 'rgba(99,102,241,0.17)',
+            haze3: 'rgba(236,72,153,0.12)',
+          },
+          {
+            id: 'contrast',
+            name: 'High Contrast',
+            accent: '#ffe600',
+            accent2: '#00f0ff',
+            a: '#00f0ff',
+            b: '#ffe600',
+            sunset: 'linear-gradient(100deg,#ffe600,#00f0ff 50%,#ff4dff)',
+            bg0: '#000000',
+            bg1: '#000000',
+            bg2: '#050505',
+            line: '#6b6b6b',
+            dim: '#e0e0e0',
+            ink: '#ffffff',
+            grid: 'rgba(0,0,0,0)',
+            haze1: 'rgba(0,0,0,0)',
+            haze2: 'rgba(0,0,0,0)',
+            haze3: 'rgba(0,0,0,0)',
+            contrast: true,
+          },
+        ];
+        var activeThemeId = 'vaporzr';
+        var themeStored = false;
+        var THEME_KEY = 'vz.deck.theme';
+
+        function themeById(id) {
+          for (var i = 0; i < THEMES.length; i += 1) if (THEMES[i].id === id) return THEMES[i];
+          return null;
+        }
+        function applyTheme(id, fromUser) {
+          var t = themeById(id);
+          if (!t) return;
+          activeThemeId = t.id;
+          var rootStyle = document.documentElement.style;
+          var vars = {
+            '--brand': t.accent,
+            '--sunset': t.sunset,
+            '--a': t.a,
+            '--b': t.b,
+            '--chassis': t.bg0,
+            '--chassis-2': t.bg1,
+            '--panel': t.bg2,
+            '--panel-2': t.bg2,
+            '--sunk': t.bg0,
+            '--line': t.line,
+            '--ink': t.ink,
+            '--dim': t.dim,
+            '--dim-2': t.dim,
+            '--t-bg0': t.bg0,
+            '--t-bg1': t.bg1,
+            '--t-bg2': t.bg2,
+            '--t-line': t.line,
+            '--t-dim': t.dim,
+            '--t-ink': t.ink,
+            '--grid': t.grid,
+            '--haze1': t.haze1,
+            '--haze2': t.haze2,
+            '--haze3': t.haze3,
+            '--green': t.contrast ? '#33ff99' : '#22e6a4',
+            '--amber': t.contrast ? '#ffdd00' : '#ff8a3d',
+            '--red': t.contrast ? '#ff4d6a' : '#ff3c5f',
+          };
+          Object.keys(vars).forEach(function (k) {
+            rootStyle.setProperty(k, vars[k]);
+          });
+          document.body.setAttribute('data-theme', t.id);
+          document.documentElement.setAttribute('data-theme', t.id);
+          var label = el('#theme-label');
+          if (label) label.textContent = t.name.toUpperCase();
+          all('#theme-swatches .tsw').forEach(function (b) {
+            var on = b.getAttribute('data-theme-id') === t.id;
+            b.classList.toggle('on', on);
+            b.setAttribute('aria-pressed', String(on));
+          });
+          if (fromUser) {
+            themeStored = true;
+            try {
+              localStorage.setItem(THEME_KEY, t.id);
+            } catch (err) {
+              /* private mode */
+            }
+            send({ type: 'cmd', command: 'theme', themeId: t.id });
+            toast('info', 'Theme: ' + t.name);
+            if (state) requestPaint();
+          }
+        }
+        function renderThemeSwatches() {
+          var host = el('#theme-swatches');
+          if (!host) return;
+          host.textContent = '';
+          THEMES.forEach(function (t) {
+            var b = document.createElement('button');
+            b.type = 'button';
+            b.className = 'tsw';
+            b.setAttribute('data-theme-id', t.id);
+            b.setAttribute('aria-pressed', String(t.id === activeThemeId));
+            b.title = t.name + (t.contrast ? ' — high contrast' : '');
+            b.style.setProperty('--sw-bg', t.bg2);
+            b.style.setProperty('--sw-line', t.line);
+            b.style.setProperty('--sw-accent', t.accent);
+            b.style.setProperty('--sw-ink', t.ink);
+            var dots = document.createElement('span');
+            dots.className = 'tsw-dots';
+            [t.a, t.b, t.accent].forEach(function (c) {
+              var i = document.createElement('i');
+              i.style.background = c;
+              dots.appendChild(i);
+            });
+            var name = document.createElement('span');
+            name.className = 'tsw-name';
+            name.textContent = t.name;
+            b.appendChild(dots);
+            b.appendChild(name);
+            b.onclick = function () {
+              applyTheme(t.id, true);
+            };
+            host.appendChild(b);
+          });
+        }
+
+        var deckQueue = { tracks: [], currentIndex: -1, key: '' };
+        function fmtDur(ms) {
+          var s = Math.max(0, Math.round((Number(ms) || 0) / 1000));
+          return Math.floor(s / 60) + ':' + ('0' + (s % 60)).slice(-2);
+        }
+        function setDeckQueue(q, guildId) {
+          if (!q || (viewGuildId && guildId && guildId !== viewGuildId)) return;
+          var tracks = Array.isArray(q.tracks) ? q.tracks : [];
+          var idx = Number(q.currentIndex);
+          deckQueue = {
+            tracks: tracks,
+            currentIndex: isFinite(idx) ? idx : -1,
+          };
+          renderQueue();
+        }
+        function renderQueue() {
+          var host = el('#queue-results');
+          var countEl = el('#queue-count');
+          var badge = el('#queue-badge');
+          var clear = el('#queue-clear');
+          var tracks = deckQueue.tracks;
+          var n = tracks.length;
+          if (countEl) countEl.textContent = n + (n === 1 ? ' track' : ' tracks');
+          if (badge) {
+            badge.textContent = String(n);
+            badge.hidden = n === 0;
+          }
+          if (clear) clear.disabled = n === 0;
+          var key =
+            deckQueue.currentIndex +
+            '|' +
+            tracks
+              .map(function (t) {
+                var artists = Array.isArray(t.artists) ? t.artists.join(',') : String(t.artists || '');
+                return [t.uri, t.name, artists, t.durationMs, t.source, t.addedBy].join('~');
+              })
+              .join('||');
+          if (key === deckQueue.key) return;
+          deckQueue.key = key;
+          if (!host) return;
+          host.textContent = '';
+          if (!n) {
+            var empty = document.createElement('div');
+            empty.className = 'bp-msg';
+            empty.textContent = 'Queue is empty. Search a track or paste a playlist link and press ＋ QUEUE.';
+            host.appendChild(empty);
+            return;
+          }
+          var frag = document.createDocumentFragment();
+          tracks.forEach(function (t, i) {
+            var row = document.createElement('div');
+            row.className = 'q-row' + (i === deckQueue.currentIndex ? ' current' : '');
+            var num = document.createElement('span');
+            num.className = 'q-idx';
+            num.textContent = String(i + 1);
+            var meta = document.createElement('div');
+            meta.className = 'q-meta';
+            var title = document.createElement('span');
+            title.className = 'q-title';
+            title.textContent = t.name || 'Unknown';
+            var sub = document.createElement('span');
+            sub.className = 'q-sub';
+            var artist = (Array.isArray(t.artists) ? t.artists.join(', ') : t.artists || '') || t.album || '';
+            sub.textContent = artist ? artist + ' · ' + fmtDur(t.durationMs) : fmtDur(t.durationMs);
+            meta.appendChild(title);
+            meta.appendChild(sub);
+            var tag = document.createElement('span');
+            tag.className = 'q-tag';
+            tag.textContent = i === deckQueue.currentIndex ? 'CURRENT' : t.source || 'track';
+            var acts = document.createElement('div');
+            acts.className = 'q-act';
+            var play = document.createElement('button');
+            play.type = 'button';
+            play.textContent = '▶';
+            play.title = 'Play this track now';
+            play.onclick = function () {
+              send({ type: 'cmd', command: 'playAt', index: i });
+            };
+            var rm = document.createElement('button');
+            rm.type = 'button';
+            rm.className = 'q-remove';
+            rm.textContent = '×';
+            rm.title = 'Remove from queue';
+            rm.onclick = function () {
+              send(
+                t.uri ? { type: 'cmd', command: 'remove', uri: t.uri } : { type: 'cmd', command: 'remove', index: i },
+              );
+            };
+            acts.appendChild(play);
+            acts.appendChild(rm);
+            row.appendChild(num);
+            row.appendChild(meta);
+            row.appendChild(tag);
+            row.appendChild(acts);
+            frag.appendChild(row);
+          });
+          host.appendChild(frag);
+        }
+        function setPaneOpen(id, on) {
+          var pane = el(id);
+          if (pane) {
+            pane.classList.toggle('open', on);
+            pane.setAttribute('aria-hidden', String(!on));
+          }
+          var btn = el(id === '#queue-pane' ? '#btn-queue' : '#btn-theme');
+          if (btn) btn.classList.toggle('on', on);
+          if (id === '#queue-pane') document.body.classList.toggle('queue-open', on);
+          if (on && id === '#theme-pane') setPaneOpen('#queue-pane', false);
+          if (on && id === '#queue-pane') setPaneOpen('#theme-pane', false);
+        }
+        /* Whole playlist (or single track) into the main queue, without cutting
+           into the current mix. The server resolves URLs through the same
+           resolver as Discord commands and caps batches at 25 tracks. */
+        function addQueueQuery(query) {
+          var q = String(query || '')
+            .replace(/\s+/g, ' ')
+            .trim();
+          if (!q || q.length > 400) return;
+          send({ type: 'cmd', command: 'playSearch', query: q, now: false });
+          toast('info', 'Adding to queue…');
+        }
+        function isPlaylistUrl(raw) {
+          try {
+            var u = new URL(String(raw || '').trim());
+            if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+            var host = u.hostname.replace(/^www\./i, '').toLowerCase();
+            if (host === 'youtube.com' || host === 'm.youtube.com' || host === 'music.youtube.com') {
+              return u.pathname === '/playlist' || u.searchParams.has('list');
+            }
+            if (host === 'open.spotify.com' || host === 'play.spotify.com') {
+              return /^\/(playlist|album|artist)\//i.test(u.pathname);
+            }
+            if (host === 'soundcloud.com' || host === 'm.soundcloud.com') {
+              return /\/sets\/|\/likes\/?$/i.test(u.pathname);
+            }
+            if (host === 'music.apple.com') return /\/(playlist|album)\//i.test(u.pathname);
+          } catch (e) {
+            /* not a URL */
+          }
+          return false;
+        }
+        window.__vzDeckAddQueue = addQueueQuery;
+        window.__vzDeckIsPlaylistUrl = isPlaylistUrl;
 
         function fmt(ms) {
           ms = Math.max(0, ms || 0);
@@ -5492,6 +6222,9 @@
           return 'clash';
         }
         function paintKnob(knob, kind, value) {
+          if (knob._vzKnobKind === kind && knob._vzKnobVal === value) return;
+          knob._vzKnobKind = kind;
+          knob._vzKnobVal = value;
           var pct = knobPct(kind, value);
           var fill = el('.knob-fill', knob);
           if (fill) fill.setAttribute('d', knobArc(kind, pct));
@@ -5585,8 +6318,8 @@
          *  ~600 buckets per deck. */
         function drawWave(id) {
           var slot = state[id];
-          var rootEl = el('.deck[data-deck="' + id + '"]');
-          var cv = el('[data-role="wave"]', rootEl);
+          var refs = paintRefsFor(id);
+          var cv = refs && refs.wave;
           if (!cv) return;
           var dpr = window.devicePixelRatio || 1;
           var w = cv.clientWidth || 320;
@@ -5597,7 +6330,10 @@
           }
           // Use this deck's own accent rather than the document fallback, so A
           // and B keep their identity on the waveform.
-          var inked = getComputedStyle(rootEl).getPropertyValue('--deck').trim() || '#22d3ee';
+          var inked =
+            getComputedStyle(refs.root).getPropertyValue('--deck').trim() ||
+            getComputedStyle(document.documentElement).getPropertyValue('--a').trim() ||
+            '#22d3ee';
           var g = cv.getContext('2d');
           g.setTransform(dpr, 0, 0, dpr, 0, 0);
           g.clearRect(0, 0, w, h);
@@ -5795,95 +6531,156 @@
           ctx.stroke();
         }
 
+        function setText(node, text) {
+          if (node && node._vzText !== text) {
+            node._vzText = text;
+            node.textContent = text;
+          }
+        }
+        var paintQueued = false;
+        function requestPaint() {
+          if (paintQueued || !state) return;
+          paintQueued = true;
+          requestAnimationFrame(function () {
+            paintQueued = false;
+            if (state) paint();
+          });
+        }
+        var deckPaintCache = {};
+        function paintRefsFor(id) {
+          if (deckPaintCache[id]) return deckPaintCache[id];
+          var root = el('.deck[data-deck="' + id + '"]');
+          if (!root) return null;
+          var strip = el('.chan-strip[data-chan-deck="' + id + '"]');
+          var refs = {
+            root: root,
+            strip: strip,
+            title: el('[data-role="title"]', root),
+            artist: el('[data-role="artist"]', root),
+            bpm: el('[data-role="bpm"]', root),
+            time: el('[data-role="time"]', root),
+            dur: el('[data-role="dur"]', root),
+            toggle: el('[data-role="toggle"]', root),
+            seekFill: el('[data-role="seek"] > i', root),
+            jog: el('[data-role="jog"]', root),
+            jogTime: el('[data-role="jog-time"]', root),
+            jogModes: all('[data-jogmode]', root),
+            quantize: el('[data-quantize]', root),
+            gridOut: el('[data-out="grid"]', root),
+            barOut: el('[data-out="bar"]', root),
+            beatstrip: el('[data-role="beatstrip"]', root),
+            leftOut: el('[data-out="left"]', root),
+            tempo: el('[data-role="tempo"]', root),
+            tempoOut: el('[data-out="tempo"]', root),
+            pads: all('[data-pad]', root),
+            loopOut: el('[data-role="loop"]', root),
+            loopBtns: all('[data-loop]', root),
+            wave: el('[data-role="wave"]', root),
+            knobs: [root, strip].filter(Boolean).reduce(function (acc, host) {
+              return acc.concat(all('[data-knob]', host));
+            }, []),
+            kills: strip ? all('[data-kill]', strip) : [],
+          };
+          deckPaintCache[id] = refs;
+          return refs;
+        }
+
         function paint() {
           if (!state) return;
           paintDeckRail();
           deckIds.forEach(function (id) {
             var slot = state[id];
             if (!slot) return;
-            var root = el('.deck[data-deck="' + id + '"]');
+            var r = paintRefsFor(id);
+            if (!r) return;
+            var root = r.root;
             // Interpolate from the last server push so the clock reads live
-            // between the 250 ms state broadcasts.
+            // between the state broadcasts.
             var pos = slot.positionMs + (slot.playing && localClock.at ? Date.now() - localClock.at : 0);
-            el('[data-role="title"]', root).textContent = slot.source ? slot.source.title : '—';
-            el('[data-role="artist"]', root).textContent = slot.source ? slot.source.artist || '' : 'empty';
-            el('[data-role="bpm"]', root).textContent = slot.bpm ? Math.round(slot.bpm) + ' BPM' : '';
-            el('[data-role="time"]', root).textContent = fmt(pos);
-            el('[data-role="dur"]', root).textContent = fmt(slot.durationMs);
-            el('[data-role="toggle"]', root).textContent = slot.playing ? 'PAUSE' : slot.ended ? 'REPLAY' : 'PLAY';
+            setText(r.title, slot.source ? slot.source.title : '—');
+            setText(r.artist, slot.source ? slot.source.artist || '' : 'empty');
+            setText(r.bpm, slot.bpm ? Math.round(slot.bpm) + ' BPM' : '');
+            setText(r.time, fmt(pos));
+            setText(r.dur, fmt(slot.durationMs));
+            setText(r.toggle, slot.playing ? 'PAUSE' : slot.ended ? 'REPLAY' : 'PLAY');
             var pct = slot.durationMs ? Math.min(100, (pos / slot.durationMs) * 100) : 0;
-            el('[data-role="seek"] > i', root).style.width = pct + '%';
+            var pctText = pct.toFixed(2) + '%';
+            if (r.seekFill && r.seekFill._vzW !== pctText) {
+              r.seekFill._vzW = pctText;
+              r.seekFill.style.width = pctText;
+            }
             // Hardware-style state cues: LED ring, meter, transport glow.
             root.classList.toggle('playing', !!slot.playing);
             root.classList.toggle('looping', !!(slot.loop && slot.looping));
             root.classList.toggle('master', !!(state.sync && state.sync.master === id));
-            var jog = el('[data-role="jog"]', root);
-            if (jog) jog.style.setProperty('--prog', String(Math.round(pct)));
-            var jogTime = el('[data-role="jog-time"]', root);
-            if (jogTime) jogTime.textContent = fmt(pos);
+            if (r.jog) {
+              var prog = String(Math.round(pct));
+              if (r.jog._vzProg !== prog) {
+                r.jog._vzProg = prog;
+                r.jog.style.setProperty('--prog', prog);
+              }
+            }
+            setText(r.jogTime, fmt(pos));
             // Platter mode + quantize live beside the wheel; the bar counter
             // turns them into something you can see working.
-            all('[data-jogmode]', root).forEach(function (btn) {
-              btn.classList.toggle('on', (slot.jogMode || 'vinyl') === btn.getAttribute('data-jogmode'));
-            });
-            var qBtn = el('[data-quantize]', root);
-            if (qBtn) qBtn.classList.toggle('on', slot.quantize !== false);
+            for (var jm = 0; jm < r.jogModes.length; jm += 1) {
+              r.jogModes[jm].classList.toggle(
+                'on',
+                (slot.jogMode || 'vinyl') === r.jogModes[jm].getAttribute('data-jogmode'),
+              );
+            }
+            if (r.quantize) r.quantize.classList.toggle('on', slot.quantize !== false);
             var beatMs = slot.bpm ? 60_000 / slot.bpm : 0;
             var gridOffset = Number(slot.beatOffsetMs) || 0;
-            var gridOut = el('[data-out="grid"]', root);
-            if (gridOut) gridOut.textContent = 'GRID ' + (gridOffset > 0 ? '+' : '') + gridOffset + ' ms';
-            var barOut = el('[data-out="bar"]', root);
-            if (barOut) {
+            setText(r.gridOut, 'GRID ' + (gridOffset > 0 ? '+' : '') + gridOffset + ' ms');
+            if (r.barOut) {
               var beatPos = Math.max(0, pos - gridOffset);
-              barOut.textContent = beatMs
-                ? 'BAR ' + (Math.floor(beatPos / beatMs / 4) + 1) + '.' + ((Math.floor(beatPos / beatMs) % 4) + 1)
-                : 'BAR —';
+              setText(
+                r.barOut,
+                beatMs
+                  ? 'BAR ' + (Math.floor(beatPos / beatMs / 4) + 1) + '.' + ((Math.floor(beatPos / beatMs) % 4) + 1)
+                  : 'BAR —',
+              );
             }
-            drawBeatStrip(el('[data-role="beatstrip"]', root), beatMs, gridOffset, pos);
-            var leftOut = el('[data-out="left"]', root);
-            if (leftOut) {
-              leftOut.textContent = slot.durationMs
-                ? '-' + fmt(Math.max(0, slot.durationMs - pos)) + ' left'
-                : '— left';
-            }
+            drawBeatStrip(r.beatstrip, beatMs, gridOffset, pos);
+            setText(r.leftOut, slot.durationMs ? '-' + fmt(Math.max(0, slot.durationMs - pos)) + ' left' : '— left');
             // Trim and EQ live on the mixer's channel strip, one per deck. The
             // card itself no longer carries a second copy (see .rig .deck .channel).
-            var strip = el('.chan-strip[data-chan-deck="' + id + '"]');
-            [root, strip].forEach(function (host) {
-              if (!host) return;
-              all('[data-knob]', host).forEach(function (knob) {
-                if (knob.hasAttribute('data-dragging')) return;
-                var role = knob.getAttribute('data-knob');
-                if (role === 'trim') paintKnob(knob, 'trim', Math.round(slot.gain * 100));
-                else paintKnob(knob, 'eq', Math.round(slot.eq[role]));
-              });
-            });
-            if (strip) {
-              strip.classList.toggle('playing', !!slot.playing);
-              all('[data-kill]', strip).forEach(function (btn) {
-                btn.classList.toggle('on', +slot.eq[btn.getAttribute('data-kill')] <= -39.5);
-              });
+            for (var kn = 0; kn < r.knobs.length; kn += 1) {
+              var knob = r.knobs[kn];
+              if (knob.hasAttribute('data-dragging')) continue;
+              var role = knob.getAttribute('data-knob');
+              if (role === 'trim') paintKnob(knob, 'trim', Math.round(slot.gain * 100));
+              else paintKnob(knob, 'eq', Math.round(slot.eq[role]));
             }
-            var tempo = el('[data-role="tempo"]', root);
-            if (document.activeElement !== tempo) tempo.value = (slot.tempo * 100).toFixed(1);
-            el('[data-out="tempo"]', root).textContent = (slot.tempo * 100).toFixed(1);
-            all('[data-pad]', root).forEach(function (btn) {
-              var cue = slot.cues[Number(btn.getAttribute('data-pad')) - 1];
-              btn.classList.toggle('set', cue != null);
-              btn.textContent = cue != null ? fmt(cue) : btn.getAttribute('data-pad');
-            });
-            el('[data-role="loop"]', root).textContent = slot.loop
-              ? 'loop ' + fmt(slot.loop.outMs - slot.loop.inMs) + (slot.looping ? ' ●' : '')
-              : 'no loop';
-            all('[data-loop]', root).forEach(function (btn) {
-              var v = btn.getAttribute('data-loop');
+            var strip = r.strip;
+            if (strip) strip.classList.toggle('playing', !!slot.playing);
+            for (var kl = 0; kl < r.kills.length; kl += 1) {
+              var kb = r.kills[kl];
+              kb.classList.toggle('on', +slot.eq[kb.getAttribute('data-kill')] <= -39.5);
+            }
+            if (r.tempo && document.activeElement !== r.tempo) r.tempo.value = (slot.tempo * 100).toFixed(1);
+            setText(r.tempoOut, (slot.tempo * 100).toFixed(1));
+            for (var pd = 0; pd < r.pads.length; pd += 1) {
+              var pbtn = r.pads[pd];
+              var cue = slot.cues[Number(pbtn.getAttribute('data-pad')) - 1];
+              pbtn.classList.toggle('set', cue != null);
+              setText(pbtn, cue != null ? fmt(cue) : pbtn.getAttribute('data-pad'));
+            }
+            setText(
+              r.loopOut,
+              slot.loop ? 'loop ' + fmt(slot.loop.outMs - slot.loop.inMs) + (slot.looping ? ' ●' : '') : 'no loop',
+            );
+            for (var lb = 0; lb < r.loopBtns.length; lb += 1) {
+              var lbtn = r.loopBtns[lb];
+              var v = lbtn.getAttribute('data-loop');
               var on =
                 v === 'toggle'
                   ? !!slot.loop
                   : v !== 'off' &&
                     !!(slot.loop && slot.loop.beats != null && Math.abs(slot.loop.beats - Number(v)) < 0.01);
-              btn.classList.toggle('on', on);
-            });
+              lbtn.classList.toggle('on', on);
+            }
             drawWave(id);
           });
           var lock = el('#btn-lock');
@@ -6166,7 +6963,7 @@
             el('#conn').classList.add('on');
             el('#status').textContent = 'connected';
             send({ type: 'hello', role: 'panel', name: 'deck-page' });
-            send({ type: 'panel:subscribe', channels: ['state', 'deckpcm'] });
+            send({ type: 'panel:subscribe', channels: ['state', 'queue', 'deckpcm'] });
             send({ type: 'deck:request' });
             // A rehearsal room is opened by a person in the same tab: the
             // gesture that opened the page is enough for WebAudio, so start
@@ -6192,7 +6989,7 @@
               if (viewGuildId && msg.guildId && msg.guildId !== viewGuildId) return;
               state = msg.state;
               localClock.at = Date.now();
-              paint();
+              requestPaint();
               // A rehearsal room hears the mix locally. Start the monitor the
               // moment the bot reports it has no voice link, so the first play
               // is audible without the user having to click anything.
@@ -6200,10 +6997,16 @@
             } else if (msg.type === 'deck:waveform') {
               if (viewGuildId && msg.guildId && msg.guildId !== viewGuildId) return;
               waves[msg.deck] = msg.peaks;
-              if (state) paint();
+              if (state) requestPaint();
+            } else if (msg.type === 'queue:update') {
+              setDeckQueue(msg.queue, msg.guildId);
+            } else if (msg.type === 'theme') {
+              if (msg.theme && themeById(msg.theme.id)) applyTheme(msg.theme.id, false);
             } else if (msg.type === 'snapshot') {
               if (msg.guilds) fillGuilds(msg.guilds, msg.primaryGuildId || null);
               if (msg.guest) toast('error', 'Read-only — open /deck with the control key to mix.');
+              if (msg.queue) setDeckQueue(msg.queue, msg.guildId || msg.primaryGuildId || viewGuildId);
+              if (!themeStored && msg.theme && themeById(msg.theme.id)) applyTheme(msg.theme.id, false);
               // Ask for the decks of the server we just resolved, explicitly.
               if (viewGuildId) send({ type: 'deck:request', guildId: viewGuildId });
             } else if (msg.type === 'panel:notice') {
@@ -7006,8 +7809,9 @@
             lastSamplesKey = '';
             if (viewGuildId) {
               send({ type: 'cmd', command: 'switchGuild', guildId: viewGuildId });
-              send({ type: 'panel:subscribe', channels: ['state', 'deckpcm'], guildId: viewGuildId });
+              send({ type: 'panel:subscribe', channels: ['state', 'queue', 'deckpcm'], guildId: viewGuildId });
               send({ type: 'deck:request', guildId: viewGuildId });
+              setDeckQueue({ tracks: [], currentIndex: -1 });
             }
             var sel = e.target;
             el('#status').textContent = 'connected — ' + ((sel.options[sel.selectedIndex] || {}).textContent || '');
@@ -7551,7 +8355,27 @@
               clearTimeout(timer);
               timer = setTimeout(run, 220);
             });
+            var queueAllBtn = el('#browser-queue');
+            if (queueAllBtn) {
+              queueAllBtn.onclick = function () {
+                var q = input.value.trim();
+                if (!q) {
+                  input.focus();
+                  return;
+                }
+                if (window.__vzDeckAddQueue) window.__vzDeckAddQueue(q);
+              };
+            }
             input.addEventListener('keydown', function (e) {
+              if (
+                e.key === 'Enter' &&
+                (e.ctrlKey || e.metaKey || (window.__vzDeckIsPlaylistUrl && window.__vzDeckIsPlaylistUrl(input.value)))
+              ) {
+                e.preventDefault();
+                var qq = input.value.trim();
+                if (qq && window.__vzDeckAddQueue) window.__vzDeckAddQueue(qq);
+                return;
+              }
               if (e.key === 'Enter' && lastList.length) {
                 e.preventDefault();
                 load(deckIds[0], lastList[0]);
@@ -7739,9 +8563,23 @@
             applyDeckLayout();
           })();
 
+          var lastTick = 0;
           setInterval(function () {
-            if (state) paint();
-          }, 250);
+            if (!state || document.hidden) return;
+            var now = Date.now();
+            if (now - lastTick < 110) return;
+            lastTick = now;
+            // Repaint smoothly only while something is moving; a stopped deck
+            // still repaints immediately when a state push arrives.
+            var moving = false;
+            for (var id in state) {
+              if (state[id] && state[id].playing) {
+                moving = true;
+                break;
+              }
+            }
+            if (moving || scrub || (state.record && state.record.active)) requestPaint();
+          }, 100);
 
           // Switching SIMPLE → PRO changes the strip from display:none to a
           // real width; repaint when that happens instead of waiting for the
@@ -7777,6 +8615,69 @@
             if (window.ResizeObserver) new ResizeObserver(paintH).observe(wave);
           })();
 
+          /* ---- theme picker + queue drawer ---- */
+          renderThemeSwatches();
+          var savedTheme = null;
+          try {
+            savedTheme = localStorage.getItem(THEME_KEY);
+          } catch (e) {
+            /* private mode */
+          }
+          if (savedTheme && themeById(savedTheme)) {
+            themeStored = true;
+            applyTheme(savedTheme, false);
+          } else {
+            applyTheme('vaporzr', false);
+          }
+          function togglePaneButton(paneId, on) {
+            setPaneOpen(paneId, on);
+          }
+          var btnQueue = el('#btn-queue');
+          if (btnQueue) {
+            btnQueue.onclick = function () {
+              togglePaneButton('#queue-pane', !el('#queue-pane').classList.contains('open'));
+            };
+          }
+          var queueClose = el('#queue-close');
+          if (queueClose) {
+            queueClose.onclick = function () {
+              togglePaneButton('#queue-pane', false);
+            };
+          }
+          var queueClear = el('#queue-clear');
+          if (queueClear) {
+            queueClear.onclick = function () {
+              send({ type: 'cmd', command: 'clear' });
+            };
+          }
+          var btnTheme = el('#btn-theme');
+          if (btnTheme) {
+            btnTheme.onclick = function () {
+              togglePaneButton('#theme-pane', !el('#theme-pane').classList.contains('open'));
+            };
+          }
+          var themeClose = el('#theme-close');
+          if (themeClose) {
+            themeClose.onclick = function () {
+              togglePaneButton('#theme-pane', false);
+            };
+          }
+          document.addEventListener('click', function (e) {
+            var pane = el('#theme-pane');
+            if (!pane || !pane.classList.contains('open')) return;
+            if (pane.contains(e.target) || (btnTheme && btnTheme.contains(e.target))) return;
+            togglePaneButton('#theme-pane', false);
+          });
+          document.addEventListener('keydown', function (e) {
+            if (e.key !== 'Escape') return;
+            if (el('#theme-pane') && el('#theme-pane').classList.contains('open')) {
+              togglePaneButton('#theme-pane', false);
+            }
+            if (el('#queue-pane') && el('#queue-pane').classList.contains('open')) {
+              togglePaneButton('#queue-pane', false);
+            }
+          });
+
           connect();
         });
       })();
@@ -7795,6 +8696,33 @@
         var active = -1;
         var timer = null;
         var seq = 0;
+        var queueBtn = document.getElementById('bb-queue');
+
+        function queueWhole() {
+          var q = input.value.trim();
+          if (!q) {
+            input.focus();
+            return;
+          }
+          var add = window.__vzDeckAddQueue;
+          if (typeof add !== 'function') return;
+          add(q);
+          hide();
+          input.value = '';
+          updateQueueLabel();
+        }
+        function updateQueueLabel() {
+          if (!queueBtn) return;
+          var isList = window.__vzDeckIsPlaylistUrl && window.__vzDeckIsPlaylistUrl(input.value);
+          queueBtn.textContent = isList ? '＋ QUEUE PLAYLIST' : '＋ QUEUE';
+        }
+        if (queueBtn) {
+          queueBtn.addEventListener('click', function (e) {
+            e.preventDefault();
+            queueWhole();
+            input.focus();
+          });
+        }
 
         // Reserve the strip's height so the rig keeps its "fits one screen" rule.
         function paintHeight() {
@@ -7894,6 +8822,7 @@
           }
           hide();
           input.value = '';
+          updateQueueLabel();
           input.focus();
         }
 
@@ -7935,6 +8864,7 @@
         }
 
         input.addEventListener('input', function () {
+          updateQueueLabel();
           clearTimeout(timer);
           timer = setTimeout(search, 220);
         });
@@ -7948,6 +8878,14 @@
           if (e.key === 'Enter') {
             e.preventDefault();
             var q = input.value.trim();
+            if (
+              e.ctrlKey ||
+              e.metaKey ||
+              (window.__vzDeckIsPlaylistUrl && window.__vzDeckIsPlaylistUrl(q) && !e.shiftKey)
+            ) {
+              if (q) queueWhole();
+              return;
+            }
             if (items[active]) {
               load(e.shiftKey ? 'b' : 'a', items[active]);
               return;
