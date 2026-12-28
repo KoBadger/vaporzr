@@ -70,6 +70,10 @@ function makeVoice(): Record<string, ReturnType<typeof vi.fn>> {
     setExpectingPcm: vi.fn(),
     setStreamDrain: vi.fn(),
     setDeckEngaged: vi.fn(),
+    isJoined: vi.fn(() => true),
+    isDeckEngaged: vi.fn(() => true),
+    hasLiveStream: vi.fn(() => true),
+    isPlayerLive: vi.fn(() => true),
     feedPcm: vi.fn(() => true),
     cancelIdleLeave: vi.fn(),
     isConnectionReady: vi.fn(() => false),
@@ -155,5 +159,46 @@ describe('restoring saved decks', () => {
     expect(ctl.isEngaged()).toBe(true);
     expect(pauseQueue).toHaveBeenCalledTimes(1);
     expect(voice.startStream).toHaveBeenCalledTimes(1);
+  }, 20_000);
+
+  it('rebuilds the feed when play is pressed after the stream died', async () => {
+    const { ctl, voice, pauseQueue } = makeController('dead-play');
+    await ctl.load('a', 'Demo');
+    expect(voice.startStream).toHaveBeenCalledTimes(1);
+
+    // The player went Idle while both decks were paused: voice.stream is gone
+    // and isDeckEngaged() still says true, so the old guard treated the feed
+    // as live and play wrote PCM into a null stream forever.
+    voice.hasLiveStream.mockReturnValue(false);
+    voice.isPlayerLive.mockReturnValue(false);
+
+    const res = ctl.play('a');
+
+    expect(res.ok).toBe(true);
+    expect(ctl.isEngaged()).toBe(true);
+    expect(pauseQueue).toHaveBeenCalledTimes(2);
+    expect(voice.startStream).toHaveBeenCalledTimes(2);
+    expect(voice.setExpectingPcm).toHaveBeenLastCalledWith(true);
+    expect(voice.setDeckEngaged).toHaveBeenLastCalledWith(true);
+    ctl.dispose();
+  }, 20_000);
+
+  it('rebuilds the feed from the mixer sink when it dies mid-track', async () => {
+    const { ctl, voice, pauseQueue } = makeController('dead-mid-track');
+    await ctl.load('a', 'Demo');
+    ctl.play('a');
+    expect(voice.startStream).toHaveBeenCalledTimes(1);
+
+    voice.hasLiveStream.mockReturnValue(false);
+    voice.isPlayerLive.mockReturnValue(false);
+    // Wait for a mixer tick to write PCM and trigger the in-place rebuild.
+    const deadline = Date.now() + 10_000;
+    while (voice.startStream.mock.calls.length < 2 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+
+    expect(voice.startStream).toHaveBeenCalledTimes(2);
+    expect(pauseQueue).toHaveBeenCalledTimes(2);
+    ctl.dispose();
   }, 20_000);
 });

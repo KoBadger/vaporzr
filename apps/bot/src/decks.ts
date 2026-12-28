@@ -141,6 +141,8 @@ export function stemsKeyFor(uri: string | undefined, file: string, name: string)
 export class DeckController {
   private mixer: DeckMixer;
   private engaged = false;
+  /** Throttles sink-triggered feed rebuilds so a missing voice player can't spin. */
+  private lastSinkRebuildAt = 0;
   private pushTimer: ReturnType<typeof setTimeout> | null = null;
   private idleGuard: ReturnType<typeof setInterval> | null = null;
   private driftTimer: ReturnType<typeof setInterval> | null = null;
@@ -176,6 +178,18 @@ export class DeckController {
         // A live set is never "idle" — without this the voice layer's
         // auto-leave countdown fires mid-mix and the bot drops out.
         this.opts.voice.cancelIdleLeave();
+        if (this.opts.voice.isJoined() && this.voiceStreamDead()) {
+          // The mixer is still producing PCM, so this is not a paused deck:
+          // the voice stream died underneath us (player Idle after a gap,
+          // reconnect teardown). Rebuild it in place rather than writing the
+          // rest of the set into a null stream. Throttled because startStream()
+          // is a no-op while the voice player does not exist yet.
+          const now = Date.now();
+          if (now - this.lastSinkRebuildAt > 1_000) {
+            this.lastSinkRebuildAt = now;
+            this.engage();
+          }
+        }
         return this.opts.voice.feedPcm(pcm);
       },
       onState: () => this.schedulePush(),
@@ -535,8 +549,12 @@ export class DeckController {
       // first" would make a restored deck look empty.
       const cued = DECK_IDS.some((id) => this.mixer.state()[id].source);
       if (!cued) return { ok: false, message: 'Load a deck first.' };
-      this.engage();
     }
+    // Re-asserting is a no-op while the decks own a live stream, and rebuilds
+    // the feed when an idle gap or voice reconnect tore it down underneath an
+    // engaged controller (play used to skip engage() here, leaving the deck
+    // feeding a dead stream forever).
+    this.engage();
     this.mixer.play(deck);
     return { ok: true, message: deck ? `Deck ${deck.toUpperCase()} rolling.` : 'Decks rolling.' };
   }
@@ -1234,18 +1252,34 @@ export class DeckController {
 
   /* ------------------------------------------------------------ internals -- */
 
-  /** Take the voice stream over from the queue. */
+  /** True while the deck-owned feed no longer has a stream the player can consume. */
+  private voiceStreamDead(): boolean {
+    return !this.opts.voice.hasLiveStream() || !this.opts.voice.isPlayerLive();
+  }
+
+  /** Take the voice stream over from the queue, or rebuild it if it died under us. */
   private engage(): void {
     // A queue play/resume clears the voice-side deck flag (the queue took the
     // sink back). If that happened, this controller still thinks it is engaged
     // — falling through re-asserts ownership instead of writing into a stream
-    // the queue now owns.
-    if (this.engaged && this.opts.voice.isDeckEngaged?.()) return;
+    // the queue now owns. Likewise, a deckEngaged flag with no live stream or
+    // Idle player is a stale claim: falling through builds a fresh feed.
+    if (
+      this.engaged &&
+      this.opts.voice.isDeckEngaged() &&
+      (!this.opts.voice.isJoined() || (this.opts.voice.hasLiveStream() && this.opts.voice.isPlayerLive()))
+    ) {
+      return;
+    }
     try {
       this.opts.pauseQueue();
     } catch {
       /* nothing was playing */
     }
+    // Disarm the old expectation before installing the fresh feed so the
+    // watchdog's last-chunk clock starts over with the new stream instead of
+    // inheriting the dead one's stale timestamp.
+    this.opts.voice.setExpectingPcm(false);
     // startStream() tears down any queued audio and installs a fresh feed this
     // mixer can write into; the same path Spotify's PCM feed uses.
     this.opts.voice.startStream();
