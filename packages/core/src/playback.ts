@@ -52,6 +52,9 @@ import {
   type ResolvedTrack,
 } from '@vaporzr/core/spotify';
 
+/** One native Spotify (librespot) device and one FIFO exist process-wide; track which session currently owns it. */
+const librespotOwners = new WeakMap<SpotifyBackend, PlaybackController>();
+
 /** Spawn ffmpeg with slot acquisition and guaranteed cleanup. Transient jobs use
  *  the small transcode pool by default; long-lived pipelines pass their own. */
 async function spawnFfmpeg(
@@ -529,6 +532,9 @@ export class PlaybackController {
   private unplayableAltKey = '';
   private readonly unplayableAltTried = new Set<string>();
   private unplayableRecoveryActive = false;
+  /** True while this session holds the shared native Spotify device. */
+  private librespotClaimed = false;
+  private lastMultiGuildDeviceWarnAt = 0;
   /**
    * Timestamp until which a track start is considered in flight. The stall
    * watchdog used to fire while a natural-advance play() was still resolving
@@ -2679,6 +2685,7 @@ export class PlaybackController {
     // Spotify device round-trips. It is a no-op for every other source.
     this.startBridgeFor(current);
 
+    if (current.source !== 'spotify') this.releaseLibrespot();
     if (current.source === 'youtube') {
       await this.playYoutube(current, generation);
       return;
@@ -2853,7 +2860,7 @@ export class PlaybackController {
       return;
     }
 
-    await this.playYoutubeFallback(current, generation);
+    await this.playYoutubeFallback(current, generation, initialPositionMs);
   }
 
   /**
@@ -3125,6 +3132,8 @@ export class PlaybackController {
     this.lastYoutubeVideoId = video.videoId;
     this.lastYoutubeVideoUri = current.uri;
     this.spotifyFallback = true;
+    // Server-side YouTube stream is independent of librespot — let go of the device.
+    this.releaseLibrespot();
     const durationMs = this.cappedDuration(video.durationMs, current.durationMs);
     // A stall-triggered fallback resumes where the Spotify feed died instead of
     // replaying the whole song (heard as the track "skipping back to the
@@ -3442,6 +3451,39 @@ export class PlaybackController {
     });
   }
 
+  /** True while this controller is the current owner of the shared librespot device. */
+  private ownsLibrespot(): boolean {
+    return this.librespotClaimed && this.librespot !== null && librespotOwners.get(this.librespot) === this;
+  }
+
+  /** Claim the shared Spotify device if free, already ours, or its previous owner is no longer playing native Spotify. */
+  private tryClaimLibrespot(): boolean {
+    if (!this.librespot) return false;
+    const current = librespotOwners.get(this.librespot);
+    if (current === this) {
+      this.librespotClaimed = true;
+      return true;
+    }
+    if (current && current.isUsingLibrespotNow()) return false;
+    librespotOwners.set(this.librespot, this);
+    this.librespotClaimed = true;
+    return true;
+  }
+
+  private isUsingLibrespotNow(): boolean {
+    if (!this.ownsLibrespot() || this.spotifyFallback) return false;
+    const st = this.queue.getState();
+    if (!st.playing || this.voice.isPaused?.()) return false;
+    return (st.track?.source ?? 'spotify') === 'spotify';
+  }
+
+  private releaseLibrespot(): void {
+    if (this.librespot && librespotOwners.get(this.librespot) === this) {
+      librespotOwners.delete(this.librespot);
+    }
+    this.librespotClaimed = false;
+  }
+
   private resolveSpotifyDevice(): Promise<{ id: string; name?: string; viaLibrespot: boolean } | null> {
     if (!this.librespot?.enabled) return Promise.resolve(null);
     // YouTube-first mode plays Spotify requests via the YouTube fallback, so no
@@ -3452,6 +3494,16 @@ export class PlaybackController {
     // Spotify Connect command â€” otherwise the API call wastes ~300-500 ms
     // failing with a 404 before falling back to YouTube.
     if (!this.librespot.isRunning()) return Promise.resolve(null);
+    // One native Spotify device exists for the whole bot. If another server's
+    // session is actively playing through it, play this server's Spotify track
+    // via its own isolated YouTube/ffmpeg stream instead of stealing the device.
+    if (!this.tryClaimLibrespot()) {
+      if (Date.now() - this.lastMultiGuildDeviceWarnAt > 30_000) {
+        this.lastMultiGuildDeviceWarnAt = Date.now();
+        console.log('[playback] native Spotify device busy in another server — playing via YouTube in this server');
+      }
+      return Promise.resolve(null);
+    }
     // go-librespot (soloist backend) plays through its own local HTTP API, so no
     // Web API device command / OAuth token is needed.
     if (this.librespot.playUri) {
@@ -3634,6 +3686,13 @@ export class PlaybackController {
 
   /** Pause Spotify playback on whichever backend is active. */
   private pauseSpotifyAny(): void {
+    // Never pause the shared Spotify device on behalf of a session that is not
+    // using it (YouTube fallback, server stream) — another server may own it.
+    if (this.librespot) {
+      if (!this.ownsLibrespot()) return;
+    } else if (this.spotifyFallback || (this.queue.getState().track?.source ?? 'spotify') !== 'spotify') {
+      return;
+    }
     if (this.librespot?.pausePlayback) {
       void this.librespot.pausePlayback();
       return;
@@ -3800,6 +3859,7 @@ export class PlaybackController {
 
   /** Resample librespot's 44.1 kHz PCM to 48 kHz and feed the voice channel. */
   private startSpotifyFeed(): void {
+    if (!this.ownsLibrespot() && !this.tryClaimLibrespot()) return;
     this.startFeedSupervisor();
     // A live mix stream is not enough: if the AudioPlayer behind it has gone
     // Idle (its resource ended), resuming it plays nothing while the feed still
@@ -3995,6 +4055,7 @@ export class PlaybackController {
     const state = this.queue.getState();
     if (!state.playing || !state.track) return;
     if (this.voice.isPaused?.()) return;
+    if (this.spotifyFallback || (state.track.source ?? 'spotify') !== 'spotify') return;
     if (!stallRecoveryAllowed(this.voice.isDeckEngaged?.())) return;
     // Rebuild the mix stream/resource right away — including while Spotify is
     // still loading the track. Leaving stream=null until PCM trickled in caused
@@ -4007,10 +4068,9 @@ export class PlaybackController {
   private stopSpotifyFeed(): void {
     this.stopBridge();
     this.voice.setOnFeedOrphaned?.(null);
-    // Keep draining the FIFO through the shared aligner instead of detaching
-    // the handler: a null handler dropped arbitrary byte counts and could
-    // leave the next Spotify feed starting mid-frame (byte-shifted noise).
-    this.librespot?.setPcmHandler(this.drainSpotifyPcm);
+    // Only the device owner may touch the global librespot PCM handler; a second
+    // guild on YouTube/SoundCloud must never steal another server's audio pipe.
+    if (this.ownsLibrespot()) this.librespot?.setPcmHandler(this.drainSpotifyPcm);
     this.pcmHandlerOwner = null;
     // Invalidate any spawn still in flight: it resolves after this stop and
     // would otherwise install itself as the resampler (and re-take the PCM
@@ -4697,7 +4757,7 @@ export class PlaybackController {
       this.startPositionTracker();
       return;
     }
-    if (this.spotifyDeviceId) {
+    if (this.spotifyDeviceId && (this.ownsLibrespot() || !this.librespot)) {
       if (this.librespot?.resumePlayback) void this.librespot.resumePlayback();
       else void spotifyResume(this.spotifyDeviceId).catch(() => {});
       const state = this.queue.getState();
@@ -4764,7 +4824,7 @@ export class PlaybackController {
     if (this.usingServerStream()) {
       this.seekServerStream(pos);
       this.queue.setState({ positionMs: pos });
-    } else if (this.spotifyDeviceId) {
+    } else if (this.spotifyDeviceId && (this.ownsLibrespot() || !this.librespot)) {
       if (this.librespot?.seekMs) void this.librespot.seekMs(pos);
       else void spotifySeek(this.spotifyDeviceId, pos).catch(() => {});
       this.librespot?.setPositionMs(pos);
