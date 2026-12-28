@@ -33,10 +33,16 @@ import { liveAudioLimiter, spawnWithLimiter } from '@vaporzr/core/processLimiter
 import { createMusicResource, type LoadNative } from './opusStream.js';
 import { normalizeCapturePcm } from './capture.js';
 import { analyzePcmWindow, lag1Correlation, type PcmWindowStats } from './audioHealth.js';
+import { startMediaRangeProxy, type MediaRangeProxy } from './mediaRangeProxy.js';
 
 /** How long an ffmpeg-backed stream may produce no audio while the player is
  *  running before the watchdog treats it as wedged. */
 export const STREAM_IDLE_REAP_MS = 20_000;
+
+/** A stream that delivered this much audio earns a fresh retry budget; an
+ *  intermittent CDN 403 during a multi-hour set must not exhaust a track's
+ *  retries and kill the rest of the set. */
+export const STREAM_RETRY_RESET_AUDIO_MS = 60_000;
 
 /**
  * Should the watchdog kill this server-side stream?
@@ -263,6 +269,8 @@ export class VoiceManager implements AudioTransport {
   private stream: Transform | null = null;
   private resource: AudioResource | null = null;
   private ffmpeg: ChildProcess | null = null;
+  /** Loopback range server currently feeding a seeked HTTP stream to ffmpeg. */
+  private rangeProxy: MediaRangeProxy | null = null;
   /** Remaining 48 kHz stereo Int16 PCM of a sound effect to mix over the music. */
   private sfxBuffer: Buffer | null = null;
   /** Bumped whenever a stream is replaced so stale ffmpeg onEnd callbacks no-op. */
@@ -2132,12 +2140,45 @@ export class VoiceManager implements AudioTransport {
     // resolver's exit consistently, so googlevideo now goes through it — same
     // proxy, same timeouts, one code path.
     const fetchSelf = isHttp && !isHls && !useSunoProxy && !isSunoMedia;
+    // stdin is not seekable. A seeked HTTP source used to decode/discard from
+    // byte 0, which for a long set meant downloading the whole track from the
+    // start and going silent for minutes. Expose it through a loopback range
+    // server instead so ffmpeg can seek with Range requests while Node still
+    // does the upstream fetch/route matching.
+    const seekViaProxy = fetchSelf && requestedSeekMs > 0;
+    let rangeProxy: MediaRangeProxy | null = null;
+    const closeRangeProxy = (): void => {
+      if (!rangeProxy) return;
+      rangeProxy.close();
+      if (this.rangeProxy === rangeProxy) this.rangeProxy = null;
+    };
     const args = ['-hide_banner', '-loglevel', 'error'];
-    if (fetchSelf) {
-      // stdin is not seekable, so a resume seek runs on the output side
-      // (decode + discard); opus/aac decoding is far faster than realtime.
+    if (seekViaProxy) {
+      try {
+        rangeProxy = await startMediaRangeProxy({
+          fetchRange: (range, signal) =>
+            this.mediaFetch(url, {
+              headers: { 'User-Agent': STREAM_USER_AGENT, Range: range },
+              signal,
+            }),
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn(`[voice] could not start range proxy: ${msg}`);
+        if (token === this.streamToken) opts.onEnd?.();
+        return;
+      }
+      // A newer play() may have superseded this one while the proxy was binding.
+      if (token !== this.streamToken) {
+        rangeProxy.close();
+        return;
+      }
+      this.rangeProxy = rangeProxy;
+      args.push('-ss', String(requestedSeekMs / 1000));
+      args.push('-rw_timeout', String(MEDIA_IO_TIMEOUT_US));
+      args.push('-i', rangeProxy.url);
+    } else if (fetchSelf) {
       args.push('-i', 'pipe:0');
-      if (requestedSeekMs) args.push('-ss', String(requestedSeekMs / 1000));
     } else {
       if (requestedSeekMs) args.push('-ss', String(requestedSeekMs / 1000));
       // A connection that opens but never delivers used to hang the track start
@@ -2188,7 +2229,17 @@ export class VoiceManager implements AudioTransport {
       // unhandled rejection: say why and let playback advance.
       const msg = err instanceof Error ? err.message : String(err);
       console.warn(`[voice] could not start stream: ${msg}`);
+      closeRangeProxy();
       opts.onEnd?.();
+      return;
+    }
+    if (token !== this.streamToken) {
+      closeRangeProxy();
+      try {
+        proc.kill('SIGKILL');
+      } catch {
+        /* already gone */
+      }
       return;
     }
     this.ffmpeg = proc;
@@ -2197,8 +2248,13 @@ export class VoiceManager implements AudioTransport {
     this.pausedPositionMs = requestedSeekMs;
     const stream = this.makeMixStream();
     this.stream = stream;
+    let firstPcmAt = 0;
+    let lastPcmAt = 0;
     proc.stdout?.on('data', (d) => {
-      this.lastStreamChunkAt = Date.now();
+      const now = Date.now();
+      if (!firstPcmAt) firstPcmAt = now;
+      lastPcmAt = now;
+      this.lastStreamChunkAt = now;
       this.chunksSinceLog++;
       this.bytesSinceLog += d.length;
     });
@@ -2223,7 +2279,7 @@ export class VoiceManager implements AudioTransport {
       }
     });
     proc.stdout?.pipe(stream);
-    if (fetchSelf) this.fetchIntoStdin(url, proc, token, refusal);
+    if (fetchSelf && !seekViaProxy) this.fetchIntoStdin(url, proc, token, refusal);
     const resource = this.makeResource(stream);
     this.resource = resource;
     if (opts.volume !== undefined) this.volumePercent = opts.volume;
@@ -2231,6 +2287,7 @@ export class VoiceManager implements AudioTransport {
     this.player.play(resource);
     this.paused = false;
     proc.on('exit', (code, signal) => {
+      closeRangeProxy();
       if (token !== this.streamToken) {
         console.warn(`[voice] stale ffmpeg exit ignored (code ${code}${signal ? ` ${signal}` : ''})`);
         return;
@@ -2238,7 +2295,13 @@ export class VoiceManager implements AudioTransport {
       if (code !== 0) {
         console.warn(`[voice] ffmpeg exited with code ${code}${signal ? ` (${signal})` : ''} — stream cut short`);
         const ranForMs = Date.now() - startedAt;
-        const attemptsLeft = (opts.retries ?? 0) - 1;
+        // Resume from the audio that actually reached the player, not wall-clock
+        // time: a failed resume that produced no PCM must not advance the seek
+        // past the point where the track was still playing.
+        const playedMs = firstPcmAt > 0 && lastPcmAt >= firstPcmAt ? lastPcmAt - firstPcmAt : 0;
+        const retryBudget = opts.retries ?? 0;
+        const sustainedPlayback = playedMs >= STREAM_RETRY_RESET_AUDIO_MS;
+        const attemptsLeft = sustainedPlayback ? retryBudget : retryBudget - 1;
         const refusedAtStart = refusal.detail !== '';
         if (opts.refreshUrl && attemptsLeft >= 0) {
           // A signed YouTube URL can fail after minutes of otherwise healthy
@@ -2249,12 +2312,12 @@ export class VoiceManager implements AudioTransport {
           // CDN still said no, so re-resolving four times (what this used to do)
           // only hammers yt-dlp and ends in a silent skip. Try exactly ONE fresh
           // URL in case the signed URL was already stale, then report it.
-          const resumeMs = refusedAtStart ? 0 : requestedSeekMs + Math.max(0, ranForMs - 250);
+          const resumeMs = refusedAtStart ? 0 : requestedSeekMs + Math.max(0, playedMs - 250);
           const nextRetries = refusedAtStart ? 0 : attemptsLeft;
           console.warn(
             refusedAtStart
               ? `[voice] stream refused at byte 0 (${refusal.detail}) — refreshing the URL once before giving up`
-              : `[voice] stream failed after ${ranForMs}ms — refreshing URL and resuming at ${Math.round(resumeMs)}ms (${attemptsLeft} retries left)`,
+              : `[voice] stream failed after ${ranForMs}ms (${playedMs}ms audio) — refreshing URL and resuming at ${Math.round(resumeMs)}ms (${attemptsLeft} retries left)`,
           );
           this.ffmpeg = null;
           const rt = setTimeout(() => {
@@ -2284,10 +2347,12 @@ export class VoiceManager implements AudioTransport {
         if (refusedAtStart) this.reportStreamRefusal(refusal.detail);
       }
       this.ffmpeg = null;
+      closeRangeProxy();
       if (opts.onEnd) opts.onEnd();
     });
     proc.on('error', (err) => {
       console.warn(`[voice] ffmpeg failed to start: ${err.message}`);
+      closeRangeProxy();
       if (token !== this.streamToken) return;
       if (this.ffmpeg !== proc) return; // already replaced
       this.ffmpeg = null;
@@ -3076,6 +3141,10 @@ export class VoiceManager implements AudioTransport {
 
   stopStream(): void {
     this.streamToken++;
+    if (this.rangeProxy) {
+      this.rangeProxy.close();
+      this.rangeProxy = null;
+    }
     if (this.ffmpeg) {
       // Detach ffmpeg's stdout before killing it. Otherwise its pipe can keep
       // writing into the stream we're about to end, which surfaces as a
