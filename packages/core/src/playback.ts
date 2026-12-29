@@ -221,6 +221,14 @@ export class PlaybackController {
   /** Wall/pause-safe handoff after a native crossfade overlay has been delivered. */
   private overlayHandoffTimer: NodeJS.Timeout | null = null;
   private overlayHandoffUri: string | null = null;
+  /**
+   * Drains the tail of a content-anchored crossfade when librespot reaches EOF
+   * before the metadata end: the remaining overlay plays over generated silence
+   * instead of being abandoned (which left the blend chopped off and the handoff
+   * firing early).
+   */
+  private overlayDrainTimer: NodeJS.Timeout | null = null;
+  private overlayDrainUri: string | null = null;
   /** Timer waiting for go-librespot to actually switch to the incoming track. */
   private bridgeArmTimer: NodeJS.Timeout | null = null;
   /** Per-track tempo/key/energy metadata cache (local measured + Spotify API). */
@@ -864,6 +872,12 @@ export class PlaybackController {
     this.overlayHandoffUri = null;
   }
 
+  private clearOverlayDrain(): void {
+    if (this.overlayDrainTimer) clearTimeout(this.overlayDrainTimer);
+    this.overlayDrainTimer = null;
+    this.overlayDrainUri = null;
+  }
+
   private clearCrossfadeTimer(): void {
     if (this.crossfadeTimer) {
       clearTimeout(this.crossfadeTimer);
@@ -1299,12 +1313,27 @@ export class PlaybackController {
     // the incoming audio drops out mid-blend (heard as a skip).
     let scheduledAt = `${(durMs / 1000).toFixed(1)}s`;
     if (this.trackContentUri === outgoingUri && durMs > 0) {
-      // Mix through VoiceManager's SFX path rather than only inside outgoing
-      // PCM: pre-roll backlog lets librespot reach EOF before metadata endFrame,
-      // and an outgoing-PCM-only overlay stalled with it until the player Idled.
-      this.voice.queueSfxPcm(overlay, { fadeOutMusic: true });
-      this.armOverlayHandoff(outgoingUri, overlay.length / 192);
-      scheduledAt = `mix-stream overlay ${(overlay.length / 192 / 1000).toFixed(3)}s (no bridge)`;
+      // Anchor the blend to the outgoing PCM frontier rather than to a wall
+      // timer: a live librespot feed can be seconds behind metadata (load
+      // latency / backpressure), and an SFX overlay queued now either started
+      // early or dumped raw over buffered music. `feedOutgoingPcm` mixes it at
+      // the exact frame and fades the outgoing side in the same writer.
+      const overlayFrames = Math.floor(overlay.length / 4);
+      const endFrame = Math.max(0, Math.round(durMs * 48));
+      const overlayStartFrame = Math.max(0, endFrame - overlayFrames);
+      this.clearOverlayDelay();
+      this.clearOverlayHandoff();
+      this.contentCue = {
+        uri: outgoingUri,
+        endFrame,
+        overlayStartFrame,
+        overlay,
+        fadeStartFrame: null,
+        fadeMs: 0,
+        ended: false,
+      };
+      this.armOverlayDrain(outgoingUri);
+      scheduledAt = `content frame ${Math.round(overlayStartFrame / 48)}s · ${Math.round(overlayFrames / 48)}s blend`;
     } else if (durMs > 0 && xfadeMs > overlay.length / 192) {
       // Non-native outgoing stream: the wall timer fired at (track end - xfade),
       // but adaptive blends and pads can be shorter. Wait the difference so the
@@ -1491,6 +1520,9 @@ export class PlaybackController {
     this.trackContentUri = uri;
     this.trackContentFrame = Math.max(0, Math.round(positionMs * 48));
     this.contentCue = null;
+    // A drain timer belongs to the track being left; a new content clock must
+    // never inject silence into the new track's feed.
+    this.clearOverlayDrain();
   }
 
   /** Forget the outgoing content clock and any pending content cue. */
@@ -1500,6 +1532,7 @@ export class PlaybackController {
     this.contentCue = null;
     this.clearOverlayDelay();
     this.clearOverlayHandoff();
+    this.clearOverlayDrain();
   }
 
   /**
@@ -2082,6 +2115,51 @@ export class PlaybackController {
         return;
       }
     }
+  }
+
+  /**
+   * Keep a content-anchored blend audible if librespot's PCM ends before the
+   * metadata end. The watchdog only asks for silence after the real feed has
+   * been quiet long enough that this is EOF/backlog loss, never while PCM is
+   * still flowing; then the remaining overlay is played over generated silence
+   * and the cue's normal end handoff fires.
+   */
+  private armOverlayDrain(outgoingUri: string): void {
+    this.clearOverlayDrain();
+    this.overlayDrainUri = outgoingUri;
+    const tick = (): void => {
+      if (this.overlayDrainUri !== outgoingUri) return;
+      const st = this.queue.getState();
+      if (!st.playing || st.track?.uri !== outgoingUri || this.voice.isPaused?.()) {
+        // Pausing must not consume blend frames; re-check after resume.
+        this.overlayDrainTimer = setTimeout(tick, 250);
+        this.overlayDrainTimer.unref?.();
+        return;
+      }
+      const cue = this.contentCue;
+      if (!cue || cue.uri !== outgoingUri || cue.ended || !cue.overlay) {
+        this.clearOverlayDrain();
+        return;
+      }
+      const silenceSincePcm = this.lastSpotifyPcmAt > 0 ? Date.now() - this.lastSpotifyPcmAt : Number.POSITIVE_INFINITY;
+      if (silenceSincePcm < 1200) {
+        this.overlayDrainTimer = setTimeout(tick, 250);
+        this.overlayDrainTimer.unref?.();
+        return;
+      }
+      // 20 ms of silence through the same content writer: it mixes exactly the
+      // next slice of the overlay, advances the cue, and ends the track when the
+      // blend reaches its end frame.
+      this.feedOutgoingPcm(Buffer.alloc(20 * 192));
+      if (this.contentCue === cue && !cue.ended) {
+        this.overlayDrainTimer = setTimeout(tick, 20);
+        this.overlayDrainTimer.unref?.();
+      } else {
+        this.clearOverlayDrain();
+      }
+    };
+    this.overlayDrainTimer = setTimeout(tick, 250);
+    this.overlayDrainTimer.unref?.();
   }
 
   /**
@@ -4545,6 +4623,7 @@ export class PlaybackController {
     this.pendingBridge = null;
     this.pendingXfadeSeekMs = 0;
     this.currentStartOffsetMs = 0;
+    this.clearOverlayDrain();
     this.voice.setStreamOffset(0);
     this.voice.cancelTailFade?.();
     const tracks = this.queue.getSnapshot().tracks;
@@ -4579,6 +4658,7 @@ export class PlaybackController {
     this.clearPreloadTimer();
     this.clearCrossfadeTimer();
     this.clearOverlayHandoff();
+    this.clearOverlayDrain();
     // A manual skip invalidates a pending crossfade seek; a natural end keeps it.
     if (!keepXfade) this.pendingXfadeSeekMs = 0;
     if (!keepXfade) this.pendingBridge = null;
