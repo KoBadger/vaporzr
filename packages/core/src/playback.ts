@@ -370,6 +370,9 @@ export class PlaybackController {
   /** A start failed because the voice link was not Ready. The automatic rejoin
    *  must resume the track even though the failure path paused the queue. */
   private resumeOnReconnect = false;
+  /** Set by an explicit pause and cleared only by a deliberate play/resume/nav.
+   *  Background autoplay/mood refills must never enqueue or start while true. */
+  private pausedByUser = false;
   /** Pending retry of a track that failed to start. */
   private startRetryTimer: NodeJS.Timeout | null = null;
   /** A start that neither played nor errored (a superseded/blocked play) must
@@ -2574,6 +2577,7 @@ export class PlaybackController {
   async play(): Promise<void> {
     // A deliberate start (user or recovery) supersedes any pending auto-resume.
     this.resumeOnReconnect = false;
+    this.pausedByUser = false;
     this.startFeedSupervisor();
     const current = this.queue.getCurrentTrack();
     if (!current) return;
@@ -4548,6 +4552,7 @@ export class PlaybackController {
     // meant "play this row" on anything already passed silently did nothing â€”
     // so a stuck queue could not be recovered from the panel at all.
     if (!this.queue.focusUri(tracks[index].uri)) return false;
+    this.pausedByUser = false;
     this.safePlay();
     return true;
   }
@@ -4563,6 +4568,7 @@ export class PlaybackController {
     const outName = this.queue.getCurrentTrack()?.name ?? 'none';
     console.log(`[playback] next() keepXfade=${keepXfade} leaving "${outName}" via ${caller.slice(0, 180)}`);
     this.resumeOnReconnect = false;
+    this.pausedByUser = false;
     // A handoff bridge belongs to the track being left; a skip or the natural
     // advance must never keep feeding it over the next song.
     this.stopBridge();
@@ -4656,6 +4662,7 @@ export class PlaybackController {
 
   previous(): void {
     this.resumeOnReconnect = false;
+    this.pausedByUser = false;
     this.flushLocalFeatures();
     this.playGeneration++;
     this.clearPreloadTimer();
@@ -4673,9 +4680,15 @@ export class PlaybackController {
     this.safePlay();
   }
 
+  /** True after an explicit pause until the user resumes, plays, skips or stops. */
+  isUserPaused(): boolean {
+    return this.pausedByUser;
+  }
+
   pause(): void {
     // A user pause must never be undone by a later voice reconnect or watchdog.
     this.resumeOnReconnect = false;
+    this.pausedByUser = true;
     this.clearStartWatchdog();
     this.clearEndTimer();
     this.clearPreloadTimer();
@@ -4701,6 +4714,7 @@ export class PlaybackController {
       console.warn('[playback] resume ignored â€” not in a voice channel');
       return;
     }
+    this.pausedByUser = false;
     // Same takeover as play(): resuming the queue means the queue owns the
     // sink again, so a stale deck flag must not keep recovery disabled.
     this.voice.setDeckEngaged?.(false);
@@ -4913,6 +4927,7 @@ export class PlaybackController {
   /** Stop everything (queue cleared). */
   stopAll(): void {
     this.resumeOnReconnect = false;
+    this.pausedByUser = false;
     this.stopBridge();
     this.stopFeedSupervisor();
     this.clearStartWatchdog();

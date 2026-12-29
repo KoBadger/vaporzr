@@ -1726,7 +1726,7 @@ export class DiscordBot {
       // and refills right away so silence doesn't hang.
       s.playback.onQueueEnd = () => {
         void (async () => {
-          if (EW.isAutoActive(s.endlessWave)) {
+          if (this.canBackgroundQueue(s)) {
             this.ewRetryAfter.delete(s.guildId);
             const before = s.queue.getSnapshot().tracks.length;
             try {
@@ -1739,7 +1739,12 @@ export class DiscordBot {
             // queue). If it couldn't (dead-end / backoff), fall through so the
             // ambient pad or queue-ended notice still fires.
             if (s.queue.getSnapshot().tracks.length > before) {
-              if (!s.queue.getState().playing) s.playback.playAt(before);
+              const after = s.queue.getSnapshot();
+              // The finished queue's cursor already folded onto the first new
+              // track (topUpWave starts it); only playAt when it stayed behind.
+              if (!s.queue.getState().playing && after.currentIndex < before && this.canBackgroundQueue(s)) {
+                s.playback.playAt(before);
+              }
               return;
             }
           }
@@ -3247,10 +3252,22 @@ export class DiscordBot {
     return this.moodFlowOn.has(gid);
   }
 
+  /** Background autoplay/mood flow may only add tracks while a listener is
+   *  connected and has not explicitly paused the queue. Refilling while
+   *  disconnected or paused built up stale queues that later resurfaced and
+   *  made pause/skip appear broken. */
+  private canBackgroundQueue(s: Session): boolean {
+    if (!EW.isAutoActive(s.endlessWave)) return false;
+    if (!s.voice.isJoined()) return false;
+    if (s.playback.isUserPaused()) return false;
+    return true;
+  }
+
   /** Background mood flow pass (reached from topUpWave — autoplay is always smart while the flow is on):
    *  when the queue is low, queue a mood-seeded track. */
   private async moodFlowTopUp(s: Session): Promise<void> {
     if (!this.moodFlowOn.has(s.guildId)) return;
+    if (!this.canBackgroundQueue(s)) return;
     // The pass awaits network work, and playback/state seams can call topUpWave
     // again while it does — two runs would queue two tracks between them.
     if (this.moodTopUpBusy.has(s.guildId)) return;
@@ -3264,7 +3281,7 @@ export class DiscordBot {
 
   /** The pass itself: queue one mood-seeded pick when the flow has nothing ahead. */
   private async moodFlowTopUpInner(s: Session): Promise<void> {
-    if (!EW.isAutoActive(s.endlessWave)) return;
+    if (!this.canBackgroundQueue(s)) return;
     const snap0 = s.queue.getSnapshot();
     const countAhead = (q: typeof snap0): number =>
       q.tracks.slice(q.currentIndex + 1).filter((t) => ['endless-wave', 'mood-flow', 'vibe-dj'].includes(t.addedBy))
@@ -3278,22 +3295,36 @@ export class DiscordBot {
     const parsed = parseVibe(seed);
     if (vibeIsSteerable(parsed)) {
       // Feature-steered picks via recommendations; queues + plays through vibeFromTargets.
-      await this.vibeFromTargets(s, parsed, async () => s.voice.isJoined()).catch(() => null);
+      await this.vibeFromTargets(s, parsed, async () => s.voice.isJoined(), {
+        canQueue: () => this.canBackgroundQueue(s),
+        background: true,
+      }).catch(() => null);
+      if (!this.canBackgroundQueue(s)) return;
       snap = s.queue.getSnapshot();
       if (countAhead(snap) >= 1) return;
       // Nothing steer-able landed (no recs / nothing new) — fall through to the search path below.
     }
     let picks = await searchCandidates(seed, 2).catch(() => [] as ResolvedTrack[]);
+    if (!this.canBackgroundQueue(s)) return;
     if (picks.length === 0) picks = await searchYoutube(seed, 2).catch(() => [] as ResolvedTrack[]);
+    if (!this.canBackgroundQueue(s)) return;
     const fresh = picks.filter((t) => !inQueue(t));
-    const chosen = (fresh.length ? fresh : picks).slice(0, 1);
+    // Never fall back to already-queued picks: after cursor drift that re-added
+    // the same song over and over ahead of/behind the playing track.
+    const chosen = fresh.slice(0, 1);
     if (chosen.length === 0) return;
     const newOnes = s.queue.filterNew(chosen);
     if (newOnes.length === 0) return;
-    newOnes.forEach((t) => s.queue.insertUserBatch([t], 'mood-flow'));
+    const beforeSnap = s.queue.getSnapshot();
+    const wasEmpty = beforeSnap.tracks.length === 0;
+    const wasFinished = s.queue.isPlayedThrough();
+    if (!this.canBackgroundQueue(s)) return;
+    newOnes.forEach((t) => s.queue.insertUserBatch([t], 'mood-flow', { keepCursor: true, background: true }));
     console.log(`[mood-flow] queued "${newOnes[0].name}" for seed "${seed}"`);
     const st = s.queue.getState();
-    if (!st.playing && s.voice.isJoined()) void s.playback.play().catch(() => {});
+    if ((wasEmpty || wasFinished) && !st.playing && this.canBackgroundQueue(s)) {
+      void s.playback.play().catch(() => {});
+    }
   }
 
   /** Auto-DJ: pick a set for the mood / time of day / weather, then let Endless Wave carry it. */
@@ -3324,14 +3355,17 @@ export class DiscordBot {
     s: Session,
     parsed: ParsedVibe,
     ensureJoined: () => Promise<boolean>,
+    opts?: { canQueue?: () => boolean; background?: boolean },
   ): Promise<string | null> {
     try {
+      if (opts?.canQueue && !opts.canQueue()) return null;
       // Spotify /recommendations needs at least one seed: "like X" → that artist's
       // top track; otherwise seed from whatever is currently playing.
       let seedTracks: string[] = [];
       let seedName = '';
       if (parsed.likeArtist) {
         const top = await searchTracks(parsed.likeArtist, 1).catch(() => null);
+        if (opts?.canQueue && !opts.canQueue()) return null;
         const id = top?.[0] ? extractSpotifyId(top[0].uri) : null;
         if (id) {
           seedTracks = [id];
@@ -3362,15 +3396,36 @@ export class DiscordBot {
       if (t.minTempo !== undefined) recParams.minTempo = t.minTempo;
       if (t.maxTempo !== undefined) recParams.maxTempo = t.maxTempo;
       const recs = await getRecommendations(recParams);
+      if (opts?.canQueue && !opts.canQueue()) return null;
       if (recs.length === 0) return null;
       // Skip tracks already queued (same song, any upload) — like every add path.
       const snap = s.queue.getSnapshot();
       const queued = new Set(snap.tracks.map((t) => `${t.name.toLowerCase()}|${(t.artists[0] ?? '').toLowerCase()}`));
       const fresh = recs.filter((t) => !queued.has(`${t.name.toLowerCase()}|${(t.artists[0] ?? '').toLowerCase()}`));
-      const picks = (fresh.length ? fresh : recs).slice(0, parsed.count);
-      this.setAutoplayMode(s, 'smart');
-      const failed = await this.playTracks(s, picks, 'vibe-dj', ensureJoined, 'insert');
+      // A background mood pass must never fall back to already-queued recs: that
+      // re-added the same crowd of tracks on every refill.
+      const picks = (fresh.length ? fresh : opts?.background ? [] : recs).slice(0, parsed.count);
+      if (picks.length === 0) return null;
+      if (opts?.canQueue && !opts.canQueue()) return null;
       const understood = [...parsed.matched, ...parsed.genres.map((g) => `+${g}`)].join(' · ');
+      let failed: string | null = null;
+      if (opts?.background) {
+        const before = s.queue.getSnapshot();
+        const wasEmpty = before.tracks.length === 0;
+        const wasFinished = s.queue.isPlayedThrough();
+        for (const t of picks) s.queue.insertUserBatch([t], 'vibe-dj', { keepCursor: true, background: true });
+        this.stats.noteQueued(
+          s.guildId ?? '',
+          'vibe-dj',
+          picks.flatMap((t) => t.artists),
+        );
+        if ((wasEmpty || wasFinished) && !s.queue.getState().playing && (!opts.canQueue || opts.canQueue())) {
+          void s.playback.play().catch(() => {});
+        }
+      } else {
+        if (EW.modeOf(s.endlessWave) !== 'smart') this.setAutoplayMode(s, 'smart');
+        failed = await this.playTracks(s, picks, 'vibe-dj', ensureJoined, 'insert');
+      }
       return (
         `🎧 **Vibe DJ** — heard: **${understood || 'the mood'}**${seedName ? `, seeded from **${seedName}**` : ''}.` +
         `\nQueued ${picks.length} track${picks.length === 1 ? '' : 's'} matched on audio features (energy/valence/etc.), Endless Wave keeps the mood going.` +
@@ -15044,8 +15099,7 @@ export class DiscordBot {
     if (this.waveWatchdog) return;
     this.waveWatchdog = setInterval(() => {
       for (const s of this.sessions.all()) {
-        if (!EW.isAutoActive(s.endlessWave)) continue;
-        if (!s.voice.isJoined()) continue;
+        if (!this.canBackgroundQueue(s)) continue;
         const st = s.queue.getState();
         if (st.playing) continue;
         const snap = s.queue.getSnapshot();
@@ -15061,7 +15115,10 @@ export class DiscordBot {
           }
           const after = s.queue.getSnapshot();
           if (after.tracks.length > before) {
-            s.playback.playAt(after.currentIndex + 1);
+            // A finished/cold queue already moved its cursor onto the first new
+            // track (and topUpWave starts that one); only playAt the tail when
+            // the cursor deliberately stayed on the old current track.
+            if (after.currentIndex < before && this.canBackgroundQueue(s)) s.playback.playAt(before);
             this.clearVoiceStatus(s);
           }
         })();
@@ -16001,7 +16058,7 @@ export class DiscordBot {
    *  They're ordinary queue entries, so skips/manual adds interleave naturally;
    *  any queue or state change re-tops the buffer. */
   private async topUpWave(s: Session): Promise<void> {
-    if (!EW.isAutoActive(s.endlessWave)) return;
+    if (!this.canBackgroundQueue(s)) return;
     if (this.moodFlowOn.has(s.guildId)) await this.moodFlowTopUp(s);
     // Auto-upgrade basic → smart the moment an account is linked. Basic was only
     // in effect because there was no OAuth token to drive Web-API curation, so
@@ -16030,9 +16087,10 @@ export class DiscordBot {
     // forever, re-picking the same song ~20k times in one pass.)
     let enqueuedThisRun = 0;
     let lastPickUri: string | null = null;
+    const waveAddedUris = new Set<string>();
     try {
       for (;;) {
-        if (!EW.isAutoActive(s.endlessWave)) return;
+        if (!this.canBackgroundQueue(s)) return;
         if (enqueuedThisRun >= MAX_PER_RUN) return;
         const snap = s.queue.getSnapshot();
         const upcoming = snap.tracks.slice(snap.currentIndex + 1);
@@ -16068,7 +16126,7 @@ export class DiscordBot {
           if (!resolved) resolved = await this.pickAiEndlessWaveTrack(s, playedRecent);
         }
         for (let attempt = 0; attempt < 3 && !resolved; attempt++) {
-          if (!EW.isAutoActive(s.endlessWave)) return;
+          if (!this.canBackgroundQueue(s)) return;
           // The feature-based smart pick was already tried above; this loop is
           // the guaranteed-progress fallback.
           const chosen = await EW.pickBasicTrack(s.endlessWave, recent, failed, upcoming);
@@ -16108,10 +16166,14 @@ export class DiscordBot {
           this.ewRetryAfter.set(s.guildId, Date.now() + deadEndBackoff);
           return;
         }
+        // Network resolution can take seconds: drop the refill if the listener
+        // paused or left while it ran, instead of mutating a paused/stale queue.
+        if (!this.canBackgroundQueue(s)) return;
         // keepCursor: background refills must not move the playing cursor
         // (see QueueManager.enqueue). background: they must also never be
         // scattered among the tracks the listener chose — they append.
         s.queue.enqueue(resolved, 'endless-wave', { keepCursor: true, background: true });
+        waveAddedUris.add(resolved.uri);
         enqueuedThisRun++;
         s.endlessWave.generated++;
         EW.noteWaveQueued(s.endlessWave, resolved.artists);
@@ -16128,25 +16190,21 @@ export class DiscordBot {
       }
     } finally {
       this.ewBusy.delete(s.guildId);
-      // With keepCursor the refill never moves the cursor itself: walk it past
-      // already-played tracks to the first fresh one so a cold/finished queue
-      // self-resurrects instead of replaying (or sitting on) a stale entry.
-      // Untouched when the cursor already sits on something fresh/unplayed.
-      if (enqueuedThisRun > 0) {
-        let walk = s.queue.getCurrentTrack();
-        while (walk && EW.isDuplicate(s.endlessWave, walk.uri) && s.queue.next()) {
-          walk = s.queue.getCurrentTrack();
-        }
-      }
-      // Kick playback only for a *new* EW track. After skip/end the cursor still
-      // sits on the just-finished song — starting that again is the same-song loop.
+      // Never walk the cursor here: it belongs to the track actually playing (or
+      // selected). QueueManager folds a genuinely finished queue onto the first
+      // newly added track; moving it even further restarted duplicate songs on skip.
+      // Kick playback only when this pass's new track actually became current.
+      // After skip/end the cursor sits on the just-finished song otherwise — and
+      // starting that again is the same-song loop. A restored/idle queue that
+      // merely got lookahead appended must not auto-resume.
       const st = s.queue.getState();
       const cur = s.queue.getCurrentTrack();
       if (
-        EW.isAutoActive(s.endlessWave) &&
+        enqueuedThisRun > 0 &&
+        this.canBackgroundQueue(s) &&
         !st.playing &&
         cur &&
-        s.voice.isJoined() &&
+        waveAddedUris.has(cur.uri) &&
         !EW.isDuplicate(s.endlessWave, cur.uri) &&
         !EW.isRemixOrCover(s.endlessWave, cur.name, cur.artists)
       ) {

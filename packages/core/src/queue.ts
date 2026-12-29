@@ -182,10 +182,6 @@ export class QueueManager {
     // Capture the finished state BEFORE resetCursorIfFinished parks the cursor:
     // a finished queue behaves like a cold start for cursor placement.
     const wasFinished = this.playedThrough;
-    this.resetCursorIfFinished();
-    // Adding a track makes the queue playable again.
-    this.clearPlayedThrough();
-    let newIndex: number;
     // Where a new track lands depends on WHO added it.
     //
     // A user asked for this track, so with shuffle off it goes to the tail
@@ -198,6 +194,13 @@ export class QueueManager {
     // of them: the wave tops up repeatedly while shuffle is on, so scattering
     // each refill is what made a shuffled queue look jumbled.
     const isBackground = opts?.background === true || requestedBy === 'endless-wave';
+    // Only user adds park a finished cursor up front. A background refill on a
+    // finished queue folds the cursor onto its first NEW track below; doing the
+    // reset here used to leave it on old track 0 instead.
+    if (!isBackground) this.resetCursorIfFinished();
+    // Adding a track makes the queue playable again.
+    this.clearPlayedThrough();
+    let newIndex: number;
     if (!isBackground) this.disarmRepeat();
     if (this.state.shuffle && this.tracks.length > 0 && !isBackground) {
       // Shuffle is on, but a track the user explicitly asked for must not be
@@ -228,15 +231,18 @@ export class QueueManager {
       this.tracks.push(item);
     }
     if (this.currentIndex === -1) this.currentIndex = 0;
-    // Background refills (Endless Wave top-up) must NOT touch the cursor at all:
-    // while idle that pins it at the tail, the next refill sees an empty
-    // upcoming window, re-picks the same song forever, and skips hit "queue
-    // ended". A user add moves the cursor only on a cold start or after a
-    // genuine finish — NOT on every idle add, which walked it forward to the
-    // newest tail track and made the queue look finished when it never played.
-    if (opts?.next === true) {
+    // Background refills (Endless Wave top-up) must NOT touch the cursor while
+    // the queue is live/idle: moving it off the current track made skips resume
+    // the wrong song and an idle refill look finished. A genuinely finished
+    // queue is the exception — its first newly added track becomes current so
+    // autoplay can resurrect the queue instead of replaying the old tail.
+    // A user add moves the cursor only on a cold start or after a genuine finish
+    // — NOT on every idle add, which walked it forward to the newest tail track.
+    if (isBackground) {
+      if (wasFinished && !this.state.playing) this.currentIndex = newIndex;
+    } else if (opts?.next === true) {
       this.advanceToAdded(newIndex, this.tracks.length);
-    } else if (!opts?.keepCursor && !isBackground && (wasEmpty || wasFinished)) {
+    } else if (!opts?.keepCursor && (wasEmpty || wasFinished)) {
       this.advanceToAdded(newIndex, this.tracks.length);
     }
     this.totalEnqueued++;
@@ -248,11 +254,11 @@ export class QueueManager {
     if (tracks.length === 0) return -1;
     const wasEmpty = this.tracks.length === 0;
     const wasFinished = this.playedThrough;
-    this.resetCursorIfFinished();
+    const isBackground = requestedBy === 'endless-wave';
+    if (!isBackground) this.resetCursorIfFinished();
     // Adding tracks makes the queue playable again.
     this.clearPlayedThrough();
     const addedIndex = this.tracks.length;
-    const isBackground = requestedBy === 'endless-wave';
     // A multi-track batch came from a playlist / saved vibe; tag it so later
     // single user requests can jump ahead of it instead of tailing it.
     const isPlaylist = tracks.length > 1;
@@ -277,7 +283,7 @@ export class QueueManager {
       // The shuffle branch must honour the same cold-start/finished-queue rule
       // as the append branch below. Otherwise a playlist loaded after the queue
       // finished leaves the cursor on old track 0 instead of the fresh batch.
-      if ((wasEmpty || wasFinished) && !isBackground) {
+      if (wasEmpty || wasFinished) {
         this.advanceToAdded(at, this.tracks.length);
       }
       this.totalEnqueued += items.length;
@@ -287,7 +293,7 @@ export class QueueManager {
       if (this.currentIndex === -1) this.currentIndex = 0;
       // Only establish the cursor on a cold start or after a genuine finish —
       // an ordinary idle add must not walk it forward (see advanceToAdded).
-      if ((wasEmpty || wasFinished) && !isBackground) {
+      if (wasEmpty || wasFinished) {
         this.advanceToAdded(addedIndex, this.tracks.length);
       }
       this.totalEnqueued += tracks.length;
@@ -338,9 +344,24 @@ export class QueueManager {
   /** Insert a user batch as a priority block: after the current track (and any
    *  already-queued user tracks) but ahead of the first Endless Wave filler
    *  track, so an explicit list is never queued behind or interleaved with
-   *  auto-play picks. With no wave tracks ahead it behaves like play-next. */
-  insertUserBatch(tracks: Omit<TrackInfo, 'addedBy' | 'addedAt'>[], requestedBy: string): void {
+   *  auto-play picks. With no wave tracks ahead it behaves like play-next.
+   *
+   *  Background callers (mood flow, autoplay) must leave the cursor on the real
+   *  current track when idle/paused. Only a genuinely finished queue folds the
+   *  cursor onto the first inserted track so the refill can revive playback. */
+  insertUserBatch(
+    tracks: Omit<TrackInfo, 'addedBy' | 'addedAt'>[],
+    requestedBy: string,
+    opts?: { keepCursor?: boolean; background?: boolean },
+  ): void {
     if (tracks.length === 0) return;
+    const isBackground = opts?.background === true;
+    const wasFinished = this.playedThrough;
+    if (!isBackground) {
+      this.resetCursorIfFinished();
+      this.disarmRepeat();
+    }
+    this.clearPlayedThrough();
     const afterCurrent = this.currentIndex === -1 ? this.tracks.length : this.currentIndex + 1;
     let at = afterCurrent;
     for (let i = afterCurrent; i < this.tracks.length; i++) {
@@ -353,7 +374,7 @@ export class QueueManager {
     const items = tracks.map((t) => ({ ...t, addedBy: requestedBy, addedAt: Date.now() }));
     this.tracks.splice(at, 0, ...items);
     if (this.currentIndex === -1) this.currentIndex = 0;
-    if (!this.state.playing && this.currentIndex >= 0) this.currentIndex = at;
+    if (!this.state.playing && this.currentIndex >= 0 && (!isBackground || wasFinished)) this.currentIndex = at;
     this.totalEnqueued += items.length;
     this.emitQueue();
   }
