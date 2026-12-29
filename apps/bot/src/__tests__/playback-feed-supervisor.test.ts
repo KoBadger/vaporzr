@@ -425,6 +425,7 @@ describe('Spotify feed supervisor', () => {
     drain(Buffer.from([0x11, 0x22, 0x33, 0x44, 0x55]));
 
     const { ff: next, stdin: nextIn } = fakeResampler();
+    (controller as unknown as { resampler: unknown }).resampler = next;
     internal.attachSpotifyPcm(next);
     const writer = handler.mock.calls.at(-1)![0] as (data: Buffer) => boolean;
     writer(Buffer.from([0x66, 0x77, 0x88]));
@@ -436,19 +437,85 @@ describe('Spotify feed supervisor', () => {
     expect(Buffer.from(sent)).toEqual(Buffer.from([0x55, 0x66, 0x77, 0x88]));
   });
 
-  it('keeps feeding a stale-but-alive resampler instead of dropping its PCM', () => {
+  it('drops PCM for a stale resampler instead of feeding it or reclaiming librespot', () => {
     const { controller, librespot, ff } = build({});
     const { ff: current } = fakeResampler();
     // The tracked resampler is a DIFFERENT live child; `ff` is the leftover.
     (controller as unknown as { resampler: unknown }).resampler = current;
-    const internal = controller as unknown as { attachSpotifyPcm(child: unknown): void };
+    const internal = controller as unknown as {
+      attachSpotifyPcm(child: unknown): void;
+      startSpotifyFeed(): void;
+    };
+    const rearm = vi.spyOn(internal, 'startSpotifyFeed').mockImplementation(() => {});
     internal.attachSpotifyPcm(ff);
     const writer = (librespot.setPcmHandler as unknown as ReturnType<typeof vi.fn>).mock.calls[0][0] as (
       data: Buffer,
     ) => boolean;
 
     expect(writer(Buffer.alloc(8))).toBe(true);
-    expect((ff as EventEmitter & { stdin: { write: unknown } }).stdin.write).toHaveBeenCalled();
+    expect((ff as EventEmitter & { stdin: { write: unknown } }).stdin.write).not.toHaveBeenCalled();
+    expect(rearm).not.toHaveBeenCalled();
+  });
+
+  it('resetEverything stops playback and puts audio modes back to normal', () => {
+    const { controller, queue, voice } = build({});
+    const internal = controller as unknown as {
+      speedFactor: number;
+      bassBoostDb: number;
+      eqPreset: string;
+      loudnormOn: boolean;
+      pausedByUser: boolean;
+      resumeOnReconnect: boolean;
+    };
+    internal.speedFactor = 1.5;
+    internal.bassBoostDb = 6;
+    internal.eqPreset = 'bass';
+    internal.loudnormOn = false;
+    internal.pausedByUser = true;
+    internal.resumeOnReconnect = true;
+    queue.setState({ volume: 88, shuffle: true, repeat: true });
+
+    controller.resetEverything();
+
+    expect(internal.speedFactor).toBe(1);
+    expect(internal.bassBoostDb).toBe(0);
+    expect(internal.eqPreset).toBe('flat');
+    expect(internal.loudnormOn).toBe(true);
+    expect(internal.pausedByUser).toBe(false);
+    expect(internal.resumeOnReconnect).toBe(false);
+    const state = queue.getState();
+    expect(queue.getSnapshot().tracks).toEqual([]);
+    expect(state.playing).toBe(false);
+    expect(state.volume).toBe(50);
+    expect(state.shuffle).toBe(false);
+    expect(state.repeat).toBe(false);
+    expect(state.speed).toBeUndefined();
+    expect(state.bassBoost).toBeUndefined();
+    expect(state.eq).toBeUndefined();
+    expect(state.loudnorm).toBe(true);
+    expect(voice.setVolume).toHaveBeenCalledWith(50);
+    expect(voice.stopStream).toHaveBeenCalled();
+  });
+
+  it('detaches the Spotify feed before releasing librespot when switching to a local track', async () => {
+    const { controller, queue, librespot } = build({ source: 'local' });
+    const internal = controller as unknown as {
+      tryClaimLibrespot(): boolean;
+      attachSpotifyPcm(child: unknown): void;
+      librespotClaimed: boolean;
+    };
+    expect(internal.tryClaimLibrespot()).toBe(true);
+    const { ff } = fakeResampler();
+    internal.attachSpotifyPcm(ff);
+    vi.mocked(librespot.setPcmHandler).mockClear();
+
+    // No filePath: playLocal throws after the handoff, which is all this checks.
+    await controller.play().catch(() => {});
+
+    // Ownership was released only after stopSpotifyFeed detached the old writer.
+    expect(librespot.setPcmHandler).toHaveBeenCalledWith(expect.any(Function));
+    expect(internal.librespotClaimed).toBe(false);
+    expect(queue.getSnapshot().tracks[0].source).toBe('local');
   });
 
   it('resampler pipe errors kill the child instead of leaking its slot', () => {

@@ -1461,6 +1461,19 @@ export class DiscordBot {
         bridge.notice('error', 'Deck command failed — see the bot log.');
       });
     };
+    bridge.onFullReset = (guildId, s) => {
+      const gid = guildId && guildId !== '__fallback__' ? guildId : s.guildId;
+      this.cancelSleepTimer(gid);
+      if (this.moodFlowOn.has(gid)) this.setMoodFlow(s, false);
+      this.setAutoplayMode(s, 'off');
+      this.karaokeNights.get(gid)?.setTranspose(0);
+      const decks = this.deckControllers.get(gid);
+      if (decks) {
+        decks.stop();
+        decks.resetAudio();
+        bridge.broadcastDeck(decks.state());
+      }
+    };
     bridge.deckStateProvider = (guildId) => {
       const gid = guildId ?? bridge.getPrimaryGuildId();
       return gid ? (this.deckControllers.get(gid)?.state() ?? null) : null;
