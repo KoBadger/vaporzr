@@ -92,6 +92,9 @@ export const V_ALIASES: Record<string, string> = {
   help: 'help',
   diag: 'diag',
   health: 'diag',
+  failsafe: 'failsafe',
+  restart: 'failsafe',
+  fix: 'failsafe',
   servers: 'servers',
   guilds: 'servers',
   privacy: 'privacy',
@@ -182,4 +185,6 @@ export const V_DISPATCH_ALIASES: Record<string, string> = {
   news: 'updates',
   whatsnew: 'updates',
   health: 'diag',
+  restart: 'failsafe',
+  fix: 'failsafe',
 };

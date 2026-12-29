@@ -691,6 +691,9 @@ const COMMANDS = [
     .setDescription('Show bot diagnostics (gateway, voice/DAVE, librespot, sessions)'),
   new SlashCommandBuilder().setName('health').setDescription('Show bot health and diagnostics (same as /diag)'),
   new SlashCommandBuilder()
+    .setName('failsafe')
+    .setDescription('Emergency restart: rebuild voice/audio and restart the current track'),
+  new SlashCommandBuilder()
     .setName('autoplay')
     .setDescription('Keep the music going after the queue ends (off / basic / smart)')
     .addStringOption((o) =>
@@ -5605,6 +5608,16 @@ export class DiscordBot {
         await interaction.reply({ embeds: [this.diagEmbed(interaction.guildId)] });
         break;
 
+      case 'failsafe': {
+        const ok = await this.runFailsafeRestart(s);
+        await interaction.reply({
+          content: ok
+            ? 'Failsafe restart done - voice rebuilt, playback restarted where it stopped.'
+            : 'Failsafe reset done - join voice and press play to restart.',
+        });
+        break;
+      }
+
       default:
         await interaction.reply('Unknown command.');
     }
@@ -5928,6 +5941,15 @@ export class DiscordBot {
                 async (embed) => message.reply({ embeds: [embed] }),
               );
             });
+            break;
+          }
+          if (/^(restart|failsafe|fix|reset)$/i.test((args || '').trim())) {
+            const ok = await this.runFailsafeRestart(s);
+            await message.reply(
+              ok
+                ? 'Failsafe restart done - voice rebuilt, playback restarted where it stopped.'
+                : 'Failsafe reset done - join voice and press play to restart.',
+            );
             break;
           }
           if (!args) return void (await message.reply('Usage: `V@p <track name or link>` — or attach a file'));
@@ -7676,6 +7698,17 @@ export class DiscordBot {
           }
           this.karaokeNights.get(gid)?.setTranspose(0);
           await message.reply(this.deckFor(gid).resetAudio().message);
+          break;
+        }
+
+        case 'failsafe': {
+          if (!canUse('failsafe')) return void (await deny());
+          const ok = await this.runFailsafeRestart(s);
+          await message.reply(
+            ok
+              ? 'Failsafe restart done - voice rebuilt, playback restarted where it stopped.'
+              : 'Failsafe reset done - join voice and press play to restart.',
+          );
           break;
         }
 
@@ -10253,6 +10286,34 @@ export class DiscordBot {
     } catch {
       return false;
     }
+  }
+
+  /**
+   * Failsafe restart shared by `V@failsafe`, `V@p restart`, `/failsafe` and the
+   * panel: stop every feed/player, reset decks/audio/autoplay, rebuild the
+   * voice link from scratch, then restart the saved track in place. Returns
+   * true when the link rejoined (and playback restarted).
+   */
+  private async runFailsafeRestart(s: Session): Promise<boolean> {
+    const ctx = s.playback.failsafeReset();
+    const gid = s.guildId;
+    this.cancelSleepTimer(gid);
+    if (this.moodFlowOn.has(gid)) this.setMoodFlow(s, false);
+    this.setAutoplayMode(s, 'off');
+    this.karaokeNights.get(gid)?.setTranspose(0);
+    const decks = this.deckControllers.get(gid);
+    if (decks) {
+      decks.stop();
+      decks.resetAudio();
+      this.bridge.broadcastDeck(decks.state());
+    }
+    const rejoined = (await s.voice.hardResetAndRejoin?.().catch(() => false)) ?? false;
+    if (ctx.track && rejoined) {
+      await s.playback.restartAfterFailsafe(ctx).catch((err) => {
+        console.warn(`[discord] failsafe restart failed: ${err instanceof Error ? err.message : String(err)}`);
+      });
+    }
+    return rejoined;
   }
 
   /** One-shot health/diagnostic snapshot for `/diag` and `V@diag`. */

@@ -3885,6 +3885,15 @@ export class PlaybackController {
         // nothing. Name it and let the feed re-arm instead.
         if (this.pcmHandlerOwner === ff) {
           this.pcmHandlerOwner = null;
+          // Device handed to another session (or released): this exit must not
+          // install the drain handler over the new owner's writer, nor re-arm.
+          // Doing so swallowed/reshaped the live feed (2026-12-29 garble).
+          if (!this.ownsLibrespot()) {
+            console.log(
+              `[playback] Spotify resampler exited (code ${code ?? signal ?? '?'}) - device no longer owned, leaving handler alone`,
+            );
+            return;
+          }
           console.warn(`[playback] Spotify resampler exited (code ${code ?? signal ?? '?'}) - re-arming the feed`);
           // Keep draining librespot's FIFO through the frame aligner while the
           // replacement resampler spawns. Detaching the handler outright
@@ -3942,6 +3951,17 @@ export class PlaybackController {
 
   /** Resample librespot's 44.1 kHz PCM to 48 kHz and feed the voice channel. */
   private startSpotifyFeed(): void {
+    // Source guard (2026-12-29 garble): this feed must never (re)claim the
+    // shared librespot device while the cursor track is a server-side source.
+    // Stale re-arms (resampler exit handler, feed supervisor, orphan rebuild,
+    // stall recovery) can fire while a YouTube/local/SoundCloud play() is still
+    // resolving and would run a Spotify resampler into the same mix stream as
+    // that track's ffmpeg - heard as sped-up interleaved garble. The cursor is
+    // authoritative here (it moves before play() resolves); state.track can
+    // still name the outgoing Spotify track during the handoff.
+    if (this.spotifyFallback) return;
+    const src = this.queue.getCurrentTrack()?.source ?? this.queue.getState().track?.source;
+    if ((src ?? 'spotify') !== 'spotify') return;
     if (!this.ownsLibrespot() && !this.tryClaimLibrespot()) return;
     this.startFeedSupervisor();
     // A live mix stream is not enough: if the AudioPlayer behind it has gone
@@ -5024,6 +5044,71 @@ export class PlaybackController {
       repeat: false,
     });
     this.voice.setVolume(50);
+  }
+
+  /**
+   * Failsafe restart (panel button / `V@failsafe` / `V@p restart`): hard-stop
+   * every playback path, reset audio modes, and remember the current
+   * track/position so the caller can rebuild the voice link and restart it.
+   * Unlike resetEverything() the queue is preserved - this is the emergency
+   * "it garbled / paused and won't start" button, not a clear.
+   */
+  failsafeReset(): { track: TrackInfo | null; positionMs: number } {
+    const st = this.queue.getState();
+    const track = this.playingTrack() ?? this.queue.getCurrentTrack() ?? st.track ?? null;
+    const elapsed = st.playing ? Math.max(0, Date.now() - (st.updatedAt || Date.now())) : 0;
+    let positionMs = Math.max(0, (st.positionMs || 0) + elapsed);
+    const dur = track?.durationMs ?? st.durationMs ?? 0;
+    if (dur > 4000 && positionMs >= dur - 1500) positionMs = Math.max(0, dur - 4000);
+    this.stopAll();
+    this.releaseLibrespot();
+    // Clear every stuck-start marker so the restart cannot be swallowed by the
+    // duplicate-start guard, the stall watchdog window, or a stale resume plan.
+    this.startGuardUntil = 0;
+    this.lastPlayUri = null;
+    this.lastPlayStartedAt = 0;
+    this.stallResumeMs = 0;
+    this.stallResumeUri = null;
+    this.stallRestartUri = null;
+    this.stallRestartCount = 0;
+    this.speedFactor = 1;
+    this.bassBoostDb = 0;
+    this.eqPreset = 'flat';
+    this.loudnormOn = true;
+    this.applyAudioFx();
+    this.queue.setState({
+      playing: false,
+      speed: undefined,
+      bassBoost: undefined,
+      eq: undefined,
+      loudnorm: true,
+      volume: 50,
+      shuffle: false,
+      repeat: false,
+    });
+    this.voice.setVolume(50);
+    this.voice.clearSfxOverlay?.();
+    console.warn(`[playback] failsafe reset - saved "${track?.name ?? 'nothing'}" @ ${Math.round(positionMs / 1000)}s`);
+    return { track, positionMs };
+  }
+
+  /** Restart the track saved by failsafeReset() (after the voice link rebuild). */
+  restartAfterFailsafe(ctx: { track: TrackInfo | null; positionMs: number }): Promise<void> {
+    if (!ctx.track) return Promise.resolve();
+    if ((ctx.track.source ?? 'spotify') === 'spotify' && !this.spotifyFallback) {
+      // play() honours the stall-resume offset as its start position.
+      this.stallResumeMs = ctx.positionMs;
+      this.stallResumeUri = ctx.track.uri;
+    }
+    return this.play().then(() => {
+      if (ctx.positionMs > 1000 && (ctx.track?.source ?? 'spotify') !== 'spotify') {
+        try {
+          this.seek(ctx.positionMs);
+        } catch {
+          /* starting from the top is acceptable on a failed seek */
+        }
+      }
+    });
   }
 
   /** Stop everything (queue cleared). */

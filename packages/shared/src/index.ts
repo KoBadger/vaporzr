@@ -388,6 +388,7 @@ export type CommandName =
   | 'remove'
   | 'clear'
   | 'resetAll'
+  | 'failsafe'
   | 'playAt'
   | 'queuePlay'
   | 'remember'
