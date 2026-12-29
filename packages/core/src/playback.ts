@@ -1319,10 +1319,16 @@ export class PlaybackController {
       // early or dumped raw over buffered music. `feedOutgoingPcm` mixes it at
       // the exact frame and fades the outgoing side in the same writer.
       const overlayFrames = Math.floor(overlay.length / 4);
-      const endFrame = Math.max(0, Math.round(durMs * 48));
-      const overlayStartFrame = Math.max(0, endFrame - overlayFrames);
+      const plannedEnd = Math.max(0, Math.round(durMs * 48));
+      // The feed frontier can already be past the planned blend start when the
+      // wall timer fires (librespot pre-roll/backpressure). Using the planned
+      // start then played only the tail of the overlay - heard as a large skip.
+      // Always give the blend its full length and let the cue own the end.
+      const overlayStartFrame = Math.max(this.trackContentFrame, plannedEnd - overlayFrames);
+      const endFrame = overlayStartFrame + overlayFrames;
       this.clearOverlayDelay();
       this.clearOverlayHandoff();
+      this.clearEndTimer();
       this.contentCue = {
         uri: outgoingUri,
         endFrame,
