@@ -88,11 +88,14 @@ describe('Spotify feed supervisor', () => {
     });
 
     const orphan: { cb: (() => void) | null } = { cb: null };
+    const refused: { cb: ((detail: string, name?: string) => void) | null } = { cb: null };
     const fade: { cb: (() => void) | null; ms: number } = { cb: null, ms: 0 };
     const voice = {
       setOnVoiceReconnect: () => {},
       setFeatureTap: () => {},
-      setOnStreamRefused: () => {},
+      setOnStreamRefused: (cb: (detail: string, name?: string) => void) => {
+        refused.cb = cb;
+      },
       setStallRecovery: () => {},
       setSpectrumTap: () => {},
       setStreamDrain: () => {},
@@ -144,7 +147,7 @@ describe('Spotify feed supervisor', () => {
     const controller = new PlaybackController(queue, () => {}, voice, librespot);
     const { ff } = fakeResampler();
     (controller as unknown as { resampler: unknown }).resampler = ff;
-    return { controller, queue, voice, librespot, ff, orphan, fade };
+    return { controller, queue, voice, librespot, ff, orphan, refused, fade };
   }
 
   const tick = (): void => {
@@ -219,6 +222,29 @@ describe('Spotify feed supervisor', () => {
     internal.feedRepairs = 3;
     internal.repairSpotifyFeed(track, true, 60_000);
     expect(play).toHaveBeenCalledTimes(1);
+  });
+
+  it('drops a cached YouTube stream URL when the media server refuses it', () => {
+    const { controller, queue, refused } = build({});
+    const uri = queue.getCurrentTrack()!.uri;
+    const internal = controller as unknown as {
+      cacheSet(uri: string, video: unknown): void;
+      freshCachedVideo(uri: string): unknown;
+    };
+    internal.cacheSet(uri, {
+      videoId: 'abc',
+      uri,
+      streamUrl: 'https://rr3---sn.example/googlevideo?ip=1.2.3.4',
+      durationMs: 180_000,
+      name: 'A',
+      artists: ['tester'],
+      source: 'youtube',
+    });
+    expect(internal.freshCachedVideo(uri)).toBeDefined();
+
+    refused.cb?.('HTTP 403', 'A');
+
+    expect(internal.freshCachedVideo(uri)).toBeUndefined();
   });
 
   it('rebuilds a live-looking stream whose player went idle', () => {
