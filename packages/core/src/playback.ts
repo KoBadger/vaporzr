@@ -469,8 +469,6 @@ export class PlaybackController {
   private resamplerGen = 0;
   /** A resampler spawn is in flight; don't start another one. */
   private resamplerStarting = false;
-  /** Rate limit for "PCM written to a stale resampler" diagnostics. */
-  private lastStaleResamplerWarnAt = 0;
   /** Rate limit for forwarding the resampler's stderr. */
   private lastResamplerStderrAt = 0;
   /** Frame-aligns the decoder byte stream before the resampler writer (see
@@ -1304,7 +1302,7 @@ export class PlaybackController {
       // Mix through VoiceManager's SFX path rather than only inside outgoing
       // PCM: pre-roll backlog lets librespot reach EOF before metadata endFrame,
       // and an outgoing-PCM-only overlay stalled with it until the player Idled.
-      this.voice.queueSfxPcm(overlay);
+      this.voice.queueSfxPcm(overlay, { fadeOutMusic: true });
       this.armOverlayHandoff(outgoingUri, overlay.length / 192);
       scheduledAt = `mix-stream overlay ${(overlay.length / 192 / 1000).toFixed(3)}s (no bridge)`;
     } else if (durMs > 0 && xfadeMs > overlay.length / 192) {
@@ -1319,13 +1317,15 @@ export class PlaybackController {
         // The queue can change during the wait just as it can before the blend
         // decodes: a reorder must not mix the wrong song over the tail.
         if (!this.nextIsStill(outgoingUri, next)) return;
-        if (this.queue.getCurrentTrack()?.uri === outgoingUri) this.voice.queueSfxPcm(overlay);
+        if (this.queue.getCurrentTrack()?.uri === outgoingUri) {
+          this.voice.queueSfxPcm(overlay, { fadeOutMusic: true });
+        }
       }, waitMs);
       t.unref?.();
       this.overlayDelayTimer = t;
       scheduledAt = `${(waitMs / 1000).toFixed(1)}s delay`;
     } else {
-      this.voice.queueSfxPcm(overlay);
+      this.voice.queueSfxPcm(overlay, { fadeOutMusic: true });
     }
     console.log(
       `[playback] crossfade: blending "${next.name}" over the last ${(actualBlendMs / 1000).toFixed(1)}s` +
@@ -2689,7 +2689,15 @@ export class PlaybackController {
     // Spotify device round-trips. It is a no-op for every other source.
     this.startBridgeFor(current);
 
-    if (current.source !== 'spotify') this.releaseLibrespot();
+    if (current.source !== 'spotify') {
+      // Detach the PCM feed while we still own the shared librespot device. The
+      // old order released ownership first, so stopSpotifyFeed() skipped
+      // setPcmHandler() and the previous track's resampler stayed wired to the
+      // FIFO; its writer then re-claimed librespot and ran alongside local
+      // ffmpeg stdout, interleaving PCM into the room as garble (2026-12-28).
+      this.stopSpotifyFeed();
+      this.releaseLibrespot();
+    }
     if (current.source === 'youtube') {
       await this.playYoutube(current, generation);
       return;
@@ -3832,18 +3840,11 @@ export class PlaybackController {
         if (data.length === 0) return true;
         if (ff.stdin?.destroyed) return true;
         // A resampler that is no longer the current one is normally a skip's
-        // leftover and gets killed by stopSpotifyFeed. But if it is still
-        // ALIVE, its stdout is wired to the voice stream too: feeding it keeps
-        // audio flowing instead of silently discarding everything (the old
-        // behaviour here left the room quiet with the position still moving).
-        if (this.resampler !== ff) {
-          const now = Date.now();
-          if (now - this.lastStaleResamplerWarnAt > 30_000) {
-            this.lastStaleResamplerWarnAt = now;
-            console.warn('[playback] PCM is being written to a resampler that is no longer current - re-arming');
-            this.startSpotifyFeed();
-          }
-        }
+        // leftover and gets killed by stopSpotifyFeed. Never write into it and
+        // never re-arm/re-claim librespot from here: that callback can run after
+        // playback moved to local ffmpeg, where a second resampler feeding the
+        // same mix stream interleaves PCM and garbles the audio (2026-12-28).
+        if (this.resampler !== ff) return true;
         return ff.stdin?.write(data) ?? true;
       });
     }
@@ -4924,11 +4925,35 @@ export class PlaybackController {
     this.applyAudioFx();
   }
 
+  /** Hard reset: stop playback and put the session's audio modes back to normal. */
+  resetEverything(): void {
+    this.stopAll();
+    this.speedFactor = 1;
+    this.bassBoostDb = 0;
+    this.eqPreset = 'flat';
+    this.loudnormOn = true;
+    this.applyAudioFx();
+    this.queue.clear();
+    this.queue.setState({
+      speed: undefined,
+      bassBoost: undefined,
+      eq: undefined,
+      loudnorm: true,
+      volume: 50,
+      shuffle: false,
+      repeat: false,
+    });
+    this.voice.setVolume(50);
+  }
+
   /** Stop everything (queue cleared). */
   stopAll(): void {
     this.resumeOnReconnect = false;
     this.pausedByUser = false;
     this.stopBridge();
+    this.stopAmbient();
+    this.clearOverlayHandoff();
+    this.resetContentClock();
     this.stopFeedSupervisor();
     this.clearStartWatchdog();
     this.flushLocalFeatures();

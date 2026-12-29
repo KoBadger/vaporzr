@@ -102,7 +102,11 @@ export interface AudioTransport {
   setAudioFx(fx: string): void;
   setVolume(volumePercent: number): void;
   setStreamOffset(ms: number): void;
-  queueSfxPcm(data: Buffer): void;
+  /**
+   * Queue an SFX/crossfade overlay. `fadeOutMusic` fades the music underneath
+   * from full gain to silence across the overlay (equal-power crossfade).
+   */
+  queueSfxPcm(data: Buffer, opts?: { fadeOutMusic?: boolean }): void;
   /** Unmixed overlay milliseconds still queued in the transport's SFX buffer. */
   getSfxOverlayRemainingMs?(): number;
   /**

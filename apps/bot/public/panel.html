@@ -2474,6 +2474,14 @@
             >
               ⟲ Reset audio
             </button>
+            <button
+              id="btn-reset-all"
+              class="mini-btn"
+              style="border-color: #7a2c2c; color: #ffd0d0"
+              data-tip="Stop playback, clear the queue and reset decks/audio FX/autoplay back to normal"
+            >
+              ⟲ Reset everything
+            </button>
             <button id="btn-karaoke-keydown" class="mini-btn" data-tip="Pitch the current turn down a semitone">
               Key −
             </button>
@@ -2960,6 +2968,7 @@
           'btn-karaoke-keydown',
           'btn-karaoke-keyup',
           'btn-audio-reset',
+          'btn-reset-all',
         ].forEach(function (id) {
           el[id] = $(id);
         });
@@ -5339,6 +5348,10 @@
         el['btn-audio-reset'].onclick = function () {
           send({ type: 'deck:control', action: 'reset' });
           toast('ok', 'Audio back to neutral — pitch, tempo, EQ, filter, stems, crossfader.');
+        };
+        el['btn-reset-all'].onclick = function () {
+          send({ type: 'cmd', command: 'resetAll' });
+          toast('ok', 'Everything reset — playback stopped, queue cleared, audio back to normal.');
         };
         loadAmok();
 

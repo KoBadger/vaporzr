@@ -387,6 +387,7 @@ export type CommandName =
   | 'repeat'
   | 'remove'
   | 'clear'
+  | 'resetAll'
   | 'playAt'
   | 'queuePlay'
   | 'remember'

@@ -99,6 +99,7 @@ describe('DJ crossfade enhancements (key clash, pre-render, local tempo)', () =>
     await vi.advanceTimersByTimeAsync(3000);
 
     expect(voice.queueSfxPcm).toHaveBeenCalledTimes(1);
+    expect(voice.queueSfxPcm).toHaveBeenCalledWith(expect.any(Buffer), { fadeOutMusic: true });
     expect(internal.pendingBridge).toBeNull();
     expect(internal.pendingXfadeSeekMs).toBeGreaterThan(0);
   });
@@ -133,6 +134,7 @@ describe('DJ crossfade enhancements (key clash, pre-render, local tempo)', () =>
     await internal.startCrossfade(cur.uri, next, 3000);
     expect(voice.decodeHeadPcm).toHaveBeenCalledTimes(1); // no re-decode!
     expect(voice.queueSfxPcm).toHaveBeenCalledTimes(1);
+    expect(voice.queueSfxPcm).toHaveBeenCalledWith(expect.any(Buffer), { fadeOutMusic: true });
     expect(internal.pendingXfadeSeekMs).toBeGreaterThan(0);
   });
 });

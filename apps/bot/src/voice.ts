@@ -273,6 +273,9 @@ export class VoiceManager implements AudioTransport {
   private rangeProxy: MediaRangeProxy | null = null;
   /** Remaining 48 kHz stereo Int16 PCM of a sound effect to mix over the music. */
   private sfxBuffer: Buffer | null = null;
+  /** Crossfade overlay: fade outgoing music from full gain to silence across this many frames. */
+  private sfxFadeOutFrames = 0;
+  private sfxFadeOutDone = 0;
   /** Bumped whenever a stream is replaced so stale ffmpeg onEnd callbacks no-op. */
   private streamToken = 0;
   private streamStartTime = 0;
@@ -1222,6 +1225,8 @@ export class VoiceManager implements AudioTransport {
 
   /** Drop a queued SFX/TTS overlay immediately (used when the soundboard is switched off). */
   clearSfxOverlay(): void {
+    this.sfxFadeOutFrames = 0;
+    this.sfxFadeOutDone = 0;
     if (!this.sfxBuffer) return;
     this.sfxBuffer = null;
     this.applyVolumeToResource();
@@ -1846,8 +1851,13 @@ export class VoiceManager implements AudioTransport {
   }
 
   /** Mix a short sound effect (48 kHz stereo Int16 PCM) over the current audio. */
-  queueSfxPcm(data: Buffer): void {
+  queueSfxPcm(data: Buffer, opts?: { fadeOutMusic?: boolean }): void {
     if (!this.player || data.length === 0) return;
+    const armFade = (): void => {
+      if (!opts?.fadeOutMusic) return;
+      this.sfxFadeOutFrames = Math.max(1, Math.floor(data.length / 4));
+      this.sfxFadeOutDone = 0;
+    };
     const streamFlowing = Boolean(
       this.stream &&
       !this.paused &&
@@ -1859,6 +1869,7 @@ export class VoiceManager implements AudioTransport {
     );
     if (streamFlowing) {
       this.sfxBuffer = this.sfxBuffer ? Buffer.concat([this.sfxBuffer, data]) : data;
+      armFade();
       this.applyVolumeToResource();
       return;
     }
@@ -1869,6 +1880,8 @@ export class VoiceManager implements AudioTransport {
       this.player.state.status === AudioPlayerStatus.Playing
     ) {
       this.sfxBuffer = null;
+      this.sfxFadeOutFrames = 0;
+      this.sfxFadeOutDone = 0;
       this.stream.write(data);
       return;
     }
@@ -1882,11 +1895,14 @@ export class VoiceManager implements AudioTransport {
       const ready = Boolean(dave && (dave.protocolVersion === 0 || dave.ready));
       if (!ready) {
         this.sfxBuffer = this.sfxBuffer ? Buffer.concat([this.sfxBuffer, data]) : data;
+        armFade();
         console.warn('[voice] sound effect held back: DAVE is not ready (it would be static)');
         return;
       }
     }
     this.sfxBuffer = null;
+    this.sfxFadeOutFrames = 0;
+    this.sfxFadeOutDone = 0;
     const standalone = Readable.from(data);
     const res = this.makeResource(standalone);
     res.volume?.setVolume(this.volumePercent / 100);
@@ -1902,6 +1918,8 @@ export class VoiceManager implements AudioTransport {
     const sfx = this.sfxBuffer;
     if (!sfx || sfx.length === 0) {
       this.sfxBuffer = null;
+      this.sfxFadeOutFrames = 0;
+      this.sfxFadeOutDone = 0;
       return chunk;
     }
     const out = Buffer.allocUnsafe(chunk.length);
@@ -1909,11 +1927,21 @@ export class VoiceManager implements AudioTransport {
     // Duck the music under the SFX/voice overlay while keeping the overlay at
     // full level (ducking resource.volume instead would quiet the voice too).
     const musicScale = this.isDucking() ? this.duckGain : 1;
+    const fadeFrames = this.sfxFadeOutFrames;
     for (let i = 0; i < mixSamples; i++) {
-      const a = Math.round(chunk.readInt16LE(i * 2) * musicScale);
+      let scale = musicScale;
+      if (fadeFrames > 0) {
+        // Equal-power complementary ramp: the incoming overlay rises while
+        // the outgoing track falls to silence by the last overlay frame.
+        const frame = this.sfxFadeOutDone + (i >> 1);
+        const t = fadeFrames > 1 ? Math.min(1, frame / (fadeFrames - 1)) : 1;
+        scale *= Math.cos((t * Math.PI) / 2);
+      }
+      const a = Math.round(chunk.readInt16LE(i * 2) * scale);
       const b = sfx.readInt16LE(i * 2);
       out.writeInt16LE(Math.max(-32768, Math.min(32767, a + b)), i * 2);
     }
+    if (fadeFrames > 0) this.sfxFadeOutDone += Math.floor(mixSamples / 2);
     if (mixSamples * 2 < chunk.length) {
       if (musicScale < 1) {
         const totalSamples = Math.floor(chunk.length / 2);
@@ -1928,7 +1956,11 @@ export class VoiceManager implements AudioTransport {
     // odd trailing byte shipped to the encoder is an audible click. Copy it.
     if (chunk.length % 2 !== 0) out[chunk.length - 1] = chunk[chunk.length - 1];
     this.sfxBuffer = sfx.length > mixSamples * 2 ? sfx.subarray(mixSamples * 2) : null;
-    if (!this.sfxBuffer) this.applyVolumeToResource();
+    if (!this.sfxBuffer) {
+      this.sfxFadeOutFrames = 0;
+      this.sfxFadeOutDone = 0;
+      this.applyVolumeToResource();
+    }
     return out;
   }
 
@@ -3176,6 +3208,8 @@ export class VoiceManager implements AudioTransport {
     // Drop any pending SFX overlay (TTS/crossfade head) with the old stream so it
     // can't bleed into the next track as a doubled/loud burst.
     this.sfxBuffer = null;
+    this.sfxFadeOutFrames = 0;
+    this.sfxFadeOutDone = 0;
     this.clearKeepAlive();
     this.feedBackpressured = false;
     if (this.player && this.player.state.status !== AudioPlayerStatus.Idle) {

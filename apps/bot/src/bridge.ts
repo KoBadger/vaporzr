@@ -258,6 +258,8 @@ export class Bridge {
    * Called from the panel's "Audio Fix" button when audio issues are detected.
    */
   onVoiceReconnect: (() => Promise<void>) | null = null;
+  /** Panel full-reset hook: stops decks, clears autoplay/sleep timers and karaoke key. */
+  onFullReset: ((guildId: string, s: Session) => void) | null = null;
   /**
    * Song search for the type-ahead used by the deck page, panel, request page
    * and the Discord Activity. The bot owns the Spotify/YouTube credentials.
@@ -1147,6 +1149,15 @@ export class Bridge {
           'info',
           removed > 0 ? `Cleared ${removed} upcoming track${removed === 1 ? '' : 's'}` : 'Nothing queued ahead',
         );
+        break;
+      }
+      case 'resetAll': {
+        // Hard panic reset: stop playback, clear the queue, neutralise FX/decks
+        // and turn off background autoplay so the room is back to a clean state.
+        this.onFullReset?.(s.guildId, s);
+        s.playback.resetEverything();
+        s.voice.clearSfxOverlay?.();
+        this.notice('success', 'Everything reset — playback stopped, queue cleared, audio back to normal.');
         break;
       }
       case 'remember': {
