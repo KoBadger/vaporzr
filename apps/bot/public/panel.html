@@ -2482,6 +2482,14 @@
             >
               ⟲ Reset everything
             </button>
+            <button
+              id="btn-failsafe"
+              class="mini-btn"
+              style="border-color: #8a5a12; color: #ffe0b3"
+              data-tip="Emergency: rebuild the voice link and audio feeds, then restart the current track in place"
+            >
+              ⏻ Failsafe restart
+            </button>
             <button id="btn-karaoke-keydown" class="mini-btn" data-tip="Pitch the current turn down a semitone">
               Key −
             </button>
@@ -2969,6 +2977,7 @@
           'btn-karaoke-keyup',
           'btn-audio-reset',
           'btn-reset-all',
+          'btn-failsafe',
         ].forEach(function (id) {
           el[id] = $(id);
         });
@@ -5351,7 +5360,11 @@
         };
         el['btn-reset-all'].onclick = function () {
           send({ type: 'cmd', command: 'resetAll' });
-          toast('ok', 'Everything reset — playback stopped, queue cleared, audio back to normal.');
+          toast('ok', 'Everything reset - playback stopped, queue cleared, audio back to normal.');
+        };
+        el['btn-failsafe'].onclick = function () {
+          send({ type: 'cmd', command: 'failsafe' });
+          toast('ok', 'Failsafe restart - rebuilding voice and audio, restarting the track.');
         };
         loadAmok();
 

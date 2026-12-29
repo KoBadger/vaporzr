@@ -179,4 +179,28 @@ describe('VoiceManager.join concurrency', () => {
     expect(adapters.has('g1')).toBe(true);
     v.leave();
   });
+
+  it('failsafe hard reset rejoins the remembered channel from scratch', async () => {
+    const adapters = new Map<string, unknown>();
+    const creator = fakeAdapterCreator(adapters);
+    const v = new VoiceManager();
+    const raw = v as unknown as Record<string, unknown>;
+    raw.lastGuildId = 'g1';
+    raw.lastChannelId = 'c1';
+    raw.lastAdapterCreator = creator;
+    raw.channelId = 'c1';
+
+    const p = v.hardResetAndRejoin();
+    await flush();
+    expect(hoisted.connections).toHaveLength(1);
+    hoisted.connections[0]!.setStatus('ready');
+    await expect(p).resolves.toBe(true);
+    v.leave();
+  });
+
+  it('failsafe hard reset without a remembered channel just resets and stays out', async () => {
+    const v = new VoiceManager();
+    await expect(v.hardResetAndRejoin()).resolves.toBe(false);
+    expect(hoisted.connections).toHaveLength(0);
+  });
 });

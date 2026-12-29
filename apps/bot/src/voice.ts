@@ -1011,6 +1011,34 @@ export class VoiceManager implements AudioTransport {
   }
 
   /**
+   * Failsafe restart (panel button / `V@failsafe`): tear the voice link, player
+   * and stream down completely - including any wedged DAVE/session state -
+   * then rejoin the same channel from scratch. Returns false when there is no
+   * channel to rejoin; the transport is still left fully reset either way.
+   */
+  async hardResetAndRejoin(): Promise<boolean> {
+    const guildId = this.lastGuildId;
+    const adapter = this.lastAdapterCreator;
+    const channelId = this.channelId ?? this.lastChannelId;
+    const target = this.lastChannelTarget;
+    this.sfxBuffer = null;
+    this.sfxFadeOutFrames = 0;
+    this.sfxFadeOutDone = 0;
+    this.leave();
+    if (!guildId || !adapter || !channelId) {
+      console.warn('[voice] failsafe reset - no channel remembered, staying out of voice');
+      return false;
+    }
+    console.log(`[voice] failsafe restart - rebuilding the voice link in ${channelId}`);
+    try {
+      return await this.join(guildId, channelId, adapter, target);
+    } catch (err) {
+      console.warn(`[voice] failsafe rejoin failed: ${err instanceof Error ? err.message : String(err)}`);
+      return false;
+    }
+  }
+
+  /**
    * Playback registers this to hear about a stream that was refused before a
    * single byte arrived. That is an authorization answer from the CDN (stale
    * YouTube cookies / missing PO token), and retrying or silently skipping the

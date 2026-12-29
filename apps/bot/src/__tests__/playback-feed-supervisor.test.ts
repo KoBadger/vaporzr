@@ -392,7 +392,9 @@ describe('Spotify feed supervisor', () => {
     const internal = controller as unknown as {
       attachSpotifyPcm(child: unknown): void;
       startSpotifyFeed(): void;
+      tryClaimLibrespot(): boolean;
     };
+    expect(internal.tryClaimLibrespot()).toBe(true);
     internal.attachSpotifyPcm(ff);
     const handler = librespot.setPcmHandler as unknown as ReturnType<typeof vi.fn>;
     expect(handler).toHaveBeenCalledTimes(1);
@@ -414,7 +416,11 @@ describe('Spotify feed supervisor', () => {
 
   it('keeps FIFO frames aligned across a resampler swap', () => {
     const { controller, librespot, ff } = build({});
-    const internal = controller as unknown as { attachSpotifyPcm(child: unknown): void };
+    const internal = controller as unknown as {
+      attachSpotifyPcm(child: unknown): void;
+      tryClaimLibrespot(): boolean;
+    };
+    expect(internal.tryClaimLibrespot()).toBe(true);
     internal.attachSpotifyPcm(ff);
     const handler = librespot.setPcmHandler as unknown as ReturnType<typeof vi.fn>;
 
@@ -495,6 +501,75 @@ describe('Spotify feed supervisor', () => {
     expect(state.loudnorm).toBe(true);
     expect(voice.setVolume).toHaveBeenCalledWith(50);
     expect(voice.stopStream).toHaveBeenCalled();
+  });
+
+  it('never starts the Spotify feed while the cursor track is a server-side source', () => {
+    const { controller, voice, librespot } = build({ source: 'youtube' });
+    (controller as unknown as { startSpotifyFeed(): void }).startSpotifyFeed();
+    expect(voice.startStream).not.toHaveBeenCalled();
+    expect(voice.resume).not.toHaveBeenCalled();
+    expect(librespot.setPcmHandler).not.toHaveBeenCalled();
+  });
+
+  it('leaves the PCM handler alone when a resampler exits after the device changed hands', () => {
+    const { controller, librespot, ff } = build({});
+    const internal = controller as unknown as {
+      attachSpotifyPcm(child: unknown): void;
+      startSpotifyFeed(): void;
+    };
+    const rearm = vi.spyOn(internal, 'startSpotifyFeed').mockImplementation(() => {});
+    internal.attachSpotifyPcm(ff); // bound, but this controller never claimed the device
+    const handler = librespot.setPcmHandler as unknown as ReturnType<typeof vi.fn>;
+    handler.mockClear();
+
+    (ff as EventEmitter).emit('exit', 1, null);
+    vi.advanceTimersByTime(10);
+
+    expect(handler).not.toHaveBeenCalled();
+    expect(rearm).not.toHaveBeenCalled();
+  });
+
+  it('failsafeReset preserves the queue, resets audio modes and saves the restart point', async () => {
+    const { controller, queue, voice } = build({});
+    const internal = controller as unknown as {
+      speedFactor: number;
+      bassBoostDb: number;
+      eqPreset: string;
+      loudnormOn: boolean;
+      stallResumeMs: number;
+      stallResumeUri: string | null;
+      lastPlayUri: string | null;
+    };
+    internal.speedFactor = 1.5;
+    internal.bassBoostDb = 6;
+    internal.eqPreset = 'bass';
+    internal.loudnormOn = false;
+    internal.lastPlayUri = 'a';
+    queue.setState({ volume: 88, shuffle: true, repeat: true, positionMs: 60_000 });
+
+    const ctx = controller.failsafeReset();
+
+    expect(ctx.track?.uri).toBe('a');
+    expect(ctx.positionMs).toBeGreaterThanOrEqual(60_000);
+    expect(queue.getSnapshot().tracks).toHaveLength(2);
+    const state = queue.getState();
+    expect(state.playing).toBe(false);
+    expect(state.volume).toBe(50);
+    expect(state.loudnorm).toBe(true);
+    expect(internal.speedFactor).toBe(1);
+    expect(internal.bassBoostDb).toBe(0);
+    expect(internal.eqPreset).toBe('flat');
+    expect(internal.loudnormOn).toBe(true);
+    expect(internal.lastPlayUri).toBeNull();
+    expect(voice.stopStream).toHaveBeenCalled();
+    expect(voice.setVolume).toHaveBeenCalledWith(50);
+
+    const play = vi.spyOn(PlaybackController.prototype, 'play').mockResolvedValue(undefined);
+    await controller.restartAfterFailsafe(ctx);
+    expect(play).toHaveBeenCalled();
+    expect(internal.stallResumeUri).toBe('a');
+    expect(internal.stallResumeMs).toBe(ctx.positionMs);
+    play.mockRestore();
   });
 
   it('detaches the Spotify feed before releasing librespot when switching to a local track', async () => {

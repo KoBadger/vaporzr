@@ -1151,6 +1151,32 @@ export class Bridge {
         );
         break;
       }
+      case 'failsafe': {
+        // Emergency restart: stop every feed/player, reset audio/decks/autoplay,
+        // rebuild the voice link from scratch, then restart the saved track.
+        // The queue is preserved (unlike resetAll, which clears it).
+        void (async () => {
+          const ctx = s.playback.failsafeReset();
+          this.onFullReset?.(s.guildId, s);
+          const rejoined = (await s.voice.hardResetAndRejoin?.().catch(() => false)) ?? false;
+          if (ctx.track && rejoined) {
+            await s.playback.restartAfterFailsafe(ctx).catch((err) => {
+              console.warn(`[bridge] failsafe restart failed: ${err instanceof Error ? err.message : String(err)}`);
+            });
+          }
+          s.voice.clearSfxOverlay?.();
+          this.notice(
+            ctx.track && rejoined ? 'success' : 'info',
+            ctx.track && rejoined
+              ? 'Failsafe restart done - voice rebuilt, playback restarted where it stopped.'
+              : 'Failsafe reset done - join voice and press play to restart.',
+          );
+        })().catch((err) => {
+          console.warn(`[bridge] failsafe failed: ${err instanceof Error ? err.message : String(err)}`);
+          this.notice('error', 'Failsafe restart failed - see the bot log.');
+        });
+        break;
+      }
       case 'resetAll': {
         // Hard panic reset: stop playback, clear the queue, neutralise FX/decks
         // and turn off background autoplay so the room is back to a clean state.
