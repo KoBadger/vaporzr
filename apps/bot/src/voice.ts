@@ -1954,6 +1954,16 @@ export class VoiceManager implements AudioTransport {
       !this.stream.writableEnded &&
       this.player.state.status === AudioPlayerStatus.Playing
     ) {
+      // A crossfade overlay must never be appended to the music stream as raw
+      // PCM: that replaces the mix (no outgoing fade, no sample summing) and is
+      // heard as a doubled/jumbled transition when the feed is momentarily dry.
+      // Hold it in the mixer instead; the next real/cushion chunk mixes it.
+      if (opts?.fadeOutMusic) {
+        this.sfxBuffer = this.sfxBuffer ? Buffer.concat([this.sfxBuffer, data]) : data;
+        armFade();
+        this.applyVolumeToResource();
+        return;
+      }
       this.sfxBuffer = null;
       this.sfxFadeOutFrames = 0;
       this.sfxFadeOutDone = 0;
