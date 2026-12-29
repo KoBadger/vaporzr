@@ -294,6 +294,20 @@ export class VoiceManager implements AudioTransport {
   /** Pending auto-rejoin after a dropped link. */
   private rejoinTimer: NodeJS.Timeout | null = null;
   private rejoinAttempts = 0;
+  /**
+   * Monotonic token for the current join/leave lifecycle. Any older join still
+   * waiting on bitrate negotiation or a voice handshake sees a mismatch and
+   * bows out without touching the newer connection (or its adapter entry).
+   */
+  private joinSeq = 0;
+  /**
+   * The join currently establishing a link. Same-channel callers share it, so
+   * two commands firing together cannot create competing voice sessions whose
+   * `destroy()` calls delete each other's Discord voice adapter registration.
+   */
+  private joinInFlight: { seq: number; guildId: string; channelId: string; promise: Promise<boolean> } | null = null;
+  /** Wakes the current waitForReady immediately when leave()/a new join supersedes it. */
+  private cancelJoinWait: (() => void) | null = null;
   private paused = false;
   private idleTimer: NodeJS.Timeout | null = null;
   private watchdog: NodeJS.Timeout | null = null;
@@ -720,6 +734,10 @@ export class VoiceManager implements AudioTransport {
     adapterCreator: DiscordGatewayAdapterCreator,
     channel?: VoiceChannelTarget,
   ): Promise<boolean> {
+    const inflight = this.joinInFlight;
+    if (inflight && inflight.guildId === guildId && inflight.channelId === channelId) {
+      return inflight.promise;
+    }
     // A scheduled rejoin sets rejoinAttempts; capture it before leave() clears
     // the timer state so the success path can tell playback to resume and a
     // failed attempt keeps backing off instead of retrying every 2s.
@@ -728,6 +746,7 @@ export class VoiceManager implements AudioTransport {
     this.clearRejoin();
     this.leave();
     this.rejoinAttempts = attemptCount;
+    const seq = this.joinSeq;
     this.lastChannelId = channelId;
     this.lastChannelTarget = channel;
     this.daveEncryption = config.voiceDaveEnabled;
@@ -735,10 +754,33 @@ export class VoiceManager implements AudioTransport {
     // A transition pending on the OLD connection says nothing about the new one.
     this.pendingTransitionSince = null;
     this.lastVoiceCloseCode = null;
+    const promise = this.performJoin(seq, guildId, channelId, adapterCreator, channel, recovering);
+    this.joinInFlight = { seq, guildId, channelId, promise };
+    try {
+      return await promise;
+    } finally {
+      if (this.joinInFlight?.seq === seq) this.joinInFlight = null;
+    }
+  }
+
+  /**
+   * Establish one voice session. Every await checks `joinSeq`: a newer join or
+   * an explicit leave invalidates this attempt, and it must not destroy a newer
+   * connection (whose destroy would delete the guild's live adapter entry).
+   */
+  private async performJoin(
+    seq: number,
+    guildId: string,
+    channelId: string,
+    adapterCreator: DiscordGatewayAdapterCreator,
+    channel: VoiceChannelTarget | undefined,
+    recovering: boolean,
+  ): Promise<boolean> {
     // Negotiate the bitrate BEFORE connecting: the encoder is built when the
     // first track starts, and a channel raised afterwards would only take effect
     // for listeners on the next track.
     await this.resolveChannelBitrate(channel);
+    if (this.joinSeq !== seq) return false;
     const connect = (): VoiceConnection => {
       const connection = joinVoiceChannel({
         channelId,
@@ -756,31 +798,52 @@ export class VoiceManager implements AudioTransport {
     };
     const waitForReady = (connection: VoiceConnection): Promise<void> =>
       new Promise((resolve, reject) => {
+        let settled = false;
+        let timer: NodeJS.Timeout | undefined;
+        const cleanup = (): void => {
+          if (timer) clearTimeout(timer);
+          connection.off(VoiceConnectionStatus.Ready, onReady);
+          connection.off(VoiceConnectionStatus.Disconnected, onDisconnected);
+          connection.off(VoiceConnectionStatus.Destroyed, onDestroyed);
+          if (this.cancelJoinWait === cancel) this.cancelJoinWait = null;
+        };
+        const settle = (finish: () => void): void => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          finish();
+        };
+        const onReady = (): void => settle(resolve);
+        const onDisconnected = (): void => {
+          const code = this.lastVoiceCloseCode;
+          settle(() =>
+            reject(
+              new Error(
+                code === 4017 ? VOICE_DAVE_REQUIRED : `Voice connection disconnected${code ? ` (${code})` : ''}.`,
+              ),
+            ),
+          );
+        };
+        const onDestroyed = (): void => settle(() => reject(new Error('Voice connection was destroyed.')));
+        const cancel = (): void => settle(() => reject(new Error('Voice join superseded.')));
+        this.cancelJoinWait = cancel;
+        connection.once(VoiceConnectionStatus.Ready, onReady);
+        connection.once(VoiceConnectionStatus.Disconnected, onDisconnected);
+        connection.once(VoiceConnectionStatus.Destroyed, onDestroyed);
         // Discord's voice gateway can be slow when the machine's DNS/network is
         // flaky. A brief connect blip used to burn all three attempts in ~60s
         // and make the bot leave the channel, so give each attempt a generous
         // window and back off further between them below.
-        const timer = setTimeout(() => {
+        timer = setTimeout(() => {
           // Name the state we were stuck in. A socket closed with 4017 never
           // reaches Disconnected — @discordjs/voice quietly re-signals — so
           // without this the timeout is the only trace and says nothing.
           const close = this.lastVoiceCloseCode === null ? '' : `, last close ${this.lastVoiceCloseCode}`;
-          reject(new Error(`Timed out joining the voice channel (stuck in "${connection.state.status}"${close}).`));
+          settle(() =>
+            reject(new Error(`Timed out joining the voice channel (stuck in "${connection.state.status}"${close}).`)),
+          );
         }, 30_000);
         timer.unref?.();
-        connection.once(VoiceConnectionStatus.Ready, () => {
-          clearTimeout(timer);
-          resolve();
-        });
-        connection.once(VoiceConnectionStatus.Disconnected, () => {
-          clearTimeout(timer);
-          const code = this.lastVoiceCloseCode;
-          reject(
-            new Error(
-              code === 4017 ? VOICE_DAVE_REQUIRED : `Voice connection disconnected${code ? ` (${code})` : ''}.`,
-            ),
-          );
-        });
       });
 
     let connection = connect();
@@ -795,6 +858,8 @@ export class VoiceManager implements AudioTransport {
         await waitForReady(connection);
         break;
       } catch (err) {
+        // Superseded by leave() or another join: leave the new link alone.
+        if (this.joinSeq !== seq) return false;
         // 4017 is a policy rejection, not a blip: retrying just makes the user
         // wait three more minutes for the same answer.
         const fatal = this.lastVoiceCloseCode === 4017;
@@ -825,9 +890,11 @@ export class VoiceManager implements AudioTransport {
           const t = setTimeout(resolve, delay);
           t.unref?.();
         });
+        if (this.joinSeq !== seq) return false;
         connection = connect();
       }
     }
+    if (this.joinSeq !== seq) return false;
 
     this.wireConnection(connection);
 
@@ -836,6 +903,7 @@ export class VoiceManager implements AudioTransport {
     this.armIdleLeave();
     this.startWatchdog();
     await this.waitForAudioReady();
+    if (this.joinSeq !== seq) return false;
     this.armReconnectSupervisor(guildId, channelId, adapterCreator);
     if (recovering) {
       // The link died mid-track and this is the automatic rejoin. Tell playback
@@ -1005,21 +1073,22 @@ export class VoiceManager implements AudioTransport {
             entersState(connection, VoiceConnectionStatus.Connecting, 5_000),
           ]);
         } catch {
+          // A newer join/leave may have replaced this connection while we
+          // waited; destroying the stale one would delete the live adapter.
+          if (this.connection !== connection) return;
           console.warn('[voice] voice connection dropped — reconnecting');
           connection.destroy();
-          if (this.connection === connection) {
-            // Keep lastChannelId (only an explicit leave clears it): the bot
-            // must rejoin on its own. The old code stopped right here, which is
-            // why a dropped link left the room silent until someone pressed
-            // play minutes later.
-            this.connection = null;
-            this.voiceLinkDown = true;
-            this.stopStream();
-            this.player?.stop();
-            this.clearIdleTimer();
-            this.stopReconnectSupervisor();
-            this.scheduleRejoin();
-          }
+          // Keep lastChannelId (only an explicit leave clears it): the bot
+          // must rejoin on its own. The old code stopped right here, which is
+          // why a dropped link left the room silent until someone pressed
+          // play minutes later.
+          this.connection = null;
+          this.voiceLinkDown = true;
+          this.stopStream();
+          this.player?.stop();
+          this.clearIdleTimer();
+          this.stopReconnectSupervisor();
+          this.scheduleRejoin();
         }
       })();
     });
@@ -1274,6 +1343,12 @@ export class VoiceManager implements AudioTransport {
   }
 
   leave(): void {
+    // Invalidate any in-flight join first and wake it if it is waiting on the
+    // voice handshake, so it cannot later destroy the next connection/adapter.
+    this.joinSeq++;
+    this.joinInFlight = null;
+    this.cancelJoinWait?.();
+    this.cancelJoinWait = null;
     this.clearIdleTimer();
     this.clearWatchdog();
     this.stopReconnectSupervisor();

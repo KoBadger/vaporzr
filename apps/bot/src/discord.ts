@@ -689,6 +689,7 @@ const COMMANDS = [
   new SlashCommandBuilder()
     .setName('diag')
     .setDescription('Show bot diagnostics (gateway, voice/DAVE, librespot, sessions)'),
+  new SlashCommandBuilder().setName('health').setDescription('Show bot health and diagnostics (same as /diag)'),
   new SlashCommandBuilder()
     .setName('autoplay')
     .setDescription('Keep the music going after the queue ends (off / basic / smart)')
@@ -5600,6 +5601,7 @@ export class DiscordBot {
       }
 
       case 'diag':
+      case 'health':
         await interaction.reply({ embeds: [this.diagEmbed(interaction.guildId)] });
         break;
 
@@ -7856,7 +7858,8 @@ export class DiscordBot {
           break;
         }
 
-        case 'diag': {
+        case 'diag':
+        case 'health': {
           await message.reply({ embeds: [this.diagEmbed(message.guildId)] });
           break;
         }
@@ -10271,7 +10274,14 @@ export class DiscordBot {
     // "connected" in /diag.
     const ready = !!s?.voice.isConnectionReady();
     const chanId = ready ? s?.voice.getChannelId() : null;
-    const linkNote = s && !ready && s.voice.isJoined() ? ` (link \`${s.voice.connectionStatus()}\`)` : '';
+    const voiceLink = s?.voice.voiceDiagnostics();
+    const lastVoiceEvent = voiceLink?.log.at(-1)?.event;
+    const linkNote =
+      s && !ready && (voiceLink?.status || s.voice.isJoined())
+        ? ` (link \`${voiceLink?.status ?? s.voice.connectionStatus()}\`${
+            lastVoiceEvent ? ` · last \`${lastVoiceEvent.slice(0, 60)}\`` : ''
+          })`
+        : '';
     const voiceLine = ready ? `connected${chanId ? ` · <#${chanId}>` : ''}` : `not connected${linkNote}`;
     const dev = this.bridge.librespot.getDeviceInfo();
     const up = process.uptime();
@@ -16662,7 +16672,7 @@ const HELP_CATEGORIES: Array<{ id: string; emoji: string; name: string; blurb: s
     blurb: 'stats, diagnostics and admin tools',
     lines: [
       '**📊 Information**',
-      '`/diag` `V@diag` — gateway, voice, librespot, bitrate',
+      '`/diag` `/health` `V@diag` `V@health` — gateway, voice link, librespot, bitrate',
       '`/stats` — bot statistics',
       '`/leaderboard` `V@lb` — top DJs and artists',
       '`/wrapped [month]` `V@hrapped` — this server’s month in review',

@@ -91,6 +91,7 @@ export const V_ALIASES: Record<string, string> = {
   timer: 'sleep',
   help: 'help',
   diag: 'diag',
+  health: 'diag',
   servers: 'servers',
   guilds: 'servers',
   privacy: 'privacy',
@@ -180,4 +181,5 @@ export const V_DISPATCH_ALIASES: Record<string, string> = {
   h: 'hal',
   news: 'updates',
   whatsnew: 'updates',
+  health: 'diag',
 };
