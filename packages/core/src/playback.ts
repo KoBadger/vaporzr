@@ -1368,33 +1368,14 @@ export class PlaybackController {
     // the incoming audio drops out mid-blend (heard as a skip).
     let scheduledAt = `${(durMs / 1000).toFixed(1)}s`;
     if (this.trackContentUri === outgoingUri && durMs > 0) {
-      // Anchor the blend to the outgoing PCM frontier rather than to a wall
-      // timer: a live librespot feed can be seconds behind metadata (load
-      // latency / backpressure), and an SFX overlay queued now either started
-      // early or dumped raw over buffered music. `feedOutgoingPcm` mixes it at
-      // the exact frame and fades the outgoing side in the same writer.
-      const overlayFrames = Math.floor(overlay.length / 4);
-      const plannedEnd = Math.max(0, Math.round(durMs * 48));
-      // The feed frontier can already be past the planned blend start when the
-      // wall timer fires (librespot pre-roll/backpressure). Using the planned
-      // start then played only the tail of the overlay - heard as a large skip.
-      // Always give the blend its full length and let the cue own the end.
-      const overlayStartFrame = Math.max(this.trackContentFrame, plannedEnd - overlayFrames);
-      const endFrame = overlayStartFrame + overlayFrames;
-      this.clearOverlayDelay();
-      this.clearOverlayHandoff();
-      this.clearEndTimer();
-      this.contentCue = {
-        uri: outgoingUri,
-        endFrame,
-        overlayStartFrame,
-        overlay,
-        fadeStartFrame: null,
-        fadeMs: 0,
-        ended: false,
-      };
-      this.armOverlayDrain(outgoingUri);
-      scheduledAt = `content frame ${Math.round(overlayStartFrame / 48)}s · ${Math.round(overlayFrames / 48)}s blend`;
+      // Immediate mix-stream overlay. Waiting for the live librespot content
+      // frontier can sit seconds behind metadata under load/backpressure; the
+      // blend then started and sat silent before the handoff. The overlay starts
+      // now, fades the outgoing side, and pendingBridge below covers librespot's
+      // load. armOverlayHandoff is the wall-clock safety guard for a stalled feed.
+      this.voice.queueSfxPcm(overlay, { fadeOutMusic: true });
+      this.armOverlayHandoff(outgoingUri, overlay.length / 192);
+      scheduledAt = `mix-stream overlay ${(overlay.length / 192 / 1000).toFixed(3)}s + bridge`;
     } else if (durMs > 0 && xfadeMs > overlay.length / 192) {
       // Non-native outgoing stream: the wall timer fired at (track end - xfade),
       // but adaptive blends and pads can be shorter. Wait the difference so the
