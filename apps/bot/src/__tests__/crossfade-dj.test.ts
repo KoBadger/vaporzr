@@ -104,6 +104,10 @@ describe('DJ crossfade enhancements (key clash, pre-render, local tempo)', () =>
     // does not leave a pause before the next track.
     expect(internal.pendingBridge?.uri).toBe(next.uri);
     expect(internal.pendingXfadeSeekMs).toBeGreaterThan(0);
+    const xf = controller.crossfadeStatus();
+    expect(xf.phase).toBe('blending');
+    expect(xf.last?.incoming).toBe(next.name);
+    expect(xf.last?.blendMs).toBeGreaterThan(0);
   });
 
   it('still blends when one key is unknown and uses the pre-rendered head without re-decoding', async () => {

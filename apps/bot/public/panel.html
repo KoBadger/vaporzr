@@ -2189,6 +2189,7 @@
         </div>
         <input id="progress" type="range" min="0" max="1000" value="0" step="1" />
         <div id="time"><span id="t-now">0:00</span><span id="t-dur">0:00</span></div>
+        <div id="xfade-status" style="font-size: 11px; color: var(--muted); margin-top: 2px"></div>
         <div id="mix-bar" class="row" style="display: none; margin-top: 8px; flex-wrap: wrap; gap: 6px">
           <span id="mix-badge" style="font-size: 12px; color: var(--accent); font-weight: 600"></span>
           <div id="mix-chips" class="row" style="flex-wrap: wrap; gap: 4px"></div>
@@ -2978,6 +2979,7 @@
           'btn-audio-reset',
           'btn-reset-all',
           'btn-failsafe',
+          'xfade-status',
         ].forEach(function (id) {
           el[id] = $(id);
         });
@@ -3619,6 +3621,29 @@
             el['t-now'].textContent = curTime;
             el['t-dur'].textContent = totTime;
             if (el['mini-time']) el['mini-time'].textContent = curTime + ' / ' + totTime;
+            if (el['xfade-status']) {
+              var xf = state.crossfade;
+              if (!xf || !xf.enabled) el['xfade-status'].textContent = 'Crossfade off';
+              else {
+                var phase = xf.phase || 'idle';
+                var label =
+                  phase === 'blending'
+                    ? 'Crossfade: blending'
+                    : phase === 'bridging'
+                      ? 'Crossfade: bridging Spotify'
+                      : phase === 'handed-over'
+                        ? 'Crossfade: handed over'
+                        : phase === 'fallback'
+                          ? 'Crossfade: clean fade fallback'
+                          : phase === 'armed'
+                            ? 'Crossfade: armed for next track'
+                            : 'Crossfade: ready';
+                var last = xf.last;
+                if (last && last.spotifyLoadMs != null) label += ' · load ' + Math.round(last.spotifyLoadMs) + 'ms';
+                if (last && last.gapMs != null) label += ' · GAP ' + Math.round(last.gapMs) + 'ms';
+                el['xfade-status'].textContent = label;
+              }
+            }
             paintProgress();
             document.querySelector('.hero-card').classList.toggle('paused', !state.playing);
             var mb = el['mini-bar'];
@@ -5367,6 +5392,29 @@
           toast('ok', 'Failsafe restart - rebuilding voice and audio, restarting the track.');
         };
         loadAmok();
+
+        // Build watcher: an old tab is how "the new button isn't there" happens
+        // after a deploy. Reload once when the server build changes.
+        var panelBuild = null;
+        function checkPanelBuild() {
+          fetch('/health', { cache: 'no-store' })
+            .then(function (r) {
+              return r.json();
+            })
+            .then(function (d) {
+              if (!d || !d.build) return;
+              if (!panelBuild) panelBuild = d.build;
+              else if (panelBuild !== d.build) {
+                toast('ok', 'New build deployed - reloading the panel.');
+                setTimeout(function () {
+                  location.reload();
+                }, 1500);
+              }
+            })
+            .catch(function () {});
+        }
+        setTimeout(checkPanelBuild, 3000);
+        setInterval(checkPanelBuild, 60000);
 
         /* ---------- vibes (saved queues) ---------- */
         var vibeXfade = {};

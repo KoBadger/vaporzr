@@ -541,7 +541,7 @@ export class Bridge {
         }
       };
       const onStateChanged = (state: PlaybackState): void => {
-        const enriched = this.withVideo(state);
+        const enriched = { ...this.withVideo(state), crossfade: s.playback.crossfadeStatus() };
         // Keep the bridge's copy current: setTrackVideo() broadcasts lastState
         // when the video lookup lands, and a snapshot from connect time would
         // paint an old position over the live one.
@@ -1157,6 +1157,9 @@ export class Bridge {
         // The queue is preserved (unlike resetAll, which clears it).
         void (async () => {
           const ctx = s.playback.failsafeReset();
+          console.warn(
+            `[failsafe] guild ${s.guildId} source "panel" track "${ctx.track?.name ?? 'none'}" @ ${Math.round(ctx.positionMs / 1000)}s`,
+          );
           this.onFullReset?.(s.guildId, s);
           const rejoined = (await s.voice.hardResetAndRejoin?.().catch(() => false)) ?? false;
           if (ctx.track && rejoined) {
@@ -2458,7 +2461,7 @@ export class Bridge {
     const ew = s.endlessWave;
     const out: OutboundMessage = {
       type: 'snapshot',
-      state: this.withVideo(state),
+      state: { ...this.withVideo(state), crossfade: s.playback.crossfadeStatus() },
       queue,
       voice: {
         joined: s.voice.isJoined(),
