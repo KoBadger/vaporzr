@@ -100,7 +100,9 @@ describe('DJ crossfade enhancements (key clash, pre-render, local tempo)', () =>
 
     expect(voice.queueSfxPcm).toHaveBeenCalledTimes(1);
     expect(voice.queueSfxPcm).toHaveBeenCalledWith(expect.any(Buffer), { fadeOutMusic: true });
-    expect(internal.pendingBridge).toBeNull();
+    // The same decoded head keeps playing past the blend so librespot's load
+    // does not leave a pause before the next track.
+    expect(internal.pendingBridge?.uri).toBe(next.uri);
     expect(internal.pendingXfadeSeekMs).toBeGreaterThan(0);
   });
 

@@ -1152,10 +1152,11 @@ export class PlaybackController {
     const [outMeta, inMeta] = await Promise.all([this.trackAudioMeta(current), this.trackAudioMeta(next)]);
     if (!fresh()) return;
     const ratio = tempoMatchRatio(outMeta.tempo, inMeta.tempo);
-    // Decode only the blend head. The 12 s YouTube bridge is retired: its head
-    // often came from a different video cut than Spotify's master and left a
-    // pre-roll backlog that flushed into the stream as audible lag/jumps.
-    const bridgeMs = 0;
+    // Spotify loads for 1-3 s after the blend ends. Decode an extra tail from
+    // the SAME head so the post-overlay bridge covers that load gap; because it
+    // is contiguous with the overlay (not a second 12 s decode from a different
+    // YouTube cut), it cannot restart or drift the incoming song.
+    const bridgeMs = next.source === 'spotify' && !this.spotifyFallback ? 8_000 : 0;
     const decode = this.voice.decodeHeadPcm(url, xfadeMs + bridgeMs, ratio);
     if (task) {
       task.ratio = ratio;
@@ -1190,7 +1191,7 @@ export class PlaybackController {
     xfadeMs: number,
     durationMs?: number,
   ): Promise<void> {
-    const bridgeMs = 0;
+    const bridgeMs = next.source === 'spotify' && !this.spotifyFallback ? 8_000 : 0;
     if (!outgoingUri) return;
 
     // Keys decide whether an overlap blend sounds harmonic or like a clash.
@@ -1303,9 +1304,19 @@ export class PlaybackController {
     const overlay = built.pcm;
     const consumedNativeMs = handoffOffsetMs(actualBlendMs, padMs, ratio);
     this.pendingXfadeSeekMs = consumedNativeMs;
-    // The blend head played as a mix-stream overlay; start the incoming Spotify track
-    // natively at pendingXfadeSeekMs with no YouTube-head bridge on top.
-    this.pendingBridge = null;
+    // The overlay played the head; librespot still needs 1-3 s to load the same
+    // content. Keep the contiguous tail of the decoded head as a bridge so the
+    // room keeps hearing the incoming song instead of a pause + restart.
+    const bridgeTail = Math.min(head.length - built.bridgeOffsetBytes, Math.max(0, Math.round(bridgeMs * 192)));
+    this.pendingBridge =
+      bridgeMs > 0 && bridgeTail >= PlaybackController.BRIDGE_SLICE_BYTES
+        ? {
+            uri: next.uri,
+            pcm: head.subarray(built.bridgeOffsetBytes, built.bridgeOffsetBytes + bridgeTail),
+            startMs: consumedNativeMs,
+            ratio,
+          }
+        : null;
     // Schedule the overlay against the outgoing track's real PCM content when we
     // can (native Spotify: exact frame; ffmpeg streams: VoiceManager's content
     // clock). A wall-clock timer starts it while librespot/ffmpeg is still

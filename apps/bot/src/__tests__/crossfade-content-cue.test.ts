@@ -89,10 +89,10 @@ describe('native Spotify crossfade content cue', () => {
     internal.preRenderedHead = {
       uri: next.uri,
       xfadeMs: 3000,
-      bridgeMs: 0,
+      bridgeMs: 8000,
       ratio: 1,
       outTempo: null,
-      pcm: Buffer.alloc(3000 * 192, 0x22),
+      pcm: Buffer.alloc(11000 * 192, 0x22),
     };
     internal.beginNativeContent(cur.uri, 177_000);
     await internal.startCrossfade(cur.uri, next, 3000);
@@ -127,10 +127,10 @@ describe('native Spotify crossfade content cue', () => {
     internal.preRenderedHead = {
       uri: next.uri,
       xfadeMs: 3000,
-      bridgeMs: 0,
+      bridgeMs: 8000,
       ratio: 1,
       outTempo: null,
-      pcm: Buffer.alloc(3000 * 192, 0x22),
+      pcm: Buffer.alloc(11000 * 192, 0x22),
     };
     internal.beginNativeContent(cur.uri, 177_000);
     await internal.startCrossfade(cur.uri, next, 3000);
