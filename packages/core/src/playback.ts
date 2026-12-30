@@ -1,4 +1,10 @@
-import { type CommandMessage, type MediaSource, type TrackInfo } from '@vaporzr/shared';
+import {
+  type CommandMessage,
+  type CrossfadePhase,
+  type CrossfadeTelemetry,
+  type MediaSource,
+  type TrackInfo,
+} from '@vaporzr/shared';
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -254,6 +260,20 @@ export class PlaybackController {
   private preRenderGen = 0;
   /** Live crossfade/tail-fade length in ms (0 = off). Set per guild at runtime. */
   private xfadeMs = config.crossfadeOverlap ? config.crossfadeMs : 0;
+  /** Live crossfade phase/telemetry, surfaced in /health and the panel. */
+  private xfadePhase: CrossfadePhase = 'idle';
+  private xfadeLast: CrossfadeTelemetry['last'] = null;
+  private xfadeCounters = {
+    blends: 0,
+    bridges: 0,
+    fallbackFades: 0,
+    bridgeGaps: 0,
+    loadSamples: 0,
+    loadTotalMs: 0,
+    loadMaxMs: 0,
+  };
+  private bridgeStartedAt = 0;
+  private bridgeFirstPcmAt = 0;
   /** Seek offset for the track we crossfaded into; consumed by play(). */
   private pendingXfadeSeekMs = 0;
   /** Offset the CURRENT stream started at (crossfade handoff); 0 for normal starts. */
@@ -1000,10 +1020,16 @@ export class PlaybackController {
     // track has a decodable URL (YouTube/local/etc.); otherwise startCrossfade
     // falls back to a sequential volume fade (Spotifyâ†’Spotify via librespot,
     // which plays one track at a time and has no second stream to blend in).
-    if (!canCrossfade(xfadeMs)) return;
+    if (!canCrossfade(xfadeMs)) {
+      this.xfadePhase = 'idle';
+      return;
+    }
     const snapshot = this.queue.getSnapshot();
     const next = snapshot.tracks[snapshot.currentIndex + 1];
-    if (!next) return;
+    if (!next) {
+      this.xfadePhase = 'idle';
+      return;
+    }
     // Warm the next track's stream NOW â€” minutes ahead of the blend. The blend
     // needs a decodable URL at the very end of this track, but the normal
     // preload only resolves it shortly before it plays, so waiting until the
@@ -1047,6 +1073,7 @@ export class PlaybackController {
       Math.min(plan.waitMs, 6 * 60 * 60 * 1000),
     );
     this.crossfadeTimer.unref?.();
+    this.xfadePhase = 'armed';
     // Render the blend head in the background NOW (minutes ahead of the window)
     // so startCrossfade uses ready PCM instead of waiting on yt-dlp/ffmpeg.
     this.kickPrerenderHead(outgoingUri, next, xfadeMs);
@@ -1156,7 +1183,7 @@ export class PlaybackController {
     // the SAME head so the post-overlay bridge covers that load gap; because it
     // is contiguous with the overlay (not a second 12 s decode from a different
     // YouTube cut), it cannot restart or drift the incoming song.
-    const bridgeMs = next.source === 'spotify' && !this.spotifyFallback ? 8_000 : 0;
+    const bridgeMs = next.source === 'spotify' && !this.spotifyFallback ? PlaybackController.BRIDGE_MAX_MS : 0;
     const decode = this.voice.decodeHeadPcm(url, xfadeMs + bridgeMs, ratio);
     if (task) {
       task.ratio = ratio;
@@ -1191,7 +1218,7 @@ export class PlaybackController {
     xfadeMs: number,
     durationMs?: number,
   ): Promise<void> {
-    const bridgeMs = next.source === 'spotify' && !this.spotifyFallback ? 8_000 : 0;
+    const bridgeMs = next.source === 'spotify' && !this.spotifyFallback ? PlaybackController.BRIDGE_MAX_MS : 0;
     if (!outgoingUri) return;
 
     // Keys decide whether an overlap blend sounds harmonic or like a clash.
@@ -1231,12 +1258,14 @@ export class PlaybackController {
       const known = next.source === 'local' ? next.filePath : this.freshStreamUrl(next.uri);
       if (!known && next.source === 'spotify') {
         console.log(`[playback] crossfade: sequential fade for "${next.name}" (librespot has one stream)`);
+        this.noteCrossfadeFallback('no decodable head', next);
         this.sequentialFade(next, xfadeMs, outgoingUri);
         return;
       }
       const url = await this.resolveBlendUrl(outgoingUri, next);
       if (!url) {
         console.log(`[playback] crossfade: sequential fade for "${next.name}" (no blend stream)`);
+        this.noteCrossfadeFallback('no blend stream', next);
         if (this.queue.getCurrentTrack()?.uri === outgoingUri) {
           this.sequentialFade(next, xfadeMs, outgoingUri);
         }
@@ -1264,6 +1293,7 @@ export class PlaybackController {
     }
     if (!head) {
       console.log(`[playback] crossfade head unavailable — sequential fade for "${next.name}"`);
+      this.noteCrossfadeFallback('head unavailable', next);
       if (this.queue.getCurrentTrack()?.uri === outgoingUri) {
         this.sequentialFade(next, xfadeMs, outgoingUri);
       }
@@ -1317,6 +1347,20 @@ export class PlaybackController {
             ratio,
           }
         : null;
+    this.xfadePhase = 'blending';
+    this.xfadeCounters.blends++;
+    this.xfadeLast = {
+      at: Date.now(),
+      outgoing: currentTrack?.name ?? null,
+      incoming: next.name,
+      blendMs: actualBlendMs,
+      bridgeMs: this.pendingBridge ? Math.round(this.pendingBridge.pcm.length / 192) : 0,
+      fallback: null,
+      spotifyLoadMs: null,
+      alignmentMs: null,
+      gapMs: null,
+      completed: false,
+    };
     // Schedule the overlay against the outgoing track's real PCM content when we
     // can (native Spotify: exact frame; ffmpeg streams: VoiceManager's content
     // clock). A wall-clock timer starts it while librespot/ffmpeg is still
@@ -1643,6 +1687,11 @@ export class PlaybackController {
     this.bridgeAlignInconclusiveLogged = false;
     this.bridgeSpotifyQueue = [];
     this.bridgeSpotifyBytes = 0;
+    this.bridgeStartedAt = Date.now();
+    this.bridgeFirstPcmAt = 0;
+    this.xfadePhase = 'bridging';
+    this.xfadeCounters.bridges++;
+    if (this.xfadeLast) this.xfadeLast.bridgeMs = Math.round(pb.pcm.length / 192);
     const t = setInterval(() => this.bridgeTick(), 20);
     t.unref?.();
     this.bridgeTimer = t;
@@ -1665,6 +1714,14 @@ export class PlaybackController {
     // already covers this moment, so drop it instead of queuing it as the new
     // track's head.
     if (!this.bridgeArmed) return true;
+    if (this.bridgeFirstPcmAt === 0) {
+      this.bridgeFirstPcmAt = Date.now();
+      const loadMs = Math.max(0, this.bridgeFirstPcmAt - this.bridgeStartedAt);
+      this.xfadeCounters.loadSamples++;
+      this.xfadeCounters.loadTotalMs += loadMs;
+      this.xfadeCounters.loadMaxMs = Math.max(this.xfadeCounters.loadMaxMs, loadMs);
+      if (this.xfadeLast) this.xfadeLast.spotifyLoadMs = loadMs;
+    }
     const frames = Math.floor(d.length / 4);
     if (frames === 0) return true;
     const chunk = d.subarray(0, frames * 4);
@@ -1743,6 +1800,32 @@ export class PlaybackController {
 
   /** Stop the bridge after flushing any Spotify PCM already queued for it. */
   private finishBridgeHandover(): void {
+    // Hard gap guard: the bridge ran out before Spotify produced ANY audio.
+    // Do not sit in silence waiting for a dead load - count it and carry the
+    // song on the YouTube match from the bridge frontier instead.
+    if (this.bridgeFirstPcmAt === 0 && this.bridgeSpotifyBytes === 0) {
+      const frontier = this.bridgeFrontierMs();
+      const gapMs = Math.max(0, Date.now() - this.bridgeStartedAt);
+      this.xfadeCounters.bridgeGaps++;
+      this.xfadePhase = 'fallback';
+      if (this.xfadeLast) {
+        this.xfadeLast.fallback = 'bridge ran dry';
+        this.xfadeLast.gapMs = gapMs;
+        this.xfadeLast.completed = false;
+      }
+      const cur = this.queue.getCurrentTrack();
+      this.stopBridge();
+      console.warn(
+        `[playback] crossfade bridge ran ${Math.round(gapMs / 1000)}s without Spotify audio - ` +
+          `falling back to YouTube at ${Math.round(frontier / 1000)}s`,
+      );
+      if (cur && (cur.source ?? 'spotify') === 'spotify' && this.queue.getState().playing) {
+        void this.playYoutubeFallback(cur, this.playGeneration, frontier).catch((err) => {
+          console.warn(`[playback] gap-guard fallback failed: ${err instanceof Error ? err.message : err}`);
+        });
+      }
+      return;
+    }
     if (!this.bridgeAlignMeasured) this.measureBridgeAlignment(true);
     const frontier = this.bridgeFrontierMs();
     if (this.bridgeSpotifyBaseMs < frontier) {
@@ -1770,6 +1853,8 @@ export class PlaybackController {
       if (!this.voice.feedPcm(buf)) full = true;
     }
     this.stopBridge();
+    this.xfadePhase = 'handed-over';
+    if (this.xfadeLast) this.xfadeLast.completed = true;
     if (full && this.resampler?.stdout && !this.resampler.stdout.isPaused()) {
       this.voice.setFeedBackpressured?.(true);
       this.resampler.stdout.pause();
@@ -1933,6 +2018,7 @@ export class PlaybackController {
     if (chosen) {
       this.bridgeAlignMeasured = true;
       this.bridgeAlignOffsetMs = chosen.delta;
+      if (this.xfadeLast) this.xfadeLast.alignmentMs = chosen.delta;
       this.bridgeSpotifyBaseMs += chosen.delta;
       this.bridgeSpotifyInputEndMs += chosen.delta;
       console.log(
@@ -5003,6 +5089,43 @@ export class PlaybackController {
     }
   }
 
+  /** Live crossfade state and cumulative transition health, for /health + panel. */
+  crossfadeStatus(): CrossfadeTelemetry {
+    const c = this.xfadeCounters;
+    return {
+      enabled: this.xfadeMs > 0,
+      xfadeMs: this.xfadeMs,
+      phase: this.xfadePhase,
+      last: this.xfadeLast ? { ...this.xfadeLast } : null,
+      counters: {
+        blends: c.blends,
+        bridges: c.bridges,
+        fallbackFades: c.fallbackFades,
+        bridgeGaps: c.bridgeGaps,
+        loadSamples: c.loadSamples,
+        loadAvgMs: c.loadSamples > 0 ? Math.round(c.loadTotalMs / c.loadSamples) : null,
+        loadMaxMs: c.loadMaxMs > 0 ? c.loadMaxMs : null,
+      },
+    };
+  }
+
+  private noteCrossfadeFallback(reason: string, next?: TrackInfo): void {
+    this.xfadePhase = 'fallback';
+    this.xfadeCounters.fallbackFades++;
+    this.xfadeLast = {
+      at: Date.now(),
+      outgoing: this.queue.getCurrentTrack()?.name ?? null,
+      incoming: next?.name ?? null,
+      blendMs: 0,
+      bridgeMs: 0,
+      fallback: reason,
+      spotifyLoadMs: null,
+      alignmentMs: null,
+      gapMs: null,
+      completed: false,
+    };
+  }
+
   /** Current session tempo factor (1 = normal; 1.25 = Nightcore; 0.85 = slowed). */
   getSpeed(): number {
     return this.speedFactor;
@@ -5130,6 +5253,9 @@ export class PlaybackController {
 
   /** Stop everything (queue cleared). */
   stopAll(): void {
+    this.xfadePhase = 'idle';
+    this.bridgeStartedAt = 0;
+    this.bridgeFirstPcmAt = 0;
     this.resumeOnReconnect = false;
     this.pausedByUser = false;
     this.stopBridge();

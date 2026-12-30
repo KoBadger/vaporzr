@@ -639,6 +639,30 @@ describe('Spotify feed supervisor', () => {
     expect((b as unknown as { kill: ReturnType<typeof vi.fn> }).kill).toHaveBeenCalled();
   });
 
+  it('crossfade gap guard falls back instead of leaving silence when the bridge runs dry', () => {
+    const { controller, queue } = build({});
+    const track = queue.getCurrentTrack()!;
+    const internal = controller as unknown as {
+      pendingBridge: { uri: string; pcm: Buffer; startMs: number; ratio: number } | null;
+      startBridgeFor(t: TrackInfo): void;
+      finishBridgeHandover(): void;
+      playYoutubeFallback(...args: unknown[]): Promise<void>;
+    };
+    const fallback = vi.spyOn(internal, 'playYoutubeFallback').mockResolvedValue(undefined);
+    internal.pendingBridge = { uri: track.uri, pcm: Buffer.alloc(60 * 3840), startMs: 0, ratio: 1 };
+    internal.startBridgeFor(track);
+
+    // Bridge finished without a single Spotify chunk: the guard must carry the
+    // song on YouTube rather than returning to silence.
+    internal.finishBridgeHandover();
+
+    expect(fallback).toHaveBeenCalled();
+    const xf = controller.crossfadeStatus();
+    expect(xf.phase).toBe('fallback');
+    expect(xf.counters.bridgeGaps).toBe(1);
+    expect(xf.last?.gapMs).not.toBeNull();
+  });
+
   it('crossfade bridge: keeps playing the incoming head until Spotify PCM arrives', () => {
     const { controller, queue, voice } = build({});
     const internal = controller as unknown as {

@@ -216,3 +216,24 @@ describe('adaptiveCrossfadeMs', () => {
     expect(adaptiveCrossfadeMs(0, null, null).ms).toBe(0);
   });
 });
+
+describe('audio-level transition continuity', () => {
+  it('keeps constant energy through an equal-power blend (no dip/hole)', () => {
+    // Constant-amplitude stereo sources make cancellation impossible, so any
+    // dip in the summed output is the crossfade curve itself.
+    const frames = 48_000; // 1 s
+    const a = Buffer.alloc(frames * 4);
+    const b = Buffer.alloc(frames * 4);
+    for (let i = 0; i < frames; i++) {
+      a.writeInt16LE(8000, i * 4);
+      a.writeInt16LE(8000, i * 4 + 2);
+      b.writeInt16LE(8000, i * 4);
+      b.writeInt16LE(8000, i * 4 + 2);
+    }
+    const out = crossfadePcm(a, b, frames);
+    let min = Infinity;
+    for (let f = 0; f < frames; f++) min = Math.min(min, out.readInt16LE(f * 4));
+    // cos+sin at the midpoint is sqrt(2)/2 of each source: ~5657, never a hole.
+    expect(min).toBeGreaterThan(5500);
+  });
+});

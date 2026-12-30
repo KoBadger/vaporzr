@@ -137,6 +137,19 @@ jobs:
             SHA="${{ steps.sha.outputs.sha || env.DEPLOY_SHA }}"
             echo "Deploying ${{ env.IMAGE }}:$SHA"
             echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
+            # Discord token preflight: an invalid/revoked token used to be found
+            # only AFTER the old container was removed, taking production down.
+            # Verify the credential before pruning/pulling or touching vaporzr.
+            DISCORD_TOKEN_VALUE=$(sed -n 's/^DISCORD_TOKEN=//p' /opt/vaporzr/.env | head -n1 | tr -d '\r')
+            if [ -z "$DISCORD_TOKEN_VALUE" ]; then
+              echo "ERROR: DISCORD_TOKEN is missing from /opt/vaporzr/.env. Nothing was changed."; exit 1
+            fi
+            TOKEN_CODE=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 15 \
+              -H "Authorization: Bot $DISCORD_TOKEN_VALUE" https://discord.com/api/v10/users/@me || echo 000)
+            if [ "$TOKEN_CODE" != "200" ]; then
+              echo "ERROR: Discord token preflight failed (HTTP $TOKEN_CODE). Nothing was changed."; exit 1
+            fi
+            echo "Discord token preflight OK"
             # Free space BEFORE pulling. A layer extraction that runs out of disk
             # fails the whole pull ("no space left on device" while unpacking), and
             # pruning afterwards is too late. Nothing here can remove the image the

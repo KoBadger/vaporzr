@@ -5609,7 +5609,7 @@ export class DiscordBot {
         break;
 
       case 'failsafe': {
-        const ok = await this.runFailsafeRestart(s);
+        const ok = await this.runFailsafeRestart(s, `/failsafe by ${interaction.user.username}`);
         await interaction.reply({
           content: ok
             ? 'Failsafe restart done - voice rebuilt, playback restarted where it stopped.'
@@ -5944,7 +5944,7 @@ export class DiscordBot {
             break;
           }
           if (/^(restart|failsafe|fix|reset)$/i.test((args || '').trim())) {
-            const ok = await this.runFailsafeRestart(s);
+            const ok = await this.runFailsafeRestart(s, `V@${cmd} ${args}`.trim());
             await message.reply(
               ok
                 ? 'Failsafe restart done - voice rebuilt, playback restarted where it stopped.'
@@ -7703,7 +7703,7 @@ export class DiscordBot {
 
         case 'failsafe': {
           if (!canUse('failsafe')) return void (await deny());
-          const ok = await this.runFailsafeRestart(s);
+          const ok = await this.runFailsafeRestart(s, `V@failsafe by ${message.author.username}`);
           await message.reply(
             ok
               ? 'Failsafe restart done - voice rebuilt, playback restarted where it stopped.'
@@ -10294,9 +10294,12 @@ export class DiscordBot {
    * voice link from scratch, then restart the saved track in place. Returns
    * true when the link rejoined (and playback restarted).
    */
-  private async runFailsafeRestart(s: Session): Promise<boolean> {
+  private async runFailsafeRestart(s: Session, source = 'command'): Promise<boolean> {
     const ctx = s.playback.failsafeReset();
     const gid = s.guildId;
+    console.warn(
+      `[failsafe] guild ${gid} source "${source}" track "${ctx.track?.name ?? 'none'}" @ ${Math.round(ctx.positionMs / 1000)}s`,
+    );
     this.cancelSleepTimer(gid);
     if (this.moodFlowOn.has(gid)) this.setMoodFlow(s, false);
     this.setAutoplayMode(s, 'off');

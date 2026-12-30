@@ -491,6 +491,16 @@ export function startServer(sessions: SessionManager, perms: PermissionsManager)
           // Summed over every guild session: each has its own VoiceManager, so
           // reading one host made the counters look dead while logs showed opens.
           daveGate: daveGateAgg,
+          // Crossfade transition health: last blend/bridge, measured Spotify load,
+          // alignment correction and any bridge-gap fallback. Counters are
+          // cumulative, so a rising bridgeGaps is the signal to investigate.
+          crossfade: (() => {
+            try {
+              return audioHost?.playback.crossfadeStatus() ?? null;
+            } catch {
+              return null;
+            }
+          })(),
           // Tripwires: Uptime Kuma can monitor `"tripwires":{"ok":true}` as a
           // keyword check; the bot also self-checks these every 30 s below.
           tripwires: {

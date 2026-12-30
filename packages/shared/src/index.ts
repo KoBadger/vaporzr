@@ -51,6 +51,35 @@ export interface ActiveMixState {
   options: Array<{ value: string; label: string }>;
 }
 
+export type CrossfadePhase = 'idle' | 'armed' | 'blending' | 'bridging' | 'handed-over' | 'fallback';
+
+export interface CrossfadeTelemetry {
+  enabled: boolean;
+  xfadeMs: number;
+  phase: CrossfadePhase;
+  last: {
+    at: number;
+    outgoing: string | null;
+    incoming: string | null;
+    blendMs: number;
+    bridgeMs: number;
+    fallback: string | null;
+    spotifyLoadMs: number | null;
+    alignmentMs: number | null;
+    gapMs: number | null;
+    completed: boolean;
+  } | null;
+  counters: {
+    blends: number;
+    bridges: number;
+    fallbackFades: number;
+    bridgeGaps: number;
+    loadSamples: number;
+    loadAvgMs: number | null;
+    loadMaxMs: number | null;
+  };
+}
+
 export interface PlaybackState {
   /** Present while a V@mix session's tracks are current or upcoming. */
   activeMix?: ActiveMixState | null;
@@ -84,6 +113,8 @@ export interface PlaybackState {
   loudnorm?: boolean;
   source?: MediaSource;
   updatedAt: number;
+  /** Live crossfade transition status/telemetry (filled by the bridge). */
+  crossfade?: CrossfadeTelemetry | null;
 }
 
 export interface QueueSnapshot {
