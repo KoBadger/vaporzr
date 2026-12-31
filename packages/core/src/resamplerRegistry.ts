@@ -29,8 +29,8 @@ function detachPipe(pipe: unknown): void {
   }
 }
 
-/** Kill every live resampler except `keep`. Returns how many were killed. */
-export function killStaleResamplers(keep: ChildProcess): number {
+/** Kill every live resampler except `keep` (pass null to kill all). Returns how many were killed. */
+export function killStaleResamplers(keep: ChildProcess | null): number {
   let killed = 0;
   for (const proc of live) {
     if (proc === keep) continue;
