@@ -611,6 +611,14 @@ export class PlaybackController {
     this.voice.setOnStreamRefused((detail) => {
       const track = this.queue.getCurrentTrack();
       console.warn(`[playback] stream refused for "${track?.name ?? 'unknown track'}" (${detail})`);
+      // googlevideo URLs are bound to the proxy exit that minted them. A 403 at
+      // byte 0 means the cached URL is dead (or its exit rotated); dropping it
+      // here lets the next play/resolve mint a fresh URL instead of replaying
+      // the same refused stream forever.
+      if (track?.uri) {
+        this.streamCache.delete(track.uri);
+        this.streamCacheAt.delete(track.uri);
+      }
       if (this.onStreamRefused) this.onStreamRefused(detail, track?.name);
     });
     if (typeof this.voice.setOnAudioBad === 'function') {
@@ -3198,12 +3206,17 @@ export class PlaybackController {
    * mid-track stream failure used to refresh once, hit the wall, and kill the
    * song; retrying the refresh keeps the track alive.
    */
-  private async refreshYoutubeUrl(videoId: string): Promise<string> {
+  private async refreshYoutubeUrl(videoId: string, cacheUri?: string): Promise<string> {
     let lastErr: unknown;
     for (let i = 0; i < 3; i++) {
       try {
         const v = await resolveYoutubeVideo(videoId);
-        if (v.streamUrl) return v.streamUrl;
+        if (v.streamUrl) {
+          // Publish the re-minted URL so a later user play (or crossfade head
+          // pre-render) does not pick the refused URL back out of streamCache.
+          if (cacheUri) this.cacheSet(cacheUri, v);
+          return v.streamUrl;
+        }
       } catch (err) {
         lastErr = err;
       }
@@ -3260,7 +3273,7 @@ export class PlaybackController {
         volume: this.queue.getState().volume,
         onEnd: this.serverStreamOnEnd(),
         retries: 4,
-        refreshUrl: () => this.refreshYoutubeUrl(video.videoId),
+        refreshUrl: () => this.refreshYoutubeUrl(video.videoId, current.uri),
       });
       this.scheduleEnd(video.durationMs, this.currentStartOffsetMs);
       this.schedulePreload(video.durationMs, this.currentStartOffsetMs);
