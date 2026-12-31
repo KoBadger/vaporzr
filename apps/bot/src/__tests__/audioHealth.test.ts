@@ -182,12 +182,15 @@ describe('PcmIntegrityMonitor.feed verdicts (mix-stream gate)', () => {
     // 250 ms), so the first is passed through while it is still counted.
     expect(monitor.feed(makeWhiteNoise(250))).toBe('good');
     expect(bad).toBe(1);
-    // Two in a row is a real stall: from here the gate silences it.
+    // Two in a row is a real stall: from here the gate silences it, and stays
+    // latched until TWO consecutive good windows (hysteresis): the first good
+    // window is still gated so alternating garbage/music cannot leak every
+    // other bad slice as white noise over the song (2026-12-31).
     expect(monitor.feed(makeWhiteNoise(250))).toBe('noise');
     expect(bad).toBe(2);
-    expect(monitor.feed(makeSineTone(440, 250))).toBe('good');
+    expect(monitor.feed(makeSineTone(440, 250))).toBe('noise');
     expect(monitor.feed(makeSilence(250))).toBe('good');
-    // Music breaks the streak, so the next noisy window starts over as good.
+    // Released: the next noisy window starts over as a single pass-through.
     expect(monitor.feed(makeWhiteNoise(250))).toBe('good');
     expect(bad).toBe(3);
     expect(good).toBe(2);
@@ -241,14 +244,30 @@ describe('PcmIntegrityMonitor.feed verdicts (mix-stream gate)', () => {
     const monitor = new PcmIntegrityMonitor({});
     const music = makeSineTone(440, 250);
     const noise = makeWhiteNoise(250);
-    // music, noise (streak 1: passes), noise (streak 2: silenced), music again
-    const mixed = Buffer.concat([music, noise, noise, music]);
+    // music, noise (streak 1: passes), noise (streak 2: silenced + latched),
+    // music (first good while latched: still silenced), music (releases)
+    const mixed = Buffer.concat([music, noise, noise, music, music]);
     const out = monitor.feedToBuffer(mixed);
     expect(out.length).toBe(mixed.length);
     expect(out.subarray(0, music.length).equals(music)).toBe(true);
     expect(out.subarray(music.length, music.length * 2).equals(noise)).toBe(true);
     expect(out.subarray(music.length * 2, music.length * 3).every((byte) => byte === 0)).toBe(true);
-    expect(out.subarray(music.length * 3).equals(music)).toBe(true);
+    expect(out.subarray(music.length * 3, music.length * 4).every((byte) => byte === 0)).toBe(true);
+    expect(out.subarray(music.length * 4).equals(music)).toBe(true);
+  });
+
+  it('keeps alternating garbage gated instead of leaking white noise between good slices', () => {
+    const monitor = new PcmIntegrityMonitor({});
+    const verdicts = [
+      monitor.feed(makeWhiteNoise(250)), // streak 1: passes once
+      monitor.feed(makeWhiteNoise(250)), // streak 2: latched
+      monitor.feed(makeSineTone(440, 250)), // first good while latched: gated
+      monitor.feed(makeWhiteNoise(250)), // garbage again: gated (no leak)
+      monitor.feed(makeWhiteNoise(250)), // gated
+      monitor.feed(makeSineTone(440, 250)), // first good: gated
+      monitor.feed(makeSineTone(440, 250)), // second good: released
+    ];
+    expect(verdicts).toEqual(['good', 'noise', 'noise', 'noise', 'noise', 'noise', 'good']);
   });
 
   it('leaves loud stereo music untouched however bright it measures', () => {
