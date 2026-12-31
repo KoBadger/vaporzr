@@ -632,6 +632,38 @@ export function titleMentionsCooldownArtist(state: EndlessWaveState, name: strin
   return cooldown.some((a) => a.length >= 3 && norm.includes(a));
 }
 
+/**
+ * Hard viability guard for picks from sources that never went through
+ * pickNextTrack's filter chain — notably the AI curator in discord.ts, whose
+ * picks used to be checked only for exact duplicates. An off-vibe AI pick
+ * (a just-played artist, a remix of a played song, a 40-minute set) read to
+ * listeners as "one very off song". Same rules as the smart picker, minus the
+ * queue-name checks (the caller still applies filterNew).
+ */
+export function aiPickViable(
+  state: EndlessWaveState,
+  track: { uri: string; name: string; artists?: string[]; durationMs?: number },
+): boolean {
+  if (!track?.name?.trim()) return false;
+  if (
+    isLongFormMix({
+      uri: track.uri,
+      name: track.name,
+      artists: track.artists ?? [],
+      album: '',
+      durationMs: track.durationMs ?? 0,
+      source: 'spotify',
+    })
+  )
+    return false;
+  if (isDuplicate(state, track.uri)) return false;
+  if (isRemixOrCover(state, track.name, track.artists)) return false;
+  const mainArtist = track.artists?.[0] ?? '';
+  if (mainArtist && isArtistOnCooldown(state, mainArtist)) return false;
+  if (titleMentionsCooldownArtist(state, track.name)) return false;
+  return true;
+}
+
 /** EW should queue songs — not radio sets/mixes/full albums, and not the
  *  talk-y uploads YouTube surfaces when it can't find the track (album reviews,
  *  reactions, interviews, top-N lists). */

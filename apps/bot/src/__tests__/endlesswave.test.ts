@@ -83,6 +83,7 @@ import {
   serializeState,
   restoreState,
   COSINE_HISTORY_MAX,
+  aiPickViable,
 } from '@vaporzr/core/endlesswave';
 import type { EndlessWaveState } from '@vaporzr/core/endlesswave';
 import type { AudioFeatures, ResolvedTrack } from '@vaporzr/core/spotify';
@@ -1304,5 +1305,23 @@ describe('isLongFormMix', () => {
   it('leaves normal songs alone', () => {
     expect(isLongFormMix(t('Modest Mouse - Float On (Official Music Video)'))).toBe(false);
     expect(isLongFormMix(t('Broken Social Scene - Anthems For A Seventeen Year Old Girl'))).toBe(false);
+  });
+});
+
+describe('aiPickViable (AI curator guard)', () => {
+  const base = { uri: 'spotify:track:new1', name: 'Fresh Song', artists: ['New Artist'], durationMs: 200_000 };
+
+  it('accepts a clean new track', () => {
+    const s = stateWithHistory(2);
+    expect(aiPickViable(s, base)).toBe(true);
+  });
+
+  it('rejects duplicates, remixes, cooldown artists and long-form sets', () => {
+    const s = stateWithHistory(3);
+    expect(aiPickViable(s, { ...base, uri: 'spotify:track:0' })).toBe(false);
+    expect(aiPickViable(s, { ...base, name: 'Track 0 (Remix)', artists: ['Someone Else'] })).toBe(false);
+    expect(aiPickViable(s, { ...base, artists: ['Artist 2'] })).toBe(false);
+    expect(aiPickViable(s, { ...base, name: 'Essential Mix 2024' })).toBe(false);
+    expect(aiPickViable(s, { ...base, name: 'Big Set', durationMs: 45 * 60_000 })).toBe(false);
   });
 });
