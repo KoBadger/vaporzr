@@ -276,6 +276,8 @@ export class VoiceManager implements AudioTransport {
   /** Crossfade overlay: fade outgoing music from full gain to silence across this many frames. */
   private sfxFadeOutFrames = 0;
   private sfxFadeOutDone = 0;
+  /** The fade-out overlay finished; keep music at zero until the next stream/handoff. */
+  private sfxFadeHeld = false;
   /** Bumped whenever a stream is replaced so stale ffmpeg onEnd callbacks no-op. */
   private streamToken = 0;
   private streamStartTime = 0;
@@ -1024,6 +1026,7 @@ export class VoiceManager implements AudioTransport {
     this.sfxBuffer = null;
     this.sfxFadeOutFrames = 0;
     this.sfxFadeOutDone = 0;
+    this.sfxFadeHeld = false;
     this.leave();
     if (!guildId || !adapter || !channelId) {
       console.warn('[voice] failsafe reset - no channel remembered, staying out of voice');
@@ -1324,6 +1327,7 @@ export class VoiceManager implements AudioTransport {
   clearSfxOverlay(): void {
     this.sfxFadeOutFrames = 0;
     this.sfxFadeOutDone = 0;
+    this.sfxFadeHeld = false;
     if (!this.sfxBuffer) return;
     this.sfxBuffer = null;
     this.applyVolumeToResource();
@@ -1958,6 +1962,7 @@ export class VoiceManager implements AudioTransport {
     if (!this.player || data.length === 0) return;
     const armFade = (): void => {
       if (!opts?.fadeOutMusic) return;
+      this.sfxFadeHeld = false;
       this.sfxFadeOutFrames = Math.max(1, Math.floor(data.length / 4));
       this.sfxFadeOutDone = 0;
     };
@@ -1995,6 +2000,7 @@ export class VoiceManager implements AudioTransport {
       this.sfxBuffer = null;
       this.sfxFadeOutFrames = 0;
       this.sfxFadeOutDone = 0;
+      this.sfxFadeHeld = false;
       this.stream.write(data);
       return;
     }
@@ -2016,6 +2022,7 @@ export class VoiceManager implements AudioTransport {
     this.sfxBuffer = null;
     this.sfxFadeOutFrames = 0;
     this.sfxFadeOutDone = 0;
+    this.sfxFadeHeld = false;
     const standalone = Readable.from(data);
     const res = this.makeResource(standalone);
     res.volume?.setVolume(this.volumePercent / 100);
@@ -2031,6 +2038,7 @@ export class VoiceManager implements AudioTransport {
     const sfx = this.sfxBuffer;
     if (!sfx || sfx.length === 0) {
       this.sfxBuffer = null;
+      if (this.sfxFadeHeld) return Buffer.alloc(chunk.length);
       this.sfxFadeOutFrames = 0;
       this.sfxFadeOutDone = 0;
       return chunk;
@@ -2056,7 +2064,11 @@ export class VoiceManager implements AudioTransport {
     }
     if (fadeFrames > 0) this.sfxFadeOutDone += Math.floor(mixSamples / 2);
     if (mixSamples * 2 < chunk.length) {
-      if (musicScale < 1) {
+      if (fadeFrames > 0) {
+        // The fade reached zero at the overlay end: keep the rest of this
+        // chunk silent too instead of leaking outgoing music back at full gain.
+        out.fill(0, mixSamples * 2, chunk.length - (chunk.length % 2));
+      } else if (musicScale < 1) {
         const totalSamples = Math.floor(chunk.length / 2);
         for (let i = mixSamples; i < totalSamples; i++) {
           out.writeInt16LE(Math.round(chunk.readInt16LE(i * 2) * musicScale), i * 2);
@@ -2066,10 +2078,12 @@ export class VoiceManager implements AudioTransport {
       }
     }
     // allocUnsafe leaves any byte the loops above did not touch as garbage; an
-    // odd trailing byte shipped to the encoder is an audible click. Copy it.
-    if (chunk.length % 2 !== 0) out[chunk.length - 1] = chunk[chunk.length - 1];
+    // odd trailing byte shipped to the encoder is an audible click. Copy it
+    // (or zero it when the fade is holding silence).
+    if (chunk.length % 2 !== 0) out[chunk.length - 1] = fadeFrames > 0 ? 0 : chunk[chunk.length - 1];
     this.sfxBuffer = sfx.length > mixSamples * 2 ? sfx.subarray(mixSamples * 2) : null;
     if (!this.sfxBuffer) {
+      if (fadeFrames > 0) this.sfxFadeHeld = true;
       this.sfxFadeOutFrames = 0;
       this.sfxFadeOutDone = 0;
       this.applyVolumeToResource();
@@ -3323,6 +3337,7 @@ export class VoiceManager implements AudioTransport {
     this.sfxBuffer = null;
     this.sfxFadeOutFrames = 0;
     this.sfxFadeOutDone = 0;
+    this.sfxFadeHeld = false;
     this.clearKeepAlive();
     this.feedBackpressured = false;
     if (this.player && this.player.state.status !== AudioPlayerStatus.Idle) {

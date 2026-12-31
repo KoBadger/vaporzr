@@ -463,6 +463,36 @@ describe('Spotify feed supervisor', () => {
     expect(rearm).not.toHaveBeenCalled();
   });
 
+  it('hands off only after the crossfade overlay drains, stopping the old stream first', async () => {
+    const { controller, queue, voice } = build({});
+    const internal = controller as unknown as {
+      armOverlayHandoff(uri: string, overlayMs: number): void;
+    };
+    const voiceExtra = voice as unknown as { getSfxOverlayRemainingMs: () => number };
+    let remaining = 1920;
+    voiceExtra.getSfxOverlayRemainingMs = () => remaining;
+    const play = vi.spyOn(PlaybackController.prototype, 'play').mockResolvedValue(undefined);
+    const stopOrder: string[] = [];
+    vi.mocked(voice.stopStream).mockImplementation(() => stopOrder.push('stop'));
+    play.mockImplementation(async () => {
+      stopOrder.push('play');
+    });
+
+    internal.armOverlayHandoff(queue.getCurrentTrack()!.uri, 100);
+    await vi.advanceTimersByTimeAsync(300);
+    // Overlay still draining: do NOT advance early while the fade is still running.
+    expect(queue.getSnapshot().currentIndex).toBe(0);
+    expect(voice.stopStream).not.toHaveBeenCalled();
+
+    remaining = 0;
+    await vi.advanceTimersByTimeAsync(100);
+    expect(voice.stopStream).toHaveBeenCalled();
+    expect(queue.getSnapshot().currentIndex).toBe(1);
+    expect(play).toHaveBeenCalled();
+    expect(stopOrder.indexOf('stop')).toBeLessThan(stopOrder.indexOf('play'));
+    play.mockRestore();
+  });
+
   it('resetEverything stops playback and puts audio modes back to normal', () => {
     const { controller, queue, voice } = build({});
     const internal = controller as unknown as {
