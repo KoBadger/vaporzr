@@ -2256,7 +2256,7 @@ export class PlaybackController {
     if (this.contentCue?.uri === outgoingUri) this.contentCue = null;
     this.trackContentUri = null;
     this.overlayHandoffUri = outgoingUri;
-    let deadline = Date.now() + overlayMs + 1_200;
+    let deadline = Date.now() + overlayMs + 1_500;
     const check = (): void => {
       if (this.overlayHandoffUri !== outgoingUri) return;
       const st = this.queue.getState();
@@ -2265,25 +2265,32 @@ export class PlaybackController {
         return;
       }
       if (this.voice.isPaused?.()) {
-        deadline = Date.now() + 1_200;
+        deadline = Date.now() + 1_500;
         this.overlayHandoffTimer = setTimeout(check, 200);
         this.overlayHandoffTimer.unref?.();
         return;
       }
       const remainingSfx = this.voice.getSfxOverlayRemainingMs?.() ?? 0;
-      // Hand over with ~0.9 s of blend head still sounding so librespot's ~1 s load
-      // overlaps the end of the blend instead of leaving a silent pause.
-      if (remainingSfx <= 900 || Date.now() >= deadline) {
+      // Hand over exactly when the blend overlay has drained (the outgoing side
+      // is at zero by then). The fresh stream starts on the next play(), and
+      // the same-head bridge covers Spotify's load - so the old track can never
+      // come back before the new one starts. The wall deadline is a safety net
+      // for a stalled/cleared feed.
+      if (remainingSfx <= 0 || Date.now() >= deadline) {
         this.clearOverlayHandoff();
         this.contentCue = null;
         this.trackContentUri = null;
+        // Drop the old stream/held-silence state before advancing. Otherwise a
+        // Spotify->Spotify handoff reuses the muted stream and the old tail
+        // either leaks back or mutes the bridge.
+        this.voice.stopStream();
         this.onTrackMaybeEnded();
         return;
       }
-      this.overlayHandoffTimer = setTimeout(check, Math.min(200, Math.max(40, remainingSfx - 120)));
+      this.overlayHandoffTimer = setTimeout(check, 40);
       this.overlayHandoffTimer.unref?.();
     };
-    this.overlayHandoffTimer = setTimeout(check, Math.max(40, overlayMs - 1_100));
+    this.overlayHandoffTimer = setTimeout(check, Math.max(40, overlayMs - 400));
     this.overlayHandoffTimer.unref?.();
   }
 
