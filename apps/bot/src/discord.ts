@@ -1179,7 +1179,7 @@ export class DiscordBot {
   /** guildId -> active AI steering / harmonic arc directive for Endless Wave (`v@h wave ...`). */
   private ewSteerPrompt = new Map<string, string>();
   /** guildId -> buffered AI crate-digger picks for Endless Wave. */
-  private ewAiPickBuffer = new Map<string, WeaselWavePick[]>();
+  private ewAiPickBuffer = new Map<string, { seedUri: string; picks: WeaselWavePick[] }>();
   /** track.uri -> 1-line AI crate-digger note explaining sample/producer/harmonic fit. */
   private ewTrackLore = new Map<string, string>();
   /** Message IDs sent by Amok ("AMOK 9000") so users can reply without `v@h`. */
@@ -15877,7 +15877,16 @@ export class DiscordBot {
   private async pickAiEndlessWaveTrack(s: Session, recent: TrackInfo[]): Promise<TrackInfo | null> {
     if (recent.length === 0 && !this.ewSteerPrompt.has(s.guildId)) return null;
     try {
-      let buf = this.ewAiPickBuffer.get(s.guildId) ?? [];
+      // AI picks are generated for a specific seed track. Once playback moves
+      // on, a buffered pick is stale (this was one source of "very off" songs),
+      // so regenerate for the track that just became current.
+      const seedUri = recent[recent.length - 1]?.uri ?? '';
+      let entry = this.ewAiPickBuffer.get(s.guildId);
+      if (entry && entry.seedUri !== seedUri) {
+        this.ewAiPickBuffer.delete(s.guildId);
+        entry = undefined;
+      }
+      let buf = entry?.picks ?? [];
       if (buf.length === 0) {
         buf = await curateEndlessWaveTracks({
           seedTracks: recent.slice(-4).map((t) => ({ name: t.name, artists: t.artists ?? [] })),
@@ -15886,7 +15895,7 @@ export class DiscordBot {
           steerDirective: this.ewSteerPrompt.get(s.guildId) ?? null,
           count: 3,
         });
-        this.ewAiPickBuffer.set(s.guildId, buf);
+        this.ewAiPickBuffer.set(s.guildId, { seedUri, picks: buf });
       }
       while (buf.length > 0) {
         const pick = buf.shift()!;
@@ -15894,6 +15903,13 @@ export class DiscordBot {
         if (hits.length === 0) continue;
         const hit = hits[0];
         if (s.endlessWave.playedUris.has(hit.uri)) continue;
+        // Same hard filters as the mechanical smart picker (cooldown artists,
+        // remix/cover variants, long-form sets). Without this, an AI pick
+        // could re-serve a just-played artist or an off-vibe outlier.
+        if (!EW.aiPickViable(s.endlessWave, hit)) {
+          console.log(`[endlesswave:ai-dna] rejected off-cohort pick "${hit.name}"`);
+          continue;
+        }
         if (s.queue.filterNew([hit]).length === 0) continue;
         this.ewTrackLore.set(hit.uri, pick.why);
         EW.markPlayed(s.endlessWave, hit.uri, hit.name, hit.artists);
