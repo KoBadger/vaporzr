@@ -171,6 +171,15 @@ export class PcmIntegrityMonitor {
   private readonly onGood: () => void;
   private streak = 0;
   private noiseStreak = 0;
+  /**
+   * Hysteresis latch: once two consecutive slices measure as noise the gate
+   * mutes and stays muted until two consecutive slices measure good. Without
+   * it, an alternating garbage/music stream (byte-shifted PCM interleaved with
+   * fragments) reset the streak on every good slice and shipped every other
+   * bad slice to listeners as white noise over the song (2026-12-31).
+   */
+  private muted = false;
+  private goodStreak = 0;
 
   constructor(
     options: {
@@ -209,14 +218,27 @@ export class PcmIntegrityMonitor {
       lag1Correlation(slice) < 0.2;
     if (isNoise) {
       this.noiseStreak++;
+      this.goodStreak = 0;
       this.onBad(stats, slice);
       // One noisy-looking window is not proof — a distorted or heavily limited
       // track can look like this for 250 ms. Gate from the second consecutive
       // window: a real stall is still silenced (and still counted for recovery),
-      // while music is never cut for one unlucky window.
-      return this.noiseStreak >= 2 ? 'noise' : 'good';
+      // while music is never cut for one unlucky window. Once latched, stay
+      // muted until two consecutive good windows (see `muted`).
+      if (this.noiseStreak >= 2) this.muted = true;
+      return this.muted ? 'noise' : 'good';
     }
     this.noiseStreak = 0;
+    if (this.muted) {
+      this.goodStreak++;
+      this.onGood();
+      if (this.goodStreak >= 2) {
+        this.muted = false;
+        this.goodStreak = 0;
+        return 'good';
+      }
+      return 'noise';
+    }
     // Any non-noise window (normal music, speech, or true silence) breaks the
     // streak. Firing onGood only for digital silence let isolated bad windows
     // accumulate over an entire session until a spurious auto-skip.
@@ -260,6 +282,8 @@ export class PcmIntegrityMonitor {
   reset(): void {
     this.streak = 0;
     this.noiseStreak = 0;
+    this.muted = false;
+    this.goodStreak = 0;
   }
 }
 

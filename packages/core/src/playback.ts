@@ -1566,6 +1566,10 @@ export class PlaybackController {
 
   /** Arm the outgoing content clock for a native Spotify track. */
   private beginNativeContent(uri: string, positionMs: number): void {
+    // A new track (or a seek re-issue) restarts the decoder stream at a frame
+    // boundary: drop any carried partial frame from the previous stream here,
+    // the one place a reset cannot desync a live stream.
+    this.pcmAligner.reset();
     this.trackContentUri = uri;
     this.trackContentFrame = Math.max(0, Math.round(positionMs * 48));
     this.contentCue = null;
@@ -4292,9 +4296,11 @@ export class PlaybackController {
     // would otherwise install itself as the resampler (and re-take the PCM
     // handler) of a feed that was deliberately torn down.
     this.resamplerGen++;
-    // Drop the carried partial frame so the next feed begins on its own first
-    // whole frame; the drain handler then keeps every following byte aligned.
-    this.pcmAligner.reset();
+    // NOTE: no pcmAligner.reset() here. The aligner is per continuous decoder
+    // stream; resetting it mid-stream (feed repairs stop+start the feed on the
+    // SAME track) re-phases every following frame by the dropped carry and
+    // byte-shifts the rest of the track into broadband noise. The reset that
+    // belongs to a new decoder stream lives in beginNativeContent().
     this.voice.setExpectingPcm(false);
     this.voice.setStreamDrain(null);
     this.voice.setFeedBackpressured?.(false);
