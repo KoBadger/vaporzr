@@ -180,6 +180,20 @@ describe('VoiceManager.join concurrency', () => {
     v.leave();
   });
 
+  it('notifies playback to clear stale feeds when a fresh link becomes ready', async () => {
+    const adapters = new Map<string, unknown>();
+    const creator = fakeAdapterCreator(adapters);
+    const v = new VoiceManager();
+    const cleared = vi.fn();
+    v.setOnVoiceLinkJoined(cleared);
+    const join = v.join('g1', 'c1', creator);
+    await flush();
+    hoisted.connections[0]!.setStatus('ready');
+    await expect(join).resolves.toBe(true);
+    expect(cleared).toHaveBeenCalledTimes(1);
+    v.leave();
+  });
+
   it('failsafe hard reset rejoins the remembered channel from scratch', async () => {
     const adapters = new Map<string, unknown>();
     const creator = fakeAdapterCreator(adapters);

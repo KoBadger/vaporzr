@@ -48,6 +48,8 @@ export interface AudioTransport {
   setOnFeedOrphaned?(cb: (() => void) | null): void;
   /** Drop a queued SFX/TTS overlay (the DJ soundboard was switched off). */
   clearSfxOverlay?(): void;
+  /** Called when a new voice link reaches Ready, before playback resumes on it. */
+  setOnVoiceLinkJoined?(cb: (() => void) | null): void;
   /** Failsafe: tear down link/player/stream and rejoin the last channel. */
   hardResetAndRejoin?(): Promise<boolean>;
   /** Current playback position in ms, derived from the feed. */

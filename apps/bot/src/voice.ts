@@ -344,6 +344,8 @@ export class VoiceManager implements AudioTransport {
   private stallWarnings = 0;
   /** Called by playback when the voice link recovers to a Ready state. */
   private onVoiceReconnect: (() => void) | null = null;
+  /** Called once a freshly joined link is Ready, before playback resumes. */
+  private onVoiceLinkJoined: (() => void) | null = null;
   /** Called when a stream is refused before its first byte (YouTube 401/403),
    *  so playback can say WHY a track died instead of skipping it silently. */
   private onStreamRefused: ((detail: string) => void) | null = null;
@@ -898,6 +900,9 @@ export class VoiceManager implements AudioTransport {
     }
     if (this.joinSeq !== seq) return false;
 
+    // A new voice link is a clean slate: let playback detach any stale Spotify
+    // feed/resampler before it can write into the new stream.
+    this.onVoiceLinkJoined?.();
     this.wireConnection(connection);
 
     this.onVoiceChange?.(true, channelId);
@@ -981,6 +986,11 @@ export class VoiceManager implements AudioTransport {
   /** Playback registers this to be told when a downed voice link recovers to Ready. */
   setOnVoiceReconnect(cb: (() => void) | null): void {
     this.onVoiceReconnect = cb;
+  }
+
+  /** Playback registers this to clear stale audio feeds when a new voice link is Ready. */
+  setOnVoiceLinkJoined(cb: (() => void) | null): void {
+    this.onVoiceLinkJoined = cb;
   }
 
   /**

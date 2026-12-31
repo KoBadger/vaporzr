@@ -595,6 +595,13 @@ export class PlaybackController {
     this.voice.setOnVoiceReconnect(() => {
       void this.resumeAfterReconnect();
     });
+    // Joining a fresh voice link must not inherit a resampler/feed from the
+    // previous channel or an orphaned session: that leftover competed with the
+    // first track and was heard as garbled, sped-up audio (2026-12-31).
+    this.voice.setOnVoiceLinkJoined?.(() => {
+      this.stopSpotifyFeed();
+      this.resetContentClock();
+    });
     // Measure what we play, so `V@shuffle smart|arc|key` can order the tracks the
     // feature mirror does not know (see audioFeatures.ts).
     this.voice.setFeatureTap((data) => this.featureCollector.feed(data));
@@ -4101,6 +4108,14 @@ export class PlaybackController {
     // null until the async spawn resolves, so overlapping starts spawned
     // several ffmpeg resamplers. Only the last was ever tracked/killed.
     if (!ff && !this.resamplerStarting) {
+      // We own the one native Spotify device here, so any other live resampler
+      // is an orphan (e.g. from a left channel or a failed close). Kill it
+      // BEFORE spawning instead of racing it after the new one is wired.
+      const stale = killStaleResamplers(null);
+      if (stale > 0) {
+        console.warn(`[playback] killed ${stale} stale Spotify resampler(s) before spawning a new feed`);
+      }
+      this.pcmAligner.reset();
       this.resamplerStarting = true;
       const gen = ++this.resamplerGen;
       spawnFfmpeg(
@@ -4264,7 +4279,14 @@ export class PlaybackController {
     this.voice.setOnFeedOrphaned?.(null);
     // Only the device owner may touch the global librespot PCM handler; a second
     // guild on YouTube/SoundCloud must never steal another server's audio pipe.
-    if (this.ownsLibrespot()) this.librespot?.setPcmHandler(this.drainSpotifyPcm);
+    if (this.ownsLibrespot()) {
+      this.librespot?.setPcmHandler(this.drainSpotifyPcm);
+      // The device is exclusively ours: kill every registered resampler, not
+      // only the one currently stored in `this.resampler`. An orphan alive
+      // here could later be mistaken for the live feed.
+      const stale = killStaleResamplers(null);
+      if (stale > 0) console.warn(`[playback] killed ${stale} stale Spotify resampler(s) while stopping the feed`);
+    }
     this.pcmHandlerOwner = null;
     // Invalidate any spawn still in flight: it resolves after this stop and
     // would otherwise install itself as the resampler (and re-take the PCM
