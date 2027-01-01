@@ -94,10 +94,10 @@ export interface SpotifyBackend {
   fastForwardPcm?(ms: number): void;
   /**
    * go-librespot only: arm the track-switch resync (called at every native
-   * track start) — zero the position counter, discard the bounded FIFO
-   * backlog of the previous stream, and drop the aligner's carried partial
-   * frame when the new stream's first chunk lands after the load gap. A
-   * carried partial glued onto the new stream byte-shifts it into garble.
+   * track start) — zero the position counter and discard the bounded FIFO
+   * backlog of the previous stream from the aligner's output. Frame
+   * alignment itself is continuous-stream state and is never reset
+   * mid-stream (a reset byte-shifts the survivor into white noise).
    */
   resyncPcmStream?(): void;
   pausePlayback?(): Promise<void>;
