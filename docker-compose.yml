@@ -61,6 +61,25 @@ services:
     cpus: 0.5
     logging: *default-logging
 
+  # OPT-IN voice userbot. Mirrors Vaporzr's current track into a Telegram group
+  # voice chat using a REAL user account — see apps/telegram-voice/README.md.
+  #   docker compose --profile telegram-voice up -d
+  telegram-voice:
+    profiles: ['telegram-voice']
+    image: vaporzr-bot
+    container_name: vaporzr_telegram_voice
+    restart: unless-stopped
+    command: ['tsx', 'apps/telegram-voice/src/main.ts']
+    env_file:
+      - apps/telegram-voice/.env
+    environment:
+      VAPORZR_URL: http://bot:4876
+    volumes:
+      - ./apps/telegram-voice/data:/app/data
+    mem_limit: 512m
+    cpus: 0.5
+    logging: *default-logging
+
   visualizer:
     image: nginx:alpine
     container_name: vaporzr_visualizer
