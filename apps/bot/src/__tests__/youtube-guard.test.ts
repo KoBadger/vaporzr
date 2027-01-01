@@ -14,6 +14,7 @@ import {
   isProxyExhausted,
   isStreamRefused,
   parseIsoDuration,
+  pickFinalYoutubeError,
   probeYtDlpVersion,
   probeYoutube,
   proxyReachable,
@@ -22,6 +23,7 @@ import {
   youtubeProxyHops,
   ytDlpVersion,
   YOUTUBE_BUSY_TEXT,
+  YOUTUBE_PROXY_EXHAUSTED_TEXT,
 } from '@vaporzr/core/youtube';
 import { config } from '@vaporzr/core/config';
 import type { ResolvedVideo } from '@vaporzr/core/youtube';
@@ -620,6 +622,51 @@ describe('canary classification (classifyYoutubeProbe)', () => {
         hops: [{ name: 'alt', result: 'yt-dlp failed: something odd' }],
       }),
     ).toBe('down');
+  });
+
+  describe('pickFinalYoutubeError (what a failed add shows the user)', () => {
+    it('reports proxy exhaustion clearly instead of the raw 407 dump', () => {
+      // Prod 2027-01-01: direct + WARP hit anti-bot walls, the DataImpulse
+      // fallback answered 407 TRAFFIC_EXHAUSTED, and the last lane's raw
+      // error reached Discord verbatim.
+      const picked = pickFinalYoutubeError(
+        new Map<number, unknown>([
+          [0, new Error(YOUTUBE_BUSY_TEXT)],
+          [1, new Error('Sign in to confirm you’re not a bot')],
+          [2, new Error('yt-dlp failed: Tunnel connection failed: 407 TRAFFIC_EXHAUSTED')],
+        ]),
+      );
+      expect(picked).toBeInstanceOf(Error);
+      expect((picked as Error).message).toBe(YOUTUBE_PROXY_EXHAUSTED_TEXT);
+      expect((picked as Error).message).not.toContain('407');
+    });
+
+    it('prefers an anti-bot wall over generic lane errors', () => {
+      const wall = new Error(YOUTUBE_BUSY_TEXT);
+      const picked = pickFinalYoutubeError(
+        new Map<number, unknown>([
+          [0, new Error('HTTP Error 403')],
+          [1, wall],
+          [2, new Error('connection reset')],
+        ]),
+      );
+      expect(picked).toBe(wall);
+    });
+
+    it('falls back to the last lane error when nothing is classifiable', () => {
+      const last = new Error('connection reset');
+      const picked = pickFinalYoutubeError(
+        new Map<number, unknown>([
+          [0, new Error('HTTP Error 403')],
+          [2, last],
+        ]),
+      );
+      expect(picked).toBe(last);
+    });
+
+    it('returns undefined for no lane errors (caller keeps its own error)', () => {
+      expect(pickFinalYoutubeError(new Map())).toBeUndefined();
+    });
   });
 
   // The outage this exists for: the cookie jar was dead, yt-dlp still printed a

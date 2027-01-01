@@ -499,6 +499,30 @@ export function youtubeProxyHops(): string[] {
  *  `describeBotWall()` below holds the actionable diagnosis for the logs. */
 export const YOUTUBE_BUSY_TEXT = "Couldn't load that one from YouTube — try again in a moment, or use a Spotify link.";
 
+/** Public one-liner when the metered proxy hop is out of traffic. */
+export const YOUTUBE_PROXY_EXHAUSTED_TEXT =
+  "Couldn't load that one from YouTube — the proxy is out of traffic (top up DataImpulse), or use a Spotify link.";
+
+/**
+ * Pick the error a fully-failed hedged resolve reports. The last lane's raw
+ * error used to win by position, so an exhausted fallback's `407
+ * TRAFFIC_EXHAUSTED` dump masked the anti-bot walls on the free routes and
+ * reached users verbatim (prod, 2027-01-01). Priority: an exhausted hop
+ * (clear, actionable text), then an anti-bot wall (the friendly busy text
+ * its lane already produced), then the last lane's error unchanged.
+ */
+export function pickFinalYoutubeError(errors: ReadonlyMap<number, unknown>): unknown {
+  const entries = [...errors.entries()].sort((a, b) => a[0] - b[0]);
+  if (entries.length === 0) return undefined;
+  const msgOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+  if (entries.some(([, e]) => isProxyExhausted(msgOf(e)))) {
+    return new Error(YOUTUBE_PROXY_EXHAUSTED_TEXT);
+  }
+  const wall = entries.find(([, e]) => isBotWall(msgOf(e)));
+  if (wall) return wall[1];
+  return entries[entries.length - 1]?.[1];
+}
+
 /** Actionable text for the anti-bot wall.
  *
  *  A wall is NOT proof of expired cookies: the same text appears when YouTube
@@ -730,8 +754,7 @@ async function runYtDlp(
           if (remaining === 0) {
             finished = true;
             clearTimers();
-            const orderedErrors = [...errors.entries()].sort((a, b) => a[0] - b[0]);
-            reject(orderedErrors[orderedErrors.length - 1]?.[1] ?? err);
+            reject(pickFinalYoutubeError(errors) ?? err);
           }
         });
     };
