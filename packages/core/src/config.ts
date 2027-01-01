@@ -317,6 +317,12 @@ export const config = {
   /** Keep paused queues across restarts instead of dropping them as stale. */
   keepPausedQueue: process.env.KEEP_PAUSED_QUEUE === '1' || process.env.KEEP_PAUSED_QUEUE === 'true',
   /**
+   * Drop persisted queues whose file hasn't been touched in this many days,
+   * even when KEEP_PAUSED_QUEUE is on. 0 disables the age check. A queue left
+   * paused for a week is almost certainly abandoned, not a session to resume.
+   */
+  staleQueueMaxAgeDays: Number(process.env.STALE_QUEUE_MAX_AGE_DAYS ?? '7'),
+  /**
    * Optional dead-man's-switch URL (e.g. a healthchecks.io ping URL). The bot
    * GETs it every 5 min so an external service alerts if the whole process dies.
    */
