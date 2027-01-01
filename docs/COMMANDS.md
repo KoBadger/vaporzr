@@ -106,7 +106,19 @@ in the bot's voice channel (unless vote-skip was turned off).
 | Slash | Prefix | What it does |
 |---|---|---|
 | `/lyrics [query]` | `V@lyr` | Lyrics for the current or searched song. |
-| `/karaoke` | `V@k` | Live karaoke highlight mode. |
+| `/karaoke [song]` | `V@k [song]` | Karaoke night card; with a song, straight into the sing queue. |
+
+**Karaoke night** is one shared night on every surface: join a voice channel and
+run `/karaoke` (or press **Start karaoke** / **Add a song** on the card — adding
+a song opens the night and joins your channel when needed, and the song queues
+even if you typed it from a text channel). Turns load on a deck with the vocal
+lane dropped and advance automatically; skipping hands the stage to the next
+singer. The stage screen at `/karaoke` (also reachable from the visualizer /
+Discord Activity deck strip via **🎤 KARAOKE**), the control panel, and Discord
+all read and drive the same queue. Lyric sync is a single shared offset — set it
+with Sync −/+ in the panel karaoke card or `[`/`]` on the stage screen — so
+every screen shows the same line at the same time. Needs a stem token
+(`/stems`) for the instrumental; without one, turns play with vocals in.
 
 ## 🦦 Weasel & AI
 
