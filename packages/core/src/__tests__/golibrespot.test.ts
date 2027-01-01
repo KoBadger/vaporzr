@@ -44,4 +44,18 @@ describe('GoLibrespotManager crossfade handoff', () => {
     // A new track must never inherit a pending skip from the previous one.
     expect(internal.fastForwardBytes).toBe(0);
   });
+
+  it('resync resets position/pending skip and arms a frame-aligned backlog discard', () => {
+    const manager = new GoLibrespotManager();
+    const internal = manager as unknown as { fastForwardBytes: number; resyncDiscardBytes: number };
+
+    manager.setPositionMs(5000);
+    manager.fastForwardPcm?.(100);
+    manager.resyncPcmStream?.();
+
+    expect(manager.getPositionMs()).toBe(0);
+    expect(internal.fastForwardBytes).toBe(0);
+    // 2 s of 44.1 kHz stereo s16, rounded down to a whole frame multiple.
+    expect(internal.resyncDiscardBytes).toBe(2 * 44_100 * 4);
+  });
 });

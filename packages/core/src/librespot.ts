@@ -92,6 +92,12 @@ export interface SpotifyBackend {
   getUnplayableUris?(): Set<string>;
   /** go-librespot only: drop the next `ms` of PCM while reading ahead. */
   fastForwardPcm?(ms: number): void;
+  /**
+   * go-librespot only: reset FIFO frame alignment/position and discard the
+   * buffered backlog (called at every native track start). A byte phase lost
+   * at a track switch otherwise persists in the long-lived reader process.
+   */
+  resyncPcmStream?(): void;
   pausePlayback?(): Promise<void>;
   resumePlayback?(): Promise<void>;
   seekMs?(ms: number): Promise<void>;

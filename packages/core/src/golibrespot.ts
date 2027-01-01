@@ -63,6 +63,13 @@ export class GoLibrespotManager implements SpotifyBackend {
   /** Bytes of leading PCM to discard while catching the decoder up to the bridge. */
   private fastForwardBytes = 0;
   /**
+   * Buffered FIFO bytes still to discard after resyncPcmStream(). The writer
+   * is unpaced, so at a track switch the FIFO holds only a short backlog of
+   * the previous stream; discarding up to ~2 s of it (frame-aligned, at
+   * boosted read rate) lands the reader on the new stream at a clean phase.
+   */
+  private resyncDiscardBytes = 0;
+  /**
    * Frame alignment for the ONE continuous FIFO stream. It lives here, next to
    * the reader, rather than in each PlaybackController: controllers come and go
    * (a guild switch swaps the PCM handler), and an aligner that starts fresh at
@@ -152,6 +159,7 @@ export class GoLibrespotManager implements SpotifyBackend {
     // A (re)started go-librespot begins a new PCM stream at frame 0; the
     // previous stream's carried partial frame must not be glued onto it.
     this.pcmAligner.reset();
+    this.resyncDiscardBytes = 0;
     fs.mkdirSync(config.goLibrespotConfigDir, { recursive: true });
     const cfgPath = path.join(config.goLibrespotConfigDir, 'config.yml');
     // Always (re)write the managed config so the audio backend can't drift.
@@ -464,7 +472,7 @@ export class GoLibrespotManager implements SpotifyBackend {
       let last = Date.now();
       const refill = (): void => {
         const now = Date.now();
-        const boosting = this.fastForwardBytes > 0;
+        const boosting = this.fastForwardBytes > 0 || this.resyncDiscardBytes > 0;
         const rate = boosting ? rt * GoLibrespotManager.FAST_FORWARD_RATE : rt;
         budget += ((now - last) / 1000) * rate;
         last = now;
@@ -497,16 +505,22 @@ export class GoLibrespotManager implements SpotifyBackend {
             return;
           }
           budget -= bytesRead;
-          this.pcmBytes += bytesRead;
           this.lastPcmAt = Date.now();
+          let chunk = buf.subarray(0, bytesRead);
+          // Resync discard first, in whole frames only, so the bytes that
+          // survive stay on the frame boundary the aligner just reset to.
+          if (this.resyncDiscardBytes > 0) {
+            const drop = Math.floor(Math.min(this.resyncDiscardBytes, chunk.length) / 4) * 4;
+            if (drop > 0) {
+              this.resyncDiscardBytes -= drop;
+              chunk = chunk.subarray(drop);
+            }
+          }
+          this.pcmBytes += chunk.length;
           // Align and skip in whole frames only. Pipe reads return arbitrary
           // byte counts, so a skip of min(budget, chunk) could discard an odd
           // number of bytes and byte-shift the rest of the stream into noise.
-          const { data: out, skipped } = alignAndSkip(
-            this.pcmAligner,
-            buf.subarray(0, bytesRead),
-            this.fastForwardBytes,
-          );
+          const { data: out, skipped } = alignAndSkip(this.pcmAligner, chunk, this.fastForwardBytes);
           if (skipped > 0) this.fastForwardBytes -= skipped;
           if (out.length > 0) {
             try {
@@ -537,6 +551,7 @@ export class GoLibrespotManager implements SpotifyBackend {
   stop(): void {
     this.stopped = true;
     this.fastForwardBytes = 0;
+    this.resyncDiscardBytes = 0;
     if (this.watchdog) {
       clearInterval(this.watchdog);
       this.watchdog = null;
@@ -636,6 +651,20 @@ export class GoLibrespotManager implements SpotifyBackend {
     }
     const bytes = Math.round((ms / 1000) * GoLibrespotManager.PCM_BYTES_PER_SEC);
     this.fastForwardBytes += Math.floor(bytes / 4) * 4;
+  }
+
+  /**
+   * Resync at a native track start: drop the aligner's carried partial frame,
+   * zero the position counter, cancel any pending fast-forward, and discard
+   * the FIFO backlog (previous stream tail) at boosted read rate. Without
+   * this, a byte phase lost at a switch/join persists in this long-lived
+   * reader and every following track is byte-shifted garble until restart.
+   */
+  resyncPcmStream(): void {
+    this.pcmAligner.reset();
+    this.pcmBytes = 0;
+    this.fastForwardBytes = 0;
+    this.resyncDiscardBytes = Math.floor((2 * GoLibrespotManager.PCM_BYTES_PER_SEC) / 4) * 4;
   }
 
   async pausePlayback(): Promise<void> {
