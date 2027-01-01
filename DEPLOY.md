@@ -319,6 +319,7 @@ After editing `/opt/vaporzr/.env`, recreate the container — `docker restart` w
 | `CROSSFADE_OVERLAP=1`, `CROSSFADE_MS` | Enable real crossfade; blend length (default 2000 ms). |
 | `KEEP_PAUSED_QUEUE=1` | Keep paused queues across restarts. |
 | `STALE_QUEUE_MAX_AGE_DAYS` | Drop persisted queues whose file is older than this many days, even with `KEEP_PAUSED_QUEUE=1`. Default `7`; set `0` to disable. |
+| `AUTO_RESUME_PAUSED_QUEUE=1` | Also give kept paused queues one restart-resume attempt (same 15-minute freshness + voice-channel guards as a mid-playback queue). Requires `KEEP_PAUSED_QUEUE=1`; off by default, since a paused queue is usually stale. |
 | `DUCKING=1` | Enable auto voice-activity ducking (or use per-guild `/duckmode`). |
 | `REQUEST_KEY` | Enables the public `/request?key=…` song-request page. |
 | `HEALTHCHECK_PING_URL` | Dead-man's-switch ping every 5 min (healthchecks.io, Uptime Kuma…). |
@@ -348,6 +349,18 @@ the deploy workflow.
   string from `npm run session -w @vaporzr/telegram-voice`, the target
   `TELEGRAM_VOICE_CHAT_ID`, and `VAPORZR_KEY`. The bot exposes the current
   stream only through the control-key-gated `/api/stream` endpoint.
+### Suno cookie expiry check
+
+An expired `SUNO_COOKIE` makes Suno answer the page fetch with no canonical
+track link, so `V@p <suno link>` fails with *"Could not find the track id in
+that Suno page"* even though the song exists. Public clips need **no** cookie.
+Check the configured cookie (warn threshold defaults to 7 days):
+```sh
+node deploy/check-suno-cookie.mjs --env-file /opt/vaporzr/.env
+```
+Exit codes: `0` healthy (or no cookie), `1` expiring soon, `2` expired/malformed.
+To comment out an expired cookie automatically, add `--auto-disable /opt/vaporzr/.env`,
+then recreate the container with `bash /opt/vps-redeploy.sh`.
 
 ## Data
 
