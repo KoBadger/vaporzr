@@ -37,8 +37,11 @@
 
 FROM node:22-trixie-slim AS build
 
+# unzip: ntgcalls-napi's postinstall (telegram-voice workspace) downloads a zip
+# prebuild and shells out to unzip; without it npm ci fails the whole image
+# build (2026-12-31 deploy failures after #267 landed).
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      build-essential python3 python3-pip ca-certificates ffmpeg \
+      build-essential python3 python3-pip ca-certificates ffmpeg unzip \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
