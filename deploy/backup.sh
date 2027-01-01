@@ -133,10 +133,25 @@ find "$DATA" -type f -printf '%P\n' |
 # Build under a dot-prefixed temp name and rename ONLY after self-check passes:
 # failed runs can never leave a *.tgz that rotation or backup-github.sh picks up.
 PARTIAL="$OUT/.partial-$STAMP.tgz"
+tar_code=0
 tar czf "$PARTIAL" \
   -C "$DATA" \
   --exclude-from="$EXCLUDES" \
-  .
+  . || tar_code=$?
+if [ "$tar_code" -ge 2 ]; then
+  echo "!! tar failed (exit $tar_code)" >&2
+  mark_fail "tar exited $tar_code while archiving"
+  rm -f "$PARTIAL"
+  PARTIAL=""
+  exit 1
+fi
+if [ "$tar_code" -eq 1 ]; then
+  # Live volume: the bot writes queue/state files while tar reads them, and
+  # GNU tar exits 1 for "file changed as we read it" alone (2026-12-27..31
+  # nightly failures). The archive is still complete; the self-check below
+  # is the real gate, so warn and continue instead of failing the run.
+  echo "!! tar noted files changed during archive (live volume) - continuing to self-check" >&2
+fi
 
 # LC_ALL=C on both sorts and on comm: `comm` compares bytes and rejects input it
 # considers unsorted, and in the default locale `sort` orders differently — the
