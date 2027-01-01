@@ -53,6 +53,19 @@ describe('PcmFrameAligner', () => {
     const out = aligner.push(Buffer.from([9, 9, 9, 9, 8, 8, 8, 8]));
     expect(out.equals(Buffer.from([9, 9, 9, 9, 8, 8, 8, 8]))).toBe(true);
   });
+
+  it('carryBytes reports the held partial frame (track-switch resync diagnostic)', () => {
+    const aligner = new PcmFrameAligner();
+    expect(aligner.carryBytes()).toBe(0);
+    aligner.push(Buffer.from([1, 2, 3, 4, 5, 6])); // 1 whole frame + 2 carried
+    expect(aligner.carryBytes()).toBe(2);
+    aligner.push(Buffer.from([7, 8])); // completes the carried frame
+    expect(aligner.carryBytes()).toBe(0);
+    aligner.push(Buffer.from([9]));
+    expect(aligner.carryBytes()).toBe(1);
+    aligner.reset();
+    expect(aligner.carryBytes()).toBe(0);
+  });
 });
 
 describe('alignAndSkip', () => {

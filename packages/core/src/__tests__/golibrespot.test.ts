@@ -45,17 +45,30 @@ describe('GoLibrespotManager crossfade handoff', () => {
     expect(internal.fastForwardBytes).toBe(0);
   });
 
-  it('resync resets position/pending skip and arms a frame-aligned backlog discard', () => {
+  it('resync resets position/pending skip and arms a bounded backlog discard + stream-start watch', () => {
     const manager = new GoLibrespotManager();
-    const internal = manager as unknown as { fastForwardBytes: number; resyncDiscardBytes: number };
+    const internal = manager as unknown as {
+      fastForwardBytes: number;
+      resyncDiscardBytes: number;
+      resyncDiscardUntil: number;
+      awaitingStreamStart: boolean;
+    };
 
     manager.setPositionMs(5000);
     manager.fastForwardPcm?.(100);
+    const before = Date.now();
     manager.resyncPcmStream?.();
 
     expect(manager.getPositionMs()).toBe(0);
     expect(internal.fastForwardBytes).toBe(0);
-    // 2 s of 44.1 kHz stereo s16, rounded down to a whole frame multiple.
-    expect(internal.resyncDiscardBytes).toBe(2 * 44_100 * 4);
+    // Bounded to one pipe buffer of previous-stream backlog — an unbounded
+    // discard would eat the incoming track's intro on a fast switch.
+    expect(internal.resyncDiscardBytes).toBe(64 * 1024);
+    expect(internal.resyncDiscardBytes % 4).toBe(0);
+    // Discard window is short; the stream-start watch stays armed until the
+    // first chunk after the load gap (handled in the reader loop).
+    expect(internal.resyncDiscardUntil).toBeGreaterThanOrEqual(before + 400);
+    expect(internal.resyncDiscardUntil).toBeLessThanOrEqual(Date.now() + 600);
+    expect(internal.awaitingStreamStart).toBe(true);
   });
 });

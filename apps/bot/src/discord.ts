@@ -3419,9 +3419,18 @@ export class DiscordBot {
     if (picks.length === 0) picks = await searchYoutube(seed, 5).catch(() => [] as ResolvedTrack[]);
     if (picks.length === 0) return `🔎 Couldn't find anything for “${seed}”.`;
     this.setAutoplayMode(s, 'smart');
-    const failed = await this.playTracks(s, picks.slice(0, 5), 'vibe-dj', ensureJoined, 'insert');
+    // Dedupe against the live queue: the mood-flow top-up may already have
+    // queued the same seed picks while this search was in flight, and
+    // inserting them again stacked the same song back-to-back (a skip
+    // landed on the track that was already playing).
+    const fresh = s.queue.filterNew(picks.slice(0, 5));
+    const failed = await this.playTracks(s, fresh, 'vibe-dj', ensureJoined, 'insert');
     const tag = weather ? ` (${weather})` : '';
-    return `🎧 **Vibe DJ** — queued ${picks.length} track${picks.length === 1 ? '' : 's'} for “**${seed}**”${tag}. Endless Wave is on to keep the mood going.${failed ? `\n⚠️ ${failed}` : ''}`;
+    const queuedNote =
+      fresh.length > 0
+        ? `queued ${fresh.length} track${fresh.length === 1 ? '' : 's'}`
+        : 'those tracks are already in the queue';
+    return `🎧 **Vibe DJ** — ${queuedNote} for “**${seed}**”${tag}. Endless Wave is on to keep the mood going.${failed ? `\n⚠️ ${failed}` : ''}`;
   }
 
   /** Queue tracks from parsed vibe targets (audio-feature steering via Spotify recs). */
@@ -3478,7 +3487,7 @@ export class DiscordBot {
       const fresh = recs.filter((t) => !queued.has(`${t.name.toLowerCase()}|${(t.artists[0] ?? '').toLowerCase()}`));
       // A background mood pass must never fall back to already-queued recs: that
       // re-added the same crowd of tracks on every refill.
-      const picks = (fresh.length ? fresh : opts?.background ? [] : recs).slice(0, parsed.count);
+      let picks = (fresh.length ? fresh : opts?.background ? [] : recs).slice(0, parsed.count);
       if (picks.length === 0) return null;
       if (opts?.canQueue && !opts.canQueue()) return null;
       const understood = [...parsed.matched, ...parsed.genres.map((g) => `+${g}`)].join(' · ');
@@ -3498,7 +3507,12 @@ export class DiscordBot {
         }
       } else {
         if (EW.modeOf(s.endlessWave) !== 'smart') this.setAutoplayMode(s, 'smart');
-        failed = await this.playTracks(s, picks, 'vibe-dj', ensureJoined, 'insert');
+        // Final dedupe at insert time (uri/length-aware): the name|artist
+        // snapshot above can be stale by the time a concurrent mood pass
+        // queued the same pick.
+        const toPlay = s.queue.filterNew(picks);
+        failed = await this.playTracks(s, toPlay, 'vibe-dj', ensureJoined, 'insert');
+        picks = toPlay;
       }
       return (
         `🎧 **Vibe DJ** — heard: **${understood || 'the mood'}**${seedName ? `, seeded from **${seedName}**` : ''}.` +

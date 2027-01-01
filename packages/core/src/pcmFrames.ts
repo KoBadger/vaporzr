@@ -36,6 +36,11 @@ export class PcmFrameAligner {
   reset(): void {
     this.carry = null;
   }
+
+  /** Bytes currently held back as a partial frame (0 when frame-aligned). */
+  carryBytes(): number {
+    return this.carry?.length ?? 0;
+  }
 }
 
 /**

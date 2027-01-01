@@ -63,12 +63,32 @@ export class GoLibrespotManager implements SpotifyBackend {
   /** Bytes of leading PCM to discard while catching the decoder up to the bridge. */
   private fastForwardBytes = 0;
   /**
-   * Buffered FIFO bytes still to discard after resyncPcmStream(). The writer
-   * is unpaced, so at a track switch the FIFO holds only a short backlog of
-   * the previous stream; discarding up to ~2 s of it (frame-aligned, at
-   * boosted read rate) lands the reader on the new stream at a clean phase.
+   * Track-switch resync state, armed by resyncPcmStream() at every native
+   * track start. Two parts:
+   *  - a bounded backlog discard: the FIFO can hold at most one pipe buffer
+   *    (~64 KB) of the previous stream, so discard is capped there AND to a
+   *    short time window — an unbounded count would eat the incoming
+   *    track's intro whenever the device switch is fast (cache hit),
+   *    heard as the song "skipping forward" at its start;
+   *  - a stream-start watch: the first chunk arriving after a read gap is
+   *    the new decoder stream's first bytes, so the aligner's carried
+   *    partial frame from the old stream is dropped there — the one moment
+   *    a reset cannot desync. Resetting earlier (at arm time, while the old
+   *    track is still flowing) would shift the old tail and still glue the
+   *    old partial onto the new stream at the actual switch.
    */
   private resyncDiscardBytes = 0;
+  private resyncDiscardUntil = 0;
+  private awaitingStreamStart = false;
+  private resyncArmedAt = 0;
+  /** Max FIFO backlog a track switch can leave behind (one default pipe buffer). */
+  private static readonly RESYNC_BACKLOG_CAP_BYTES = 64 * 1024;
+  /** Discard only within this window after arming; the backlog drains in ms at boosted rate. */
+  private static readonly RESYNC_DISCARD_WINDOW_MS = 500;
+  /** A read gap this long while armed means the decoder stalled to load the new track. */
+  private static readonly STREAM_START_GAP_MS = 80;
+  /** Give up watching for a stream-start gap this long after arming (seamless switch). */
+  private static readonly RESYNC_AWAIT_EXPIRY_MS = 15_000;
   /**
    * Frame alignment for the ONE continuous FIFO stream. It lives here, next to
    * the reader, rather than in each PlaybackController: controllers come and go
@@ -160,6 +180,8 @@ export class GoLibrespotManager implements SpotifyBackend {
     // previous stream's carried partial frame must not be glued onto it.
     this.pcmAligner.reset();
     this.resyncDiscardBytes = 0;
+    this.resyncDiscardUntil = 0;
+    this.awaitingStreamStart = false;
     fs.mkdirSync(config.goLibrespotConfigDir, { recursive: true });
     const cfgPath = path.join(config.goLibrespotConfigDir, 'config.yml');
     // Always (re)write the managed config so the audio backend can't drift.
@@ -461,6 +483,13 @@ export class GoLibrespotManager implements SpotifyBackend {
         return;
       }
       this.captureFd = fd;
+      // A (re)opened FIFO is a new writer session: its first bytes are a new
+      // stream at frame 0, so any carried partial from the dead session must
+      // not be glued onto it.
+      this.pcmAligner.reset();
+      this.resyncDiscardBytes = 0;
+      this.resyncDiscardUntil = 0;
+      this.awaitingStreamStart = false;
       // go-librespot's pipe output is UNPACED: it decodes and writes as fast as
       // it can (observed ~30x realtime). Reading that fast would race the bot's
       // realtime position model (bytes / 176400/s) to the end of the track
@@ -505,15 +534,44 @@ export class GoLibrespotManager implements SpotifyBackend {
             return;
           }
           budget -= bytesRead;
-          this.lastPcmAt = Date.now();
+          const now = Date.now();
           let chunk = buf.subarray(0, bytesRead);
-          // Resync discard first, in whole frames only, so the bytes that
-          // survive stay on the frame boundary the aligner just reset to.
+          if (this.awaitingStreamStart) {
+            const gapMs = this.lastPcmAt > 0 ? now - this.lastPcmAt : 0;
+            if (gapMs >= GoLibrespotManager.STREAM_START_GAP_MS) {
+              // The decoder stalled to load the new track: this chunk is the
+              // new stream's first bytes (frame-aligned at the writer). Drop
+              // the old stream's carried partial frame instead of gluing it
+              // onto the new stream — that glue byte-shifted whole tracks
+              // into garble after manual skips.
+              const carried = this.pcmAligner.carryBytes();
+              this.pcmAligner.reset();
+              this.awaitingStreamStart = false;
+              this.resyncDiscardBytes = 0;
+              if (carried > 0) {
+                console.log(
+                  `[golibrespot] stream-start resync after ${gapMs}ms gap — dropped ${carried}B carried partial frame`,
+                );
+              }
+            } else if (now - this.resyncArmedAt > GoLibrespotManager.RESYNC_AWAIT_EXPIRY_MS) {
+              // No load gap ever came (seamless/cache-instant switch): stop
+              // watching rather than resetting at some later unrelated pause.
+              this.awaitingStreamStart = false;
+            }
+          }
+          this.lastPcmAt = now;
+          // Backlog discard, in whole frames only, and only inside its short
+          // window: past the deadline any remainder is cancelled so a fast
+          // device switch can never eat the new track's intro.
           if (this.resyncDiscardBytes > 0) {
-            const drop = Math.floor(Math.min(this.resyncDiscardBytes, chunk.length) / 4) * 4;
-            if (drop > 0) {
-              this.resyncDiscardBytes -= drop;
-              chunk = chunk.subarray(drop);
+            if (now > this.resyncDiscardUntil) {
+              this.resyncDiscardBytes = 0;
+            } else {
+              const drop = Math.floor(Math.min(this.resyncDiscardBytes, chunk.length) / 4) * 4;
+              if (drop > 0) {
+                this.resyncDiscardBytes -= drop;
+                chunk = chunk.subarray(drop);
+              }
             }
           }
           this.pcmBytes += chunk.length;
@@ -552,6 +610,8 @@ export class GoLibrespotManager implements SpotifyBackend {
     this.stopped = true;
     this.fastForwardBytes = 0;
     this.resyncDiscardBytes = 0;
+    this.resyncDiscardUntil = 0;
+    this.awaitingStreamStart = false;
     if (this.watchdog) {
       clearInterval(this.watchdog);
       this.watchdog = null;
@@ -654,17 +714,21 @@ export class GoLibrespotManager implements SpotifyBackend {
   }
 
   /**
-   * Resync at a native track start: drop the aligner's carried partial frame,
-   * zero the position counter, cancel any pending fast-forward, and discard
-   * the FIFO backlog (previous stream tail) at boosted read rate. Without
-   * this, a byte phase lost at a switch/join persists in this long-lived
-   * reader and every following track is byte-shifted garble until restart.
+   * Arm a resync at a native track start: zero the position counter, cancel
+   * any pending fast-forward, discard the FIFO backlog of the previous
+   * stream (bounded — see resyncDiscardBytes), and watch for the new
+   * stream's first chunk after the load gap to drop the aligner's carried
+   * partial frame. Deliberately NO aligner reset here: the old track is
+   * still flowing at arm time, and resetting mid-stream byte-shifts it
+   * while doing nothing about the carry that exists at the actual switch.
    */
   resyncPcmStream(): void {
-    this.pcmAligner.reset();
     this.pcmBytes = 0;
     this.fastForwardBytes = 0;
-    this.resyncDiscardBytes = Math.floor((2 * GoLibrespotManager.PCM_BYTES_PER_SEC) / 4) * 4;
+    this.resyncDiscardBytes = Math.floor(GoLibrespotManager.RESYNC_BACKLOG_CAP_BYTES / 4) * 4;
+    this.resyncDiscardUntil = Date.now() + GoLibrespotManager.RESYNC_DISCARD_WINDOW_MS;
+    this.awaitingStreamStart = true;
+    this.resyncArmedAt = Date.now();
   }
 
   async pausePlayback(): Promise<void> {
