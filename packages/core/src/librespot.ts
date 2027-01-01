@@ -93,9 +93,11 @@ export interface SpotifyBackend {
   /** go-librespot only: drop the next `ms` of PCM while reading ahead. */
   fastForwardPcm?(ms: number): void;
   /**
-   * go-librespot only: reset FIFO frame alignment/position and discard the
-   * buffered backlog (called at every native track start). A byte phase lost
-   * at a track switch otherwise persists in the long-lived reader process.
+   * go-librespot only: arm the track-switch resync (called at every native
+   * track start) — zero the position counter, discard the bounded FIFO
+   * backlog of the previous stream, and drop the aligner's carried partial
+   * frame when the new stream's first chunk lands after the load gap. A
+   * carried partial glued onto the new stream byte-shifts it into garble.
    */
   resyncPcmStream?(): void;
   pausePlayback?(): Promise<void>;
