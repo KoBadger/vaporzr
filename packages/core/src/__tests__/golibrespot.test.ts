@@ -45,13 +45,12 @@ describe('GoLibrespotManager crossfade handoff', () => {
     expect(internal.fastForwardBytes).toBe(0);
   });
 
-  it('resync resets position/pending skip and arms a bounded backlog discard + stream-start watch', () => {
+  it('resync resets position/pending skip and arms a bounded backlog discard', () => {
     const manager = new GoLibrespotManager();
     const internal = manager as unknown as {
       fastForwardBytes: number;
       resyncDiscardBytes: number;
       resyncDiscardUntil: number;
-      awaitingStreamStart: boolean;
     };
 
     manager.setPositionMs(5000);
@@ -65,10 +64,11 @@ describe('GoLibrespotManager crossfade handoff', () => {
     // discard would eat the incoming track's intro on a fast switch.
     expect(internal.resyncDiscardBytes).toBe(64 * 1024);
     expect(internal.resyncDiscardBytes % 4).toBe(0);
-    // Discard window is short; the stream-start watch stays armed until the
-    // first chunk after the load gap (handled in the reader loop).
+    // Discard window is short (the reader cancels any remainder past it);
+    // there is deliberately no aligner reset / stream-start watch — a
+    // gap-triggered reset false-fired on writer cadence in prod and
+    // byte-shifted tracks into white noise (2027-01-01).
     expect(internal.resyncDiscardUntil).toBeGreaterThanOrEqual(before + 400);
     expect(internal.resyncDiscardUntil).toBeLessThanOrEqual(Date.now() + 600);
-    expect(internal.awaitingStreamStart).toBe(true);
   });
 });

@@ -1579,9 +1579,9 @@ export class PlaybackController {
     // boundary: drop any carried partial frame from the previous stream here,
     // the one place a reset cannot desync a live stream.
     this.pcmAligner.reset();
-    // Upstream FIFO reader: drop its carried partial frame + buffered backlog
-    // too. A byte phase lost at a track switch/join otherwise persists in the
-    // long-lived go-librespot process and garbles every following track.
+    // Upstream FIFO reader: arm its bounded backlog discard too (applied to
+    // aligned output there; its frame alignment is continuous-stream state
+    // and is never reset mid-stream).
     this.librespot?.resyncPcmStream?.();
     this.trackContentUri = uri;
     this.trackContentFrame = Math.max(0, Math.round(positionMs * 48));
