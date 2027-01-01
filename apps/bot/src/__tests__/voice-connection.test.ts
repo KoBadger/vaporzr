@@ -178,6 +178,39 @@ describe('VoiceManager.makeResource (encoder injection)', () => {
     expect(opusPlan()?.module).toBe('@discordjs/opus');
     pcm.destroy();
   });
+
+  it('re-reads the channel bitrate at stream start (raised after join takes effect next track)', () => {
+    // Regression: bitrate was negotiated only at join, so a channel raised in
+    // Discord while the bot was sitting in it (e.g. 46 -> 384 kbps) left the
+    // encoder at the join-time cap across every track — a quality drop that
+    // raising the channel slider appeared not to fix.
+    const v = new VoiceManager();
+    const encoder = { encode: () => Buffer.alloc(4), applyEncoderCTL: () => {} };
+    v.setOpusLoader(
+      () =>
+        ({
+          OpusEncoder: function OpusEncoder() {
+            return encoder;
+          },
+        }) as unknown as NativeOpusModule,
+    );
+    const raw = v as unknown as Record<string, unknown>;
+    const channel = { bitrate: 46_000, guild: { premiumTier: 3 }, setBitrate: async () => ({}) };
+    raw.lastChannelTarget = channel;
+    raw.opusBitrate = 46_000;
+
+    const pcm1 = new PassThrough();
+    (v as unknown as { makeResource(stream: PassThrough): unknown }).makeResource(pcm1);
+    expect(opusPlan()?.bitrate).toBe(46_000);
+
+    channel.bitrate = 384_000; // raised in Discord while the bot sits in the channel
+    const pcm2 = new PassThrough();
+    (v as unknown as { makeResource(stream: PassThrough): unknown }).makeResource(pcm2);
+    expect(opusPlan()?.bitrate).toBe(384_000);
+    expect(v.opusStatus().channel).toBe(384_000);
+    pcm1.destroy();
+    pcm2.destroy();
+  });
 });
 
 describe('VoiceManager.voiceDiagnostics (why a join never reached Ready)', () => {

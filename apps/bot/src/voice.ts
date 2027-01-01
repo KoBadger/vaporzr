@@ -775,8 +775,15 @@ export class VoiceManager implements AudioTransport {
     this.leave();
     this.rejoinAttempts = attemptCount;
     const seq = this.joinSeq;
+    const prevChannelId = this.lastChannelId;
     this.lastChannelId = channelId;
-    this.lastChannelTarget = channel;
+    // Keep the retained live channel object when a caller joins without one
+    // (rejoins pass it back explicitly): refreshChannelBitrate reads its
+    // CURRENT bitrate at every stream start, so a channel raised in Discord
+    // while the bot sits in it takes effect on the next track instead of
+    // waiting for a rejoin. A different channel without a target drops it.
+    if (channel) this.lastChannelTarget = channel;
+    else if (prevChannelId !== channelId) this.lastChannelTarget = undefined;
     this.daveEncryption = config.voiceDaveEnabled;
     this.daveConfirmedOff = false;
     // A transition pending on the OLD connection says nothing about the new one.
@@ -1547,7 +1554,34 @@ export class VoiceManager implements AudioTransport {
    * encodes/second per guild). Falls back to raw PCM when the native module is
    * missing: lower quality, but it still plays.
    */
+  /**
+   * Re-read the channel's CURRENT bitrate from the retained live channel
+   * object and re-aim the encoder at it. Join-time negotiation alone meant
+   * a channel raised in Discord while the bot was already sitting in it
+   * never took effect — the encoder stayed at the join-time cap (e.g.
+   * 46 kbps) across every track until a rejoin, heard as a quality drop
+   * that raising the channel slider did not fix. Cheap and local (no REST):
+   * discord.js patches the cached channel object on ChannelUpdate.
+   */
+  private refreshChannelBitrate(): void {
+    const channel = this.lastChannelTarget;
+    if (!channel || !(channel.bitrate > 0)) return;
+    const ceiling = maxVoiceBitrate(channel.guild?.premiumTier ?? 0);
+    const wanted = config.voiceOpusBitrate > 0 ? Math.min(config.voiceOpusBitrate, maxVoiceBitrate(3)) : ceiling;
+    const next = Math.min(wanted, channel.bitrate);
+    this.channelBitrate = channel.bitrate;
+    this.boostTier = channel.guild?.premiumTier ?? this.boostTier;
+    if (next !== this.opusBitrate) {
+      console.log(
+        `[voice] opus target ${Math.round(this.opusBitrate / 1000)} -> ${Math.round(next / 1000)} kbps ` +
+          `(channel now ${Math.round(channel.bitrate / 1000)} kbps)`,
+      );
+      this.opusBitrate = next;
+    }
+  }
+
   private makeResource(pcm: Readable): AudioResource {
+    this.refreshChannelBitrate();
     if (config.voiceOpusEncoder !== 'off') {
       const encoded = createMusicResource(pcm, {
         bitrate: this.opusBitrate,
